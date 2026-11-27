@@ -1,9 +1,11 @@
 package com.chronotask.app;
 
+import android.app.DownloadManager;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 import android.provider.Settings;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.JSObject;
@@ -11,15 +13,175 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 
 @CapacitorPlugin(name = "AppUpdater")
 public class AppUpdaterPlugin extends Plugin {
+
+    // 60s timeout to allow sleeping Render Free Web Services (15min idle) to wake up cleanly
+    private static final int APK_HTTP_TIMEOUT_MS = 60_000;
+    private static final int CDN_CHECK_TIMEOUT_MS = 15_000;
+
+    @PluginMethod
+    public void getAppVersionInfo(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("versionCode", BuildConfig.VERSION_CODE);
+        res.put("versionName", BuildConfig.VERSION_NAME);
+        res.put("updateCdnUrl", BuildConfig.UPDATE_CDN_URL);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void checkForUpdates(PluginCall call) {
+        String passedUrl = call.getString("url");
+        final String targetUrl = (passedUrl != null && !passedUrl.trim().isEmpty())
+            ? passedUrl.trim()
+            : BuildConfig.UPDATE_CDN_URL;
+
+        if (targetUrl == null || targetUrl.isEmpty()) {
+            JSObject res = new JSObject();
+            res.put("hasUpdate", false);
+            res.put("currentVersionCode", BuildConfig.VERSION_CODE);
+            res.put("currentVersionName", BuildConfig.VERSION_NAME);
+            call.resolve(res);
+            return;
+        }
+
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(targetUrl);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("Accept", "application/json");
+                conn.setRequestProperty("Cache-Control", "no-cache");
+                conn.setConnectTimeout(CDN_CHECK_TIMEOUT_MS);
+                conn.setReadTimeout(CDN_CHECK_TIMEOUT_MS);
+                conn.setInstanceFollowRedirects(true);
+                conn.connect();
+
+                int code = conn.getResponseCode();
+                if (code != HttpURLConnection.HTTP_OK) {
+                    call.reject("Error al consultar actualizaciones: HTTP " + code);
+                    return;
+                }
+
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
+                )) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        sb.append(line);
+                    }
+                }
+
+                JSONObject json = new JSONObject(sb.toString());
+                int latestVersionCode = json.optInt("version_code", 0);
+                String latestVersionName = json.optString("version_name",
+                    json.optString("version", BuildConfig.VERSION_NAME));
+                String apkUrl = json.optString("apk_url", "");
+                String releaseNotes = json.optString("release_notes",
+                    json.optString("notes", json.optString("changelog", "")));
+                long sizeBytes = json.optLong("size_bytes", 0);
+
+                boolean hasUpdate = latestVersionCode > BuildConfig.VERSION_CODE && !apkUrl.isEmpty();
+
+                JSObject res = new JSObject();
+                res.put("hasUpdate", hasUpdate);
+                res.put("currentVersionCode", BuildConfig.VERSION_CODE);
+                res.put("currentVersionName", BuildConfig.VERSION_NAME);
+                res.put("latestVersionCode", latestVersionCode);
+                res.put("latestVersionName", latestVersionName);
+                res.put("apkUrl", apkUrl);
+                res.put("releaseNotes", releaseNotes);
+                if (sizeBytes > 0) {
+                    res.put("sizeBytes", sizeBytes);
+                }
+                call.resolve(res);
+            } catch (Exception e) {
+                call.reject("Fallo comprobando actualizaciones: " + e.getMessage());
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void enqueueDownloadManager(PluginCall call) {
+        String apkUrl = call.getString("url");
+        String fileName = call.getString("fileName", "chronotask-update.apk");
+        if (apkUrl == null || apkUrl.isEmpty()) {
+            call.reject("URL del APK inválida");
+            return;
+        }
+        try {
+            Context context = getContext();
+            DownloadManager dm = (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);
+            if (dm == null) {
+                call.reject("DownloadManager no disponible");
+                return;
+            }
+            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(apkUrl));
+            request.setTitle("Actualización ChronoTask");
+            request.setDescription("Descargando nueva versión...");
+            request.setMimeType("application/vnd.android.package-archive");
+            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            request.setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, fileName);
+
+            long downloadId = dm.enqueue(request);
+            JSObject res = new JSObject();
+            res.put("success", true);
+            res.put("downloadId", downloadId);
+            call.resolve(res);
+        } catch (Exception e) {
+            call.reject("Error al iniciar DownloadManager: " + e.getMessage());
+        }
+    }
+
+    private HttpURLConnection openApkConnectionWithTimeout(String apkUrl) throws Exception {
+        URL url = new URL(apkUrl);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setRequestProperty("Accept-Encoding", "identity");
+        conn.setConnectTimeout(APK_HTTP_TIMEOUT_MS);
+        conn.setReadTimeout(APK_HTTP_TIMEOUT_MS);
+        conn.setInstanceFollowRedirects(true);
+        conn.connect();
+
+        int responseCode = conn.getResponseCode();
+        int redirectCount = 0;
+        while ((responseCode == HttpURLConnection.HTTP_MOVED_PERM ||
+                responseCode == HttpURLConnection.HTTP_MOVED_TEMP ||
+                responseCode == 307 || responseCode == 308) && redirectCount < 8) {
+            String newUrl = conn.getHeaderField("Location");
+            conn.disconnect();
+            url = new URL(newUrl);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestProperty("Accept-Encoding", "identity");
+            conn.setConnectTimeout(APK_HTTP_TIMEOUT_MS);
+            conn.setReadTimeout(APK_HTTP_TIMEOUT_MS);
+            conn.setInstanceFollowRedirects(true);
+            conn.connect();
+            responseCode = conn.getResponseCode();
+            redirectCount++;
+        }
+
+        if (responseCode != HttpURLConnection.HTTP_OK) {
+            conn.disconnect();
+            throw new Exception("Error de descarga: Código HTTP " + responseCode);
+        }
+
+        return conn;
+    }
 
     @PluginMethod
     public void downloadApk(PluginCall call) {
@@ -30,34 +192,10 @@ public class AppUpdaterPlugin extends Plugin {
         }
 
         new Thread(() -> {
+            HttpURLConnection conn = null;
             try {
                 Context context = getContext();
-                URL url = new URL(apkUrl);
-                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestProperty("Accept-Encoding", "identity");
-                conn.setInstanceFollowRedirects(true);
-                conn.connect();
-
-                int responseCode = conn.getResponseCode();
-                int redirectCount = 0;
-                while ((responseCode == HttpURLConnection.HTTP_MOVED_PERM ||
-                        responseCode == HttpURLConnection.HTTP_MOVED_TEMP ||
-                        responseCode == 307 || responseCode == 308) && redirectCount < 8) {
-                    String newUrl = conn.getHeaderField("Location");
-                    conn.disconnect();
-                    url = new URL(newUrl);
-                    conn = (HttpURLConnection) url.openConnection();
-                    conn.setRequestProperty("Accept-Encoding", "identity");
-                    conn.setInstanceFollowRedirects(true);
-                    conn.connect();
-                    responseCode = conn.getResponseCode();
-                    redirectCount++;
-                }
-
-                if (responseCode != HttpURLConnection.HTTP_OK) {
-                    call.reject("Error de descarga: Código HTTP " + responseCode);
-                    return;
-                }
+                conn = openApkConnectionWithTimeout(apkUrl);
 
                 int fileLength = conn.getContentLength();
                 File downloadDir = context.getExternalFilesDir(null);
@@ -69,31 +207,28 @@ public class AppUpdaterPlugin extends Plugin {
                     apkFile.delete();
                 }
 
-                InputStream is = conn.getInputStream();
-                FileOutputStream fos = new FileOutputStream(apkFile);
+                try (InputStream is = conn.getInputStream();
+                     FileOutputStream fos = new FileOutputStream(apkFile)) {
+                    byte[] buffer = new byte[8192];
+                    int bytesRead;
+                    long totalRead = 0;
 
-                byte[] buffer = new byte[8192];
-                int bytesRead;
-                long totalRead = 0;
+                    while ((bytesRead = is.read(buffer)) != -1) {
+                        fos.write(buffer, 0, bytesRead);
+                        totalRead += bytesRead;
 
-                while ((bytesRead = is.read(buffer)) != -1) {
-                    fos.write(buffer, 0, bytesRead);
-                    totalRead += bytesRead;
-
-                    if (fileLength > 0) {
-                        int progress = (int) ((totalRead * 100) / fileLength);
-                        JSObject progressObj = new JSObject();
-                        progressObj.put("progress", progress);
-                        progressObj.put("bytesDownloaded", totalRead);
-                        progressObj.put("totalBytes", fileLength);
-                        notifyListeners("downloadProgress", progressObj);
+                        if (fileLength > 0) {
+                            int progress = (int) ((totalRead * 100) / fileLength);
+                            JSObject progressObj = new JSObject();
+                            progressObj.put("progress", progress);
+                            progressObj.put("bytesDownloaded", totalRead);
+                            progressObj.put("totalBytes", fileLength);
+                            notifyListeners("downloadProgress", progressObj);
+                        }
                     }
-                }
 
-                fos.flush();
-                fos.close();
-                is.close();
-                conn.disconnect();
+                    fos.flush();
+                }
 
                 JSObject completeObj = new JSObject();
                 completeObj.put("success", true);
@@ -103,6 +238,8 @@ public class AppUpdaterPlugin extends Plugin {
 
             } catch (Exception e) {
                 call.reject("Fallo al descargar: " + e.getMessage());
+            } finally {
+                if (conn != null) conn.disconnect();
             }
         }).start();
     }
@@ -116,7 +253,7 @@ public class AppUpdaterPlugin extends Plugin {
                 downloadDir = context.getCacheDir();
             }
             File apkFile = new File(downloadDir, "app-update.apk");
-            boolean exists = apkFile.exists() && apkFile.length() > 500 * 1024; // at least 500KB
+            boolean exists = apkFile.exists() && apkFile.length() > 500 * 1024;
             JSObject res = new JSObject();
             res.put("exists", exists);
             if (exists) {
@@ -186,34 +323,10 @@ public class AppUpdaterPlugin extends Plugin {
         }
 
         new Thread(() -> {
+            HttpURLConnection conn = null;
             try {
                 Context context = getContext();
-                URL url = new URL(apkUrl);
-                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestProperty("Accept-Encoding", "identity");
-                conn.setInstanceFollowRedirects(true);
-                conn.connect();
-
-                int responseCode = conn.getResponseCode();
-                int redirectCount = 0;
-                while ((responseCode == HttpURLConnection.HTTP_MOVED_PERM ||
-                        responseCode == HttpURLConnection.HTTP_MOVED_TEMP ||
-                        responseCode == 307 || responseCode == 308) && redirectCount < 8) {
-                    String newUrl = conn.getHeaderField("Location");
-                    conn.disconnect();
-                    url = new URL(newUrl);
-                    conn = (HttpURLConnection) url.openConnection();
-                    conn.setRequestProperty("Accept-Encoding", "identity");
-                    conn.setInstanceFollowRedirects(true);
-                    conn.connect();
-                    responseCode = conn.getResponseCode();
-                    redirectCount++;
-                }
-
-                if (responseCode != HttpURLConnection.HTTP_OK) {
-                    call.reject("Error de descarga: Código HTTP " + responseCode);
-                    return;
-                }
+                conn = openApkConnectionWithTimeout(apkUrl);
 
                 int fileLength = conn.getContentLength();
                 File downloadDir = context.getExternalFilesDir(null);
@@ -225,31 +338,28 @@ public class AppUpdaterPlugin extends Plugin {
                     apkFile.delete();
                 }
 
-                InputStream is = conn.getInputStream();
-                FileOutputStream fos = new FileOutputStream(apkFile);
+                try (InputStream is = conn.getInputStream();
+                     FileOutputStream fos = new FileOutputStream(apkFile)) {
+                    byte[] buffer = new byte[8192];
+                    int bytesRead;
+                    long totalRead = 0;
 
-                byte[] buffer = new byte[8192];
-                int bytesRead;
-                long totalRead = 0;
+                    while ((bytesRead = is.read(buffer)) != -1) {
+                        fos.write(buffer, 0, bytesRead);
+                        totalRead += bytesRead;
 
-                while ((bytesRead = is.read(buffer)) != -1) {
-                    fos.write(buffer, 0, bytesRead);
-                    totalRead += bytesRead;
-
-                    if (fileLength > 0) {
-                        int progress = (int) ((totalRead * 100) / fileLength);
-                        JSObject progressObj = new JSObject();
-                        progressObj.put("progress", progress);
-                        progressObj.put("bytesDownloaded", totalRead);
-                        progressObj.put("totalBytes", fileLength);
-                        notifyListeners("downloadProgress", progressObj);
+                        if (fileLength > 0) {
+                            int progress = (int) ((totalRead * 100) / fileLength);
+                            JSObject progressObj = new JSObject();
+                            progressObj.put("progress", progress);
+                            progressObj.put("bytesDownloaded", totalRead);
+                            progressObj.put("totalBytes", fileLength);
+                            notifyListeners("downloadProgress", progressObj);
+                        }
                     }
-                }
 
-                fos.flush();
-                fos.close();
-                is.close();
-                conn.disconnect();
+                    fos.flush();
+                }
 
                 JSObject completeObj = new JSObject();
                 completeObj.put("success", true);
@@ -260,6 +370,8 @@ public class AppUpdaterPlugin extends Plugin {
 
             } catch (Exception e) {
                 call.reject("Fallo al descargar o instalar: " + e.getMessage());
+            } finally {
+                if (conn != null) conn.disconnect();
             }
         }).start();
     }

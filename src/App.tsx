@@ -42,12 +42,9 @@ import {
   loadPlanningPeriod,
   savePlanningPeriod,
 } from './services/storage';
+import { Capacitor } from '@capacitor/core';
 import {
-  initAuth,
-  googleSignIn,
-  logout,
   saveUserDataToCloud,
-  fetchUserDataFromCloud,
   getStoredUserProfile,
   fetchCloudBackupsList,
   deleteCloudBackupSnapshot,
@@ -55,9 +52,9 @@ import {
   deleteSingleTaskFromCloud,
   seedInitialCloudTasksIfEmpty,
   subscribeToCloudTasks,
-  syncSettingsToCloud,
   subscribeToCloudSettings,
 } from './services/firebase';
+import { verifyKingsHubSession } from './services/kingsAuth';
 import { getBiometricRecord, isVaultLocked, setVaultLocked } from './services/biometrics';
 import {
   InAppNotification,
@@ -97,7 +94,7 @@ import { AppUpdateModal } from './components/AppUpdateModal';
 import { ConfirmationModal } from './components/ConfirmationModal';
 import { WaitingDaysModal } from './components/WaitingDaysModal';
 import { CompletionDateModal } from './components/CompletionDateModal';
-import { checkGitHubRelease, checkAndCleanupOldApkOnStartup } from './services/updateService';
+import { checkAppUpdates, checkAndCleanupOldApkOnStartup } from './services/updateService';
 import { ImportBoardAction } from './types';
 import {
   FolderKanban,
@@ -165,11 +162,13 @@ export default function App() {
     savePlanningPeriod(config);
   };
 
-  // User Auth & Biometrics
+  // User Auth (Delegated to Kings Hub) & Native Biometrics
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => getStoredUserProfile());
-  const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [isLoggingIn] = useState(false);
   const [biometricRecord, setBiometricRecord] = useState<BiometricRecord>(() => getBiometricRecord());
-  const [isLocked, setIsLocked] = useState<boolean>(() => isVaultLocked());
+  const [isLocked, setIsLocked] = useState<boolean>(() =>
+    Capacitor.isNativePlatform() ? isVaultLocked() : false
+  );
 
   // Views order requested by user:
   // tablero (modal trigger), kanban, tabla, calendario, gantt, eisenhower, historial (plus global dashboard)
@@ -254,26 +253,20 @@ export default function App() {
   tasksRef.current = tasks;
   const [, setTicker] = useState(0);
 
-  // Firebase Auth listener
+  // Kings Hub Delegated Session Verification
   useEffect(() => {
-    const unsubscribe = initAuth(
-      (user, token, profile) => {
-        if (profile) {
-          setCurrentUser(profile);
-        } else if (user) {
-          setCurrentUser({
-            uid: user.uid,
-            displayName: user.displayName || user.email?.split('@')[0] || 'Usuario',
-            email: user.email || '',
-            photoURL: user.photoURL || undefined,
-          });
-        }
-      },
-      () => {
+    let active = true;
+    verifyKingsHubSession().then((res) => {
+      if (!active) return;
+      if (res.authenticated && res.user) {
+        setCurrentUser(res.user);
+      } else if (!res.standalone) {
         setCurrentUser(null);
       }
-    );
-    return () => unsubscribe();
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Manual Cloud Sync State & Handlers (Controlled by user to save quota)
@@ -458,7 +451,7 @@ export default function App() {
       setCloudSyncStatus({
         loading: false,
         lastSyncTime: null,
-        msg: 'Inicia sesión con Google para respaldar en la nube',
+        msg: 'Accede mediante Kings Hub para respaldar en la nube',
         isError: true,
       });
       return false;
@@ -504,7 +497,7 @@ export default function App() {
       setCloudSyncStatus({
         loading: false,
         lastSyncTime: null,
-        msg: 'Inicia sesión con Google para restaurar la nube',
+        msg: 'Accede mediante Kings Hub para restaurar desde la nube',
         isError: true,
       });
       return false;
@@ -687,7 +680,7 @@ export default function App() {
         // Limpia el APK descargado previamente si la versión actual ya está al día
         await checkAndCleanupOldApkOnStartup();
 
-        const info = await checkGitHubRelease();
+        const info = await checkAppUpdates();
         if (isMounted && info.hasUpdate) {
           setIsUpdateModalOpen(true);
         }
@@ -729,36 +722,9 @@ export default function App() {
     scheduleTaskOSNotifications(cleanTasks);
   };
 
-  const handleGoogleSignIn = async () => {
-    setIsLoggingIn(true);
-    try {
-      const res = await googleSignIn();
-      if (res) setCurrentUser(res.profile);
-    } catch (e: any) {
-      console.error(e);
-      setConfirmModal({
-        isOpen: true,
-        title: 'Inicio de Sesión',
-        message: e.message || 'No se pudo completar el inicio de sesión con Google. Intente nuevamente.',
-        confirmText: 'Entendido',
-        isDestructive: false,
-        onConfirm: () => setConfirmModal((prev) => ({ ...prev, isOpen: false })),
-      });
-    } finally {
-      setIsLoggingIn(false);
-    }
-  };
-
-  const handleLogout = async () => {
-    setCurrentUser(null);
-    try {
-      await logout();
-    } catch (e) {
-      console.warn('Logout safe exception handler:', e);
-    } finally {
-      setCurrentUser(null);
-    }
-  };
+  // Auth is delegated to Kings Hub; keep no-op handlers for component prop compatibility
+  const handleGoogleSignIn = async () => {};
+  const handleLogout = async () => {};
 
   const handleTaskStatusChange = (
     taskId: string,

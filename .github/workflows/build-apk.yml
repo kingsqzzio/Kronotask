@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 env:
-  PUBLIC_APK_DOWNLOAD_URL: "https://github.com/proyectos-lireyes/kronotask/releases/latest/download/app-release.apk"
+  UPDATE_CDN_URL: ${{ vars.UPDATE_CDN_URL || secrets.UPDATE_CDN_URL || '' }}
 
 jobs:
   build-apk:
@@ -33,12 +33,12 @@ jobs:
       - name: Instalar dependencias
         run: npm install --legacy-peer-deps
 
-      # Se inyecta el número de ejecución como versión de la app y el repo fijo
+      # Se inyecta el número de ejecución como versión de la app y la URL del CDN de actualizaciones
       - name: Compilar frontend web (Vite)
         env:
-          VITE_GITHUB_REPO: proyectos-lireyes/kronotask
           VITE_APP_VERSION: 1.0.${{ github.run_number }}
-          VITE_PUBLIC_APK_URL: https://github.com/proyectos-lireyes/kronotask/releases/latest/download/app-release.apk
+          VITE_APP_VERSION_CODE: ${{ github.run_number }}
+          VITE_UPDATE_CDN_URL: ${{ env.UPDATE_CDN_URL }}
         run: npm run build
 
       - name: Sincronizar Capacitor con Android
@@ -59,7 +59,7 @@ jobs:
       - name: Compilar APK Firmado
         run: |
           cd android
-          ./gradlew assembleRelease -PversionCode=${{ github.run_number }} -PversionName=1.0.${{ github.run_number }} -PreleaseKeyAlias=kronotask -PreleaseKeyPassword=kronotask -PreleaseStorePassword=kronotask --stacktrace
+          ./gradlew assembleRelease -PversionCode=${{ github.run_number }} -PversionName=1.0.${{ github.run_number }} -PUPDATE_CDN_URL="${{ env.UPDATE_CDN_URL }}" -PreleaseKeyAlias=kronotask -PreleaseKeyPassword=kronotask -PreleaseStorePassword=kronotask --stacktrace
 
       - name: Renombrar y preparar APK
         run: |

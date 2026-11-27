@@ -1,0 +1,10 @@
+{
+  "name": "ChronoTask",
+  "slug": "chronotask",
+  "description": "Gestor móvil multitableto con Matriz Eisenhower 3x3, diagrama de Gantt, tabla agrupada, calendario, semáforo de tiempo en 5 niveles y alertas inteligentes.",
+  "category": "utilities",
+  "route_path": "/chronotask/",
+  "render_url": "auto",
+  "status": "active",
+  "image": "/chronotask/cover.png"
+}

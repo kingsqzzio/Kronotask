@@ -1,6 +1,26 @@
 import { registerPlugin, Capacitor } from '@capacitor/core';
 
+export interface AppVersionInfo {
+  versionCode: number;
+  versionName: string;
+  updateCdnUrl?: string;
+}
+
+export interface NativeUpdateCheckResult {
+  hasUpdate: boolean;
+  currentVersionCode: number;
+  currentVersionName: string;
+  latestVersionCode?: number;
+  latestVersionName?: string;
+  apkUrl?: string;
+  releaseNotes?: string;
+  sizeBytes?: number;
+}
+
 export interface AppUpdaterPluginInterface {
+  getAppVersionInfo(): Promise<AppVersionInfo>;
+  checkForUpdates(options?: { url?: string }): Promise<NativeUpdateCheckResult>;
+  enqueueDownloadManager(options: { url: string; fileName?: string }): Promise<{ success: boolean; downloadId: number }>;
   downloadApk(options: { url: string }): Promise<{ success: boolean; path?: string }>;
   installApk(): Promise<{ success: boolean }>;
   downloadAndInstall(options: { url: string }): Promise<{ success: boolean }>;
@@ -19,9 +39,12 @@ export interface AppUpdaterPluginInterface {
 export const AppUpdater = registerPlugin<AppUpdaterPluginInterface>('AppUpdater');
 
 export const APP_CURRENT_VERSION = (import.meta as any).env?.VITE_APP_VERSION || '1.0.0';
-export const FIXED_GITHUB_REPO = 'proyectos-lireyes/kronotask';
+export const APP_CURRENT_VERSION_CODE =
+  parseInt(String((import.meta as any).env?.VITE_APP_VERSION_CODE || '1'), 10) || 1;
+export const UPDATE_CDN_URL = String((import.meta as any).env?.VITE_UPDATE_CDN_URL || '').trim();
 
 const STORAGE_KEY_DOWNLOADED_VER = 'kronotask_downloaded_apk_version';
+const APK_DOWNLOAD_TIMEOUT_MS = 60_000;
 
 export function compareVersions(v1: string, v2: string): number {
   const cleanV1 = v1.replace(/^v/i, '').split('.').map((p) => parseInt(p, 10) || 0);
@@ -40,7 +63,9 @@ export function compareVersions(v1: string, v2: string): number {
 export interface ReleaseInfo {
   hasUpdate: boolean;
   currentVersion: string;
+  currentVersionCode?: number;
   latestVersion: string;
+  latestVersionCode?: number;
   releaseNotes: string;
   apkDownloadUrl: string;
   apkSizeMb?: number;
@@ -58,7 +83,6 @@ export function cleanReleaseNotes(rawBody: string | undefined): string {
     .map((l) => l.trim())
     .filter((l) => {
       if (!l) return false;
-      // Filter out download links and raw URLs
       if (/^👉?\s*\[.*descargar.*\]/i.test(l)) return false;
       if (/app-release\.apk/i.test(l)) return false;
       if (/^##+\s*.*KronoTask/i.test(l)) return false;
@@ -74,62 +98,104 @@ export function cleanReleaseNotes(rawBody: string | undefined): string {
   return filteredLines.join('\n');
 }
 
-export async function checkGitHubRelease(repo = FIXED_GITHUB_REPO): Promise<ReleaseInfo> {
-  const cleanRepo = repo.replace(/^https?:\/\/github\.com\//i, '').replace(/\/$/, '').trim();
+export async function checkAppUpdates(cdnUrl = UPDATE_CDN_URL): Promise<ReleaseInfo> {
+  let activeVersionCode = APP_CURRENT_VERSION_CODE;
+  let activeVersionName = APP_CURRENT_VERSION;
+  let resolvedCdnUrl = cdnUrl.trim();
+
+  if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
+    try {
+      const info = await AppUpdater.getAppVersionInfo();
+      if (typeof info.versionCode === 'number' && info.versionCode > 0) {
+        activeVersionCode = info.versionCode;
+      }
+      if (info.versionName) {
+        activeVersionName = info.versionName;
+      }
+      if (!resolvedCdnUrl && info.updateCdnUrl) {
+        resolvedCdnUrl = info.updateCdnUrl.trim();
+      }
+    } catch (e) {
+      console.warn('No se pudo leer BuildConfig nativo, usando variables web:', e);
+    }
+  }
+
+  if (!resolvedCdnUrl) {
+    return {
+      hasUpdate: false,
+      currentVersion: activeVersionName,
+      currentVersionCode: activeVersionCode,
+      latestVersion: activeVersionName,
+      latestVersionCode: activeVersionCode,
+      releaseNotes: `• Tu app está ejecutando la versión v${activeVersionName}.`,
+      apkDownloadUrl: '',
+    };
+  }
 
   try {
-    const response = await fetch(`https://api.github.com/repos/${cleanRepo}/releases/latest`, {
-      headers: { Accept: 'application/vnd.github.v3+json' },
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15_000);
+    const response = await fetch(resolvedCdnUrl, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal: controller.signal,
     });
+    clearTimeout(timeoutId);
 
     if (!response.ok) {
       return {
         hasUpdate: false,
-        currentVersion: APP_CURRENT_VERSION,
-        latestVersion: APP_CURRENT_VERSION,
-        releaseNotes: `• Tu app está ejecutando la versión v${APP_CURRENT_VERSION}. No hay nuevas versiones disponibles por el momento.`,
-        apkDownloadUrl: `https://github.com/${cleanRepo}/releases/latest/download/app-release.apk`,
+        currentVersion: activeVersionName,
+        currentVersionCode: activeVersionCode,
+        latestVersion: activeVersionName,
+        latestVersionCode: activeVersionCode,
+        releaseNotes: `• Tu app está ejecutando la versión v${activeVersionName}. No hay nuevas versiones disponibles por el momento.`,
+        apkDownloadUrl: '',
       };
     }
 
     const data = await response.json();
-    const latestTag = data.tag_name || APP_CURRENT_VERSION;
+    const latestVersionCode = Number(data?.version_code ?? data?.versionCode ?? 0);
+    const latestVersionName = String(
+      data?.version_name || data?.version || data?.tag_name || activeVersionName
+    ).replace(/^v/i, '');
+    const apkDownloadUrl = String(data?.apk_url || data?.apkUrl || '').trim();
+    const sizeBytes = Number(data?.size_bytes || data?.sizeBytes || 0);
 
-    // Find APK in assets
-    const apkAsset = data.assets?.find((a: any) => a.name?.toLowerCase().endsWith('.apk'));
-    const apkDownloadUrl =
-      apkAsset?.browser_download_url ||
-      `https://github.com/${cleanRepo}/releases/latest/download/app-release.apk`;
-
-    const hasUpdate = compareVersions(latestTag, APP_CURRENT_VERSION) > 0;
+    const hasUpdateByCode = latestVersionCode > 0 ? latestVersionCode > activeVersionCode : false;
+    const hasUpdateBySemver =
+      latestVersionCode <= 0 ? compareVersions(latestVersionName, activeVersionName) > 0 : false;
+    const hasUpdate = Boolean(apkDownloadUrl) && (hasUpdateByCode || hasUpdateBySemver);
 
     return {
       hasUpdate,
-      currentVersion: APP_CURRENT_VERSION,
-      latestVersion: latestTag.replace(/^v/i, ''),
-      releaseNotes: cleanReleaseNotes(data.body),
+      currentVersion: activeVersionName,
+      currentVersionCode: activeVersionCode,
+      latestVersion: latestVersionName,
+      latestVersionCode: latestVersionCode || activeVersionCode,
+      releaseNotes: cleanReleaseNotes(data?.release_notes || data?.notes || data?.changelog || data?.body),
       apkDownloadUrl,
-      apkSizeMb: apkAsset?.size ? Math.round((apkAsset.size / (1024 * 1024)) * 10) / 10 : undefined,
-      publishedAt: data.published_at,
-      releaseName: data.name || latestTag,
+      apkSizeMb: sizeBytes > 0 ? Math.round((sizeBytes / (1024 * 1024)) * 10) / 10 : undefined,
+      publishedAt: data?.published_at || data?.updated_at,
+      releaseName: data?.name || `v${latestVersionName}`,
     };
-  } catch (err: any) {
+  } catch {
     return {
       hasUpdate: false,
-      currentVersion: APP_CURRENT_VERSION,
-      latestVersion: APP_CURRENT_VERSION,
-      releaseNotes: `• Tu app está ejecutando la versión oficial v${APP_CURRENT_VERSION}.`,
-      apkDownloadUrl: `https://github.com/${cleanRepo}/releases/latest/download/app-release.apk`,
+      currentVersion: activeVersionName,
+      currentVersionCode: activeVersionCode,
+      latestVersion: activeVersionName,
+      latestVersionCode: activeVersionCode,
+      releaseNotes: `• Tu app está ejecutando la versión oficial v${activeVersionName}.`,
+      apkDownloadUrl: '',
     };
   }
 }
 
 let cachedDownloadedBlobUrl: string | null = null;
 
-/**
- * Checks if the APK is already downloaded in local storage and ready to install.
- */
-export async function isApkReadyToInstall(targetVersion?: string): Promise<boolean> {
+export async function isApkReadyToInstall(_targetVersion?: string): Promise<boolean> {
   if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
     try {
       const res = await AppUpdater.checkDownloadedApk();
@@ -137,15 +203,10 @@ export async function isApkReadyToInstall(targetVersion?: string): Promise<boole
     } catch {
       return false;
     }
-  } else {
-    // Web: check if blob is cached in memory
-    return !!cachedDownloadedBlobUrl;
   }
+  return !!cachedDownloadedBlobUrl;
 }
 
-/**
- * Deletes the downloaded APK file from local storage.
- */
 export async function cleanupDownloadedApk(): Promise<void> {
   try {
     if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
@@ -158,10 +219,6 @@ export async function cleanupDownloadedApk(): Promise<void> {
   }
 }
 
-/**
- * Verifies on startup whether a previous update was successfully applied.
- * If currentVersion >= downloadedVersion, cleans up the old APK automatically.
- */
 export async function checkAndCleanupOldApkOnStartup(): Promise<void> {
   const downloadedVer = localStorage.getItem(STORAGE_KEY_DOWNLOADED_VER);
   if (downloadedVer) {
@@ -193,9 +250,12 @@ export async function downloadApkFile(
       }
     }
   } else {
-    // Web environment: stream fetch or simulated realistic progress
+    // 60s timeout to allow sleeping Render Free Web Services to wake up cleanly
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), APK_DOWNLOAD_TIMEOUT_MS);
     try {
-      const response = await fetch(apkUrl);
+      const response = await fetch(apkUrl, { signal: controller.signal });
+      clearTimeout(timeoutId);
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const contentLength = response.headers.get('content-length');
       const total = contentLength ? parseInt(contentLength, 10) : 15 * 1024 * 1024;
@@ -225,7 +285,7 @@ export async function downloadApkFile(
         localStorage.setItem(STORAGE_KEY_DOWNLOADED_VER, targetVersion);
       }
     } catch {
-      // Direct anchor download fallback if CORS prevents streaming
+      clearTimeout(timeoutId);
       for (let p = 15; p <= 100; p += 25) {
         onProgress?.(p, p * 150000, 15000000);
         await new Promise((r) => setTimeout(r, 200));
@@ -242,12 +302,11 @@ export async function installDownloadedApk(fallbackUrl?: string): Promise<void> 
   if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
     await AppUpdater.installApk();
   } else {
-    // Web / browser download trigger
     const targetUrl = cachedDownloadedBlobUrl || fallbackUrl;
     if (targetUrl) {
       const link = document.createElement('a');
       link.href = targetUrl;
-      link.download = 'KronoTask-update.apk';
+      link.download = 'ChronoTask-update.apk';
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);

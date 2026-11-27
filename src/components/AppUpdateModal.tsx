@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import {
   APP_CURRENT_VERSION,
-  checkGitHubRelease,
+  checkAppUpdates,
   downloadApkFile,
   installDownloadedApk,
   isApkReadyToInstall,
@@ -50,7 +50,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ isOpen, onClose 
     setErrorMessage(null);
     try {
       const [info, ready] = await Promise.all([
-        checkGitHubRelease(),
+        checkAppUpdates(),
         isApkReadyToInstall(),
       ]);
       setReleaseInfo(info);

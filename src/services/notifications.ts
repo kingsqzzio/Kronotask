@@ -153,9 +153,10 @@ export async function sendPushNotification(title: string, options?: Notification
   // Web Notification fallback
   if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
     try {
+      const iconPath = `${(import.meta as any).env?.BASE_URL || '/chronotask/'}icon-192.png`;
       new Notification(title, {
-        icon: '/icon-192.png',
-        badge: '/icon-192.png',
+        icon: iconPath,
+        badge: iconPath,
         ...options,
       });
     } catch (e) {

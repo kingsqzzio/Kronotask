@@ -828,7 +828,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 ) : (
                   <div className="p-3 bg-white/90 rounded-2xl border border-indigo-100 text-xs text-slate-600 flex items-center justify-between">
-                    <span>Inicia sesión con Google para acceder al historial de respaldos en la nube.</span>
+                    <span>Accede mediante Kings Hub para consultar y restaurar respaldos en la nube.</span>
                   </div>
                 )}
               </div>

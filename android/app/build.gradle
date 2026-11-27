@@ -3,12 +3,17 @@ apply plugin: 'com.android.application'
 android {
     namespace = "com.chronotask.app"
     compileSdk = rootProject.ext.compileSdkVersion
+    buildFeatures {
+        buildConfig = true
+    }
     defaultConfig {
         applicationId "com.chronotask.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode (project.hasProperty('versionCode') ? project.property('versionCode').toInteger() : 1)
         versionName (project.hasProperty('versionName') ? project.property('versionName') : "1.0")
+        def updateCdnUrl = (project.findProperty('UPDATE_CDN_URL') ?: System.getenv('UPDATE_CDN_URL') ?: '').toString().replace('"', '\\"')
+        buildConfigField "String", "UPDATE_CDN_URL", "\"${updateCdnUrl}\""
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
