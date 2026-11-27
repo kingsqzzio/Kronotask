@@ -5,7 +5,7 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
-    base: '/chronotask/',
+    base: process.env.VITE_BASE_PATH || '/chronotask/',
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {

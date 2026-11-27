@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import { UserProfile } from '../types';
 import { getStoredUserProfile, saveStoredUserProfile } from './firebase';
 
@@ -47,6 +48,14 @@ function buildPrefixedVerifyUrl(): string {
 }
 
 export async function verifyKingsHubSession(): Promise<KingsVerifyResult> {
+  if (Capacitor.isNativePlatform()) {
+    return {
+      authenticated: false,
+      standalone: true,
+      user: getStoredUserProfile(),
+    };
+  }
+
   const endpoints = ['/api/auth/verify'];
   const prefixedUrl = buildPrefixedVerifyUrl();
   if (prefixedUrl !== '/api/auth/verify') {

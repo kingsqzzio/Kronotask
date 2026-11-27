@@ -36,6 +36,7 @@ jobs:
       # Se inyecta el número de ejecución como versión de la app y la URL del CDN de actualizaciones
       - name: Compilar frontend web (Vite)
         env:
+          VITE_BASE_PATH: /
           VITE_APP_VERSION: 1.0.${{ github.run_number }}
           VITE_APP_VERSION_CODE: ${{ github.run_number }}
           VITE_UPDATE_CDN_URL: ${{ env.UPDATE_CDN_URL }}

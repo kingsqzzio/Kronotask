@@ -1,5 +1,6 @@
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -83,20 +84,27 @@ async function startServer() {
   app.get('/api/health', handleHealth);
   app.get(`${BASE_PATH}/api/health`, handleHealth);
 
-  // Redirect root and exact bare slug without trailing slash to /chronotask/
-  app.get('/', (_req: Request, res: Response) => {
-    res.redirect(302, `${BASE_PATH}/`);
-  });
-  app.use((req: Request, res: Response, next: NextFunction) => {
-    const cleanPath = req.originalUrl.split('?')[0];
-    if (cleanPath === BASE_PATH) {
-      res.redirect(302, `${BASE_PATH}/`);
-      return;
-    }
-    next();
-  });
+  const distPath = path.resolve(__dirname, 'dist');
+  const distIndexPath = path.join(distPath, 'index.html');
+  const hasDist = fs.existsSync(distIndexPath);
+  const useViteDev =
+    process.env.VITE_DEV_SERVER === 'true' ||
+    (process.env.NODE_ENV !== 'production' && !hasDist);
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (useViteDev) {
+    // Redirect root and exact bare slug without trailing slash to /chronotask/
+    app.get('/', (_req: Request, res: Response) => {
+      res.redirect(302, `${BASE_PATH}/`);
+    });
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      const cleanPath = req.originalUrl.split('?')[0];
+      if (cleanPath === BASE_PATH) {
+        res.redirect(302, `${BASE_PATH}/`);
+        return;
+      }
+      next();
+    });
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
@@ -106,10 +114,35 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
+    app.get('/', (req: Request, res: Response) => {
+      const hasKingsProxy =
+        Boolean(readHeaderValue(req, 'x-kings-user-id')) ||
+        readHeaderValue(req, 'x-forwarded-prefix') === BASE_PATH;
+      if (hasKingsProxy && hasDist) {
+        res.sendFile(distIndexPath);
+        return;
+      }
+      res.redirect(302, `${BASE_PATH}/`);
+    });
+
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      const cleanPath = req.originalUrl.split('?')[0];
+      if (cleanPath === BASE_PATH) {
+        res.redirect(302, `${BASE_PATH}/`);
+        return;
+      }
+      next();
+    });
+
+    // Serve static build under /chronotask AND root fallback (for proxies that strip prefix)
     app.use(BASE_PATH, express.static(distPath));
+    app.use(express.static(distPath));
+
     app.get(`${BASE_PATH}/*`, (_req: Request, res: Response) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      res.sendFile(distIndexPath);
+    });
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(distIndexPath);
     });
   }
 
