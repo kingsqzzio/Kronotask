@@ -108,7 +108,7 @@ export interface UserProfile {
   email: string;
   photoURL?: string;
   role?: string;
-  authProvider?: 'kings' | 'local';
+  authProvider?: 'kings' | 'google' | 'local';
 }
 
 export interface LightThemeConfig {

@@ -44,6 +44,9 @@ import {
 } from './services/storage';
 import { Capacitor } from '@capacitor/core';
 import {
+  initAuth,
+  googleSignIn,
+  logout,
   saveUserDataToCloud,
   getStoredUserProfile,
   fetchCloudBackupsList,
@@ -162,9 +165,9 @@ export default function App() {
     savePlanningPeriod(config);
   };
 
-  // User Auth (Delegated to Kings Hub) & Native Biometrics
+  // User Auth (Google Sign-In on native Android APK, Kings Hub delegated on web) & Native Biometrics
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => getStoredUserProfile());
-  const [isLoggingIn] = useState(false);
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [biometricRecord, setBiometricRecord] = useState<BiometricRecord>(() => getBiometricRecord());
   const [isLocked, setIsLocked] = useState<boolean>(() =>
     Capacitor.isNativePlatform() ? isVaultLocked() : false
@@ -253,8 +256,30 @@ export default function App() {
   tasksRef.current = tasks;
   const [, setTicker] = useState(0);
 
-  // Kings Hub Delegated Session Verification
+  // Auth: Google Sign-In on Native Android APK, Kings Hub Delegated Session on Web
   useEffect(() => {
+    if (Capacitor.isNativePlatform()) {
+      const unsubscribe = initAuth(
+        (user, _token, profile) => {
+          if (profile) {
+            setCurrentUser({ ...profile, authProvider: 'google' });
+          } else if (user) {
+            setCurrentUser({
+              uid: user.uid,
+              displayName: user.displayName || user.email?.split('@')[0] || 'Usuario',
+              email: user.email || '',
+              photoURL: user.photoURL || undefined,
+              authProvider: 'google',
+            });
+          }
+        },
+        () => {
+          setCurrentUser(null);
+        }
+      );
+      return () => unsubscribe();
+    }
+
     let active = true;
     verifyKingsHubSession().then((res) => {
       if (!active) return;
@@ -451,7 +476,9 @@ export default function App() {
       setCloudSyncStatus({
         loading: false,
         lastSyncTime: null,
-        msg: 'Accede mediante Kings Hub para respaldar en la nube',
+        msg: Capacitor.isNativePlatform()
+          ? 'Inicia sesión con Google para respaldar en la nube'
+          : 'Accede mediante Kings Hub para respaldar en la nube',
         isError: true,
       });
       return false;
@@ -497,7 +524,9 @@ export default function App() {
       setCloudSyncStatus({
         loading: false,
         lastSyncTime: null,
-        msg: 'Accede mediante Kings Hub para restaurar desde la nube',
+        msg: Capacitor.isNativePlatform()
+          ? 'Inicia sesión con Google para restaurar la nube'
+          : 'Accede mediante Kings Hub para restaurar desde la nube',
         isError: true,
       });
       return false;
@@ -722,9 +751,39 @@ export default function App() {
     scheduleTaskOSNotifications(cleanTasks);
   };
 
-  // Auth is delegated to Kings Hub; keep no-op handlers for component prop compatibility
-  const handleGoogleSignIn = async () => {};
-  const handleLogout = async () => {};
+  // Google Sign-In/Sign-Out activo únicamente en APK nativo Android; en Web delega a Kings Hub
+  const handleGoogleSignIn = async () => {
+    if (!Capacitor.isNativePlatform()) return;
+    setIsLoggingIn(true);
+    try {
+      const res = await googleSignIn();
+      if (res) setCurrentUser({ ...res.profile, authProvider: 'google' });
+    } catch (e: any) {
+      console.error(e);
+      setConfirmModal({
+        isOpen: true,
+        title: 'Inicio de Sesión',
+        message: e.message || 'No se pudo completar el inicio de sesión con Google. Intente nuevamente.',
+        confirmText: 'Entendido',
+        isDestructive: false,
+        onConfirm: () => setConfirmModal((prev) => ({ ...prev, isOpen: false })),
+      });
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (!Capacitor.isNativePlatform()) return;
+    setCurrentUser(null);
+    try {
+      await logout();
+    } catch (e) {
+      console.warn('Logout safe exception handler:', e);
+    } finally {
+      setCurrentUser(null);
+    }
+  };
 
   const handleTaskStatusChange = (
     taskId: string,

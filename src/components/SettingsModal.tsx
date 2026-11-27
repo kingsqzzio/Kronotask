@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { Capacitor } from '@capacitor/core';
 import {
   Board,
   CustomPriorityDefinition,
@@ -828,7 +829,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 ) : (
                   <div className="p-3 bg-white/90 rounded-2xl border border-indigo-100 text-xs text-slate-600 flex items-center justify-between">
-                    <span>Accede mediante Kings Hub para consultar y restaurar respaldos en la nube.</span>
+                    <span>
+                      {Capacitor.isNativePlatform()
+                        ? 'Inicia sesión con Google desde tu perfil para acceder al historial de respaldos en la nube.'
+                        : 'Accede mediante Kings Hub para consultar y restaurar respaldos en la nube.'}
+                    </span>
                   </div>
                 )}
               </div>
