@@ -4,11 +4,12 @@ import { calculateTimeLevel } from '../utils/timeColor';
 import { formatRecurrenceLabel } from '../utils/recurrence';
 import { sortTasksByPriorityAndUrgency, detectTaskStatusMismatch } from '../utils/prioritySort';
 import { OptionPickerModal, PickerOption } from './OptionPickerModal';
+import { PriorityIcon } from './PriorityIcon';
+import { formatShortDateWithDayInitial } from '../utils/dateFormat';
 import {
   CheckCircle2,
   Clock,
   Calendar,
-  Flag,
   Repeat,
   Paperclip,
   MessageSquare,
@@ -528,7 +529,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                             <span>{timeCalc.remainingText}</span>
                             {task.endDate && (
                               <span className="opacity-75 font-semibold border-l border-current/30 pl-1.5">
-                                Fin: {new Date(task.endDate).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' })}
+                                Fin: {formatShortDateWithDayInitial(task.endDate)}
                               </span>
                             )}
                           </span>
@@ -550,12 +551,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                                 }
                               >
                                 <span className="text-slate-400 font-normal">Ini:</span>
-                                <span>
-                                  {new Date(task.startDate).toLocaleDateString('es-ES', {
-                                    day: 'numeric',
-                                    month: 'short',
-                                  })}
-                                </span>
+                                <span>{formatShortDateWithDayInitial(task.startDate)}</span>
                               </span>
                             )}
                             {isGroupedSeries && task.endDate && (
@@ -564,12 +560,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                                 title={`Fin último ciclo: ${new Date(task.endDate).toLocaleString('es-ES')}`}
                               >
                                 <span className="text-indigo-400 font-normal">Fin:</span>
-                                <span>
-                                  {new Date(task.endDate).toLocaleDateString('es-ES', {
-                                    day: 'numeric',
-                                    month: 'short',
-                                  })}
-                                </span>
+                                <span>{formatShortDateWithDayInitial(task.endDate)}</span>
                               </span>
                             )}
                           </div>
@@ -632,21 +623,19 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                         </td>
 
                         <td className="py-3 px-4 whitespace-nowrap">
-                          <span className="capitalize font-semibold text-slate-700 flex items-center gap-1">
-                            <Flag className="w-3 h-3 text-slate-400" />
-                            {task.priority}
+                          <span
+                            className="inline-flex items-center justify-center p-1 rounded-md bg-slate-100/80 border border-slate-200/80"
+                            title={`Prioridad: ${task.priority}`}
+                            aria-label={`Prioridad: ${task.priority}`}
+                          >
+                            <PriorityIcon priorityId={task.priority} priorities={allPriorities} className="w-3.5 h-3.5 shrink-0" />
                           </span>
                         </td>
 
                         <td className="py-3 px-4 whitespace-nowrap capitalize text-slate-600">{task.type}</td>
 
                         <td className="py-3 px-4 whitespace-nowrap text-slate-600 tabular-nums">
-                          {new Date(task.endDate).toLocaleDateString([], {
-                            month: 'short',
-                            day: 'numeric',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
+                          {formatShortDateWithDayInitial(task.endDate, { includeTime: true })}
                         </td>
 
                         <td className="py-3 px-4 whitespace-nowrap text-slate-500">
@@ -765,23 +754,26 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                                   Ciclo {cycle.recurrenceIndex || 1}/{cycle.recurrenceTotal || cycles.length}
                                 </span>
                                 <span className="ml-2 text-slate-400 tabular-nums">
-                                  {new Date(cycle.startDate).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' })} →{' '}
-                                  {new Date(cycle.endDate).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' })}
+                                  {formatShortDateWithDayInitial(cycle.startDate)} →{' '}
+                                  {formatShortDateWithDayInitial(cycle.endDate)}
                                 </span>
                               </td>
                               {isMasterView && <td className="py-2 px-4 text-slate-400">—</td>}
                               <td className="py-2 px-4 whitespace-nowrap capitalize text-slate-600">
                                 {cycle.status.replace('_', ' ')}
                               </td>
-                              <td className="py-2 px-4 text-slate-400 capitalize">{cycle.priority}</td>
+                              <td className="py-2 px-4">
+                                <span
+                                  className="inline-flex items-center justify-center p-1 rounded-md bg-white/80 border border-slate-200/70"
+                                  title={`Prioridad: ${cycle.priority}`}
+                                  aria-label={`Prioridad: ${cycle.priority}`}
+                                >
+                                  <PriorityIcon priorityId={cycle.priority} priorities={allPriorities} className="w-3 h-3 shrink-0" />
+                                </span>
+                              </td>
                               <td className="py-2 px-4 text-slate-400 capitalize">{cycle.type}</td>
                               <td className="py-2 px-4 whitespace-nowrap text-slate-500 tabular-nums">
-                                {new Date(cycle.endDate).toLocaleDateString([], {
-                                  month: 'short',
-                                  day: 'numeric',
-                                  hour: '2-digit',
-                                  minute: '2-digit',
-                                })}
+                                {formatShortDateWithDayInitial(cycle.endDate, { includeTime: true })}
                               </td>
                               <td className="py-2 px-4 text-indigo-500 font-semibold tabular-nums">
                                 Ciclo {cycle.recurrenceIndex || 1} de {cycle.recurrenceTotal || cycles.length}

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { TaskItem, Board } from '../types';
 import { calculateTimeLevel } from '../utils/timeColor';
 import { isTaskOccurringOnDate } from '../utils/recurrence';
+import { PriorityIcon } from './PriorityIcon';
 import {
   ChevronLeft,
   ChevronRight,
@@ -10,7 +11,6 @@ import {
   Calendar as CalendarIcon,
   X,
   ChevronRight as ArrowRight,
-  Flag,
   CheckCircle2,
 } from 'lucide-react';
 
@@ -286,8 +286,12 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                             {timeCalc.remainingText}
                           </span>
 
-                          <span className="text-[10px] capitalize font-medium text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">
-                            {task.priority}
+                          <span
+                            className="inline-flex items-center justify-center bg-slate-100 px-1.5 py-0.5 rounded"
+                            title={`Prioridad: ${task.priority}`}
+                            aria-label={`Prioridad: ${task.priority}`}
+                          >
+                            <PriorityIcon priorityId={task.priority} className="w-3 h-3 shrink-0" />
                           </span>
                         </div>
 

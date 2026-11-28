@@ -2,6 +2,8 @@ import React, { useState, useRef, useMemo, useEffect } from 'react';
 import { TaskItem, CustomTag, Board, CustomPriorityDefinition } from '../types';
 import { calculateTimeLevel } from '../utils/timeColor';
 import { sortTasksByPriorityAndUrgency, sortTasksByDeadlineAndPriority } from '../utils/prioritySort';
+import { formatShortDateWithDayInitial } from '../utils/dateFormat';
+import { PriorityIcon } from './PriorityIcon';
 import { ChevronLeft, ChevronRight, Calendar, ZoomIn, ZoomOut, Clock, ArrowUpDown, ChevronDown } from 'lucide-react';
 import { OptionPickerModal, PickerOption } from './OptionPickerModal';
 
@@ -237,8 +239,8 @@ export const GanttView: React.FC<GanttViewProps> = ({
         <div className="min-w-[700px]">
           {/* Header Days Row */}
           <div className="flex border-b border-slate-200 bg-slate-100/70 text-[11px] font-bold text-slate-600 sticky top-0 z-10">
-            <div className="w-56 shrink-0 p-2.5 border-r border-slate-200 bg-slate-100">
-              Tarea / Semáforo
+            <div className="w-60 sm:w-64 shrink-0 p-2.5 border-r border-slate-200 bg-slate-100">
+              Tarea / Fechas / Semáforo
             </div>
             <div className="flex-1 flex">
               {daysList.map((day, idx) => {
@@ -298,11 +300,11 @@ export const GanttView: React.FC<GanttViewProps> = ({
                   <div
                     key={`${task.id}-${idx}`}
                     onClick={() => onSelectTask(task)}
-                    className="flex items-center hover:bg-slate-50 cursor-pointer group transition-colors relative h-12"
+                    className="flex items-center hover:bg-slate-50 cursor-pointer group transition-colors relative min-h-[54px]"
                   >
                     {/* Left Meta Column */}
-                    <div className="w-56 shrink-0 px-3 py-1.5 border-r border-slate-200 flex items-center justify-between gap-1.5 overflow-hidden">
-                      <div className="truncate">
+                    <div className="w-60 sm:w-64 shrink-0 px-3 py-1.5 border-r border-slate-200 flex items-center justify-between gap-1.5 overflow-hidden">
+                      <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex items-center gap-1.5 truncate">
                           {isMasterView && (() => {
                             const taskBoard = allBoards?.find((b) => b.id === task.boardId);
@@ -318,9 +320,17 @@ export const GanttView: React.FC<GanttViewProps> = ({
                             {task.title}
                           </span>
                         </div>
-                        <span className="text-[10px] text-slate-400 block truncate capitalize">
-                          {task.status.replace('_', ' ')} • {task.priority}
-                        </span>
+                        <div className="flex items-center gap-1.5 text-[10px] text-slate-500 truncate capitalize">
+                          <span title={`Prioridad: ${task.priority}`} className="inline-flex items-center shrink-0">
+                            <PriorityIcon priorityId={task.priority} priorities={allPriorities} className="w-3 h-3 shrink-0" />
+                          </span>
+                          <span>{task.status.replace('_', ' ')}</span>
+                        </div>
+                        <div className="text-[10px] text-slate-500 font-medium truncate tabular-nums">
+                          <span>Ini: {formatShortDateWithDayInitial(task.startDate)}</span>
+                          <span className="mx-1 text-slate-300">·</span>
+                          <span>Fin: {formatShortDateWithDayInitial(task.endDate)}</span>
+                        </div>
                       </div>
                       <span
                         className={`w-2.5 h-2.5 rounded-full shrink-0 shadow-2xs ${
@@ -367,7 +377,7 @@ export const GanttView: React.FC<GanttViewProps> = ({
                           left: `${leftPos}%`,
                           width: `${widthPercent}%`,
                         }}
-                        title={`${task.title} (${new Date(task.startDate).toLocaleDateString()} a ${new Date(task.endDate).toLocaleDateString()}) - ${timeCalc.remainingText}`}
+                        title={`${task.title} (${formatShortDateWithDayInitial(task.startDate)} a ${formatShortDateWithDayInitial(task.endDate)}) - ${timeCalc.remainingText}`}
                       >
                         <span className="truncate">{task.title}</span>
                         <span className="ml-1 text-[9px] opacity-80 shrink-0">

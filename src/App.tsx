@@ -395,7 +395,7 @@ export default function App() {
             changedTasks.forEach((incoming) => {
               const idx = next.findIndex((t) => t.id === incoming.id);
               if (idx >= 0) {
-                next[idx] = { ...next[idx], ...incoming };
+                next[idx] = incoming;
               } else {
                 next.unshift(incoming);
               }
@@ -1089,7 +1089,11 @@ export default function App() {
     const exists = Boolean(originalTask);
 
     // Si estaba editando toda la serie y desactivó la periodicidad, consolidar la serie en una sola tarea
-    if (editScope === 'series' && originalTask?.recurrenceSeriesId && !taskToSave.recurrence?.enabled) {
+    if (
+      originalTask?.recurrenceSeriesId &&
+      !taskToSave.recurrence?.enabled &&
+      (editScope === 'series' || tasks.filter((t) => t.recurrenceSeriesId === originalTask.recurrenceSeriesId).length <= 1)
+    ) {
       const { consolidatedTask, removedTaskIds } = consolidateSeriesToSingleTask(tasks, taskToSave);
       const datesChangedManually =
         taskToSave.startDate !== originalTask.startDate || taskToSave.endDate !== originalTask.endDate;
@@ -1233,10 +1237,25 @@ export default function App() {
           setConfirmModal((prev) => ({ ...prev, isOpen: false }));
         },
         onCancel: () => {
-          const updated = tasks.filter((t) => t.id !== taskId);
+          const remainingInSeries = tasks.filter(
+            (t) => t.id !== taskId && t.recurrenceSeriesId === seriesId
+          );
+          let updated = tasks.filter((t) => t.id !== taskId);
+          let updatedSibling: TaskItem | null = null;
+          if (remainingInSeries.length === 1) {
+            const lone = { ...remainingInSeries[0] };
+            delete lone.recurrenceSeriesId;
+            delete lone.recurrenceIndex;
+            delete lone.recurrenceTotal;
+            updatedSibling = lone;
+            updated = updated.map((t) => (t.id === lone.id ? lone : t));
+          }
           updateTasks(updated);
           if (currentUser && realtimeSyncEnabled) {
             deleteSingleTaskFromCloud(currentUser, taskId);
+            if (updatedSibling) {
+              syncSingleTaskToCloud(currentUser, updatedSibling);
+            }
           }
           setConfirmModal((prev) => ({ ...prev, isOpen: false }));
         },

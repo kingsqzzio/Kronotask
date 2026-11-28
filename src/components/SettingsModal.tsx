@@ -31,12 +31,13 @@ import {
   BoardExportPackage,
 } from '../utils/boardTransfer';
 import { OptionPickerModal, PickerOption } from './OptionPickerModal';
+import { PriorityIcon } from './PriorityIcon';
 import {
   X,
   Settings,
   FolderKanban,
   Tag,
-  Flag,
+  Flame,
   Layers,
   Palette,
   Plus,
@@ -475,7 +476,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       id: 'priorities' as const,
       label: 'Prioridades / Criticidad',
       description: 'Niveles de criticidad y colores',
-      icon: Flag,
+      icon: Flame,
       color: 'text-rose-600',
       bg: 'bg-rose-50',
     },
@@ -1738,7 +1739,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className="flex items-center justify-between p-2.5 rounded-xl border border-slate-200 bg-white text-xs font-bold"
                   >
                     <div className="flex items-center gap-2">
-                      <span className="w-3 h-3 rounded-full" style={{ backgroundColor: p.color }} />
+                      <PriorityIcon priorityId={p.id} priorities={priorities} className="w-4 h-4 shrink-0" />
+                      <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: p.color }} />
                       <span>{p.name}</span>
                     </div>
                     {priorities.length > 1 && (

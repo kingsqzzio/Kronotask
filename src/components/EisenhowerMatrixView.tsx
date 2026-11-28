@@ -395,8 +395,10 @@ export const EisenhowerMatrixView: React.FC<EisenhowerMatrixViewProps> = ({
                         key={`${task.id}-${idx}`}
                         task={task}
                         allTags={allTags}
+                        allPriorities={allPriorities}
                         board={allBoards?.find((b) => b.id === task.boardId)}
                         isMasterView={isMasterView}
+                        showStatusArrows={false}
                         onSelect={onSelectTask}
                         onStatusChange={onStatusChange}
                         onDragStart={handleDragStart}

@@ -17,6 +17,7 @@ import { ConfirmationModal } from './ConfirmationModal';
 import { checkTaskCollisionWithExisting } from '../utils/collisionUtils';
 import { OptionPickerModal } from './OptionPickerModal';
 import { CustomDateTimePicker } from './CustomDateTimePicker';
+import { PriorityIcon } from './PriorityIcon';
 import {
   X,
   Calendar,
@@ -32,7 +33,6 @@ import {
   FileText,
   Check,
   ChevronDown,
-  Flag,
   PlusCircle,
   StopCircle,
   Layers,
@@ -482,6 +482,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         }
       : undefined;
 
+    const shouldClearSeries = !isSingleCycleEdit && !effectiveRecurrence;
     const updatedTask: TaskItem = {
       id: task ? task.id : `task-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
       boardId,
@@ -498,9 +499,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       completedAt: status === 'done' ? task?.completedAt || new Date().toISOString() : null,
       tags: selectedTags,
       recurrence: effectiveRecurrence,
-      recurrenceSeriesId: task?.recurrenceSeriesId,
-      recurrenceIndex: task?.recurrenceIndex,
-      recurrenceTotal: task?.recurrenceTotal,
+      recurrenceSeriesId: shouldClearSeries ? undefined : task?.recurrenceSeriesId,
+      recurrenceIndex: shouldClearSeries ? undefined : task?.recurrenceIndex,
+      recurrenceTotal: shouldClearSeries ? undefined : task?.recurrenceTotal,
       reminders,
       attachments,
       comments,
@@ -624,7 +625,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 flex-wrap">
                 <h4 className="text-sm font-bold text-slate-900">Periodicidad de la Tarea</h4>
-                {spanDays > 2 && !task?.recurrenceSeriesId && (
+                {isMicrotaskMode && (
                   <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 border border-indigo-200">
                     Auto &gt; 2 días · Microtareas
                   </span>
@@ -1530,7 +1531,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                       className="w-full flex items-center justify-between px-3.5 py-2.5 text-xs sm:text-sm bg-slate-50 hover:bg-slate-100/90 border border-slate-300 rounded-xl focus:bg-white text-slate-900 font-medium cursor-pointer capitalize transition-colors"
                     >
                       <div className="flex items-center gap-2 truncate">
-                        <Flag className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        <PriorityIcon priorityId={priority} priorities={allPriorities} className="w-3.5 h-3.5 shrink-0" />
                         <span className="truncate">{selectedPriorityObj?.name || priority}</span>
                       </div>
                       <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
@@ -2166,7 +2167,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
           <div className="bg-white rounded-2xl shadow-2xl max-w-sm w-full border border-slate-200 overflow-hidden animate-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between p-4 border-b border-slate-100 bg-slate-50">
               <div className="flex items-center gap-2">
-                <Flag className="w-4 h-4 text-slate-700" />
+                <PriorityIcon priorityId={priority} priorities={allPriorities} className="w-4 h-4 shrink-0" />
                 <h3 className="text-sm font-bold text-slate-800">Seleccionar Prioridad</h3>
               </div>
               <button
@@ -2195,7 +2196,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                     }`}
                   >
                     <div className="flex items-center gap-2.5">
-                      <Flag className="w-4 h-4 text-slate-600" />
+                      <PriorityIcon priorityId={p.id} priorities={allPriorities} className="w-4 h-4 shrink-0" />
                       <span className="text-xs text-slate-900">{p.name}</span>
                     </div>
                     {isSelected && <Check className="w-4 h-4 text-blue-600 shrink-0" />}

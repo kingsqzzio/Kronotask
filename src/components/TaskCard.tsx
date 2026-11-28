@@ -1,11 +1,12 @@
 import React from 'react';
-import { TaskItem, CustomTag, Board, BackgroundTone } from '../types';
+import { TaskItem, CustomTag, Board, BackgroundTone, CustomPriorityDefinition } from '../types';
 import { calculateTimeLevel } from '../utils/timeColor';
 import { detectTaskStatusMismatch, calculateTaskUrgencyInfo, getQuadrantStyle } from '../utils/prioritySort';
 import { formatRecurrenceLabel } from '../utils/recurrence';
+import { PriorityIcon } from './PriorityIcon';
+import { formatShortDateWithDayInitial } from '../utils/dateFormat';
 import {
   CheckCircle2,
-  Flag,
   Hourglass,
   ArrowRight,
   ArrowLeft,
@@ -23,20 +24,11 @@ const formatCardDate = (dateStr?: string | null): string => {
   try {
     const d = new Date(dateStr);
     if (isNaN(d.getTime())) return '';
-    const months = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
-    const day = d.getDate();
-    const month = months[d.getMonth()] || '';
-    const hours = d.getHours();
-    const minutes = d.getMinutes();
-    const currentYear = new Date().getFullYear();
-    const yearPart = d.getFullYear() !== currentYear ? ` ${d.getFullYear()}` : '';
-
-    if (hours !== 0 || minutes !== 0) {
-      const hh = String(hours).padStart(2, '0');
-      const mm = String(minutes).padStart(2, '0');
-      return `${day} ${month}${yearPart}, ${hh}:${mm}`;
-    }
-    return `${day} ${month}${yearPart}`;
+    const hasTime = d.getHours() !== 0 || d.getMinutes() !== 0;
+    return formatShortDateWithDayInitial(d, {
+      includeTime: hasTime,
+      includeYearIfDifferent: true,
+    });
   } catch {
     return '';
   }
@@ -63,8 +55,10 @@ const formatFullDateTime = (dateStr?: string | null): string => {
 interface TaskCardProps {
   task: TaskItem;
   allTags: CustomTag[];
+  allPriorities?: CustomPriorityDefinition[];
   board?: Board;
   isMasterView?: boolean;
+  showStatusArrows?: boolean;
   onSelect: (task: TaskItem) => void;
   onStatusChange: (taskId: string, newStatus: TaskItem['status']) => void;
   onDragStart?: (e: React.DragEvent, taskId: string) => void;
@@ -74,8 +68,10 @@ interface TaskCardProps {
 export const TaskCard: React.FC<TaskCardProps> = ({
   task,
   allTags,
+  allPriorities,
   board,
   isMasterView,
+  showStatusArrows = true,
   onSelect,
   onStatusChange,
   onDragStart,
@@ -264,32 +260,32 @@ export const TaskCard: React.FC<TaskCardProps> = ({
         )}
       </div>
 
-      {/* Fila 2 (Abajo): Tiempo Queda/Inicia con Fecha Fin, Tablero, Criticidad y Flechas */}
-      <div className="flex items-center justify-between gap-1 mt-0.5 min-w-0">
-        <div className="flex items-center gap-1 min-w-0 flex-1 overflow-hidden">
-          {/* 1. Tiempo Queda / Inicia con Horas y Minutos + Fecha Fin */}
+      {/* Fila 2 (Abajo): Tiempo/Fecha Fin a la izquierda + Tablero y Prioridad alineados a la derecha */}
+      <div className="flex items-center justify-between gap-1.5 mt-0.5 min-w-0">
+        {/* 1. Tiempo Queda / Inicia con Horas y Minutos + Fecha Fin */}
+        <span
+          className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded font-extrabold text-[10px] leading-tight min-w-0 truncate ${timeCalc.badgeBg}`}
+          title={`Nivel ${timeCalc.label}: ${timeCalc.remainingText}${task.endDate ? ` | Fecha fin (entrega): ${formatFullDateTime(task.endDate)}` : ''}`}
+        >
           <span
-            className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded font-extrabold text-[10px] leading-tight shrink-0 ${timeCalc.badgeBg}`}
-            title={`Nivel ${timeCalc.label}: ${timeCalc.remainingText}${task.endDate ? ` | Fecha fin (entrega): ${formatFullDateTime(task.endDate)}` : ''}`}
-          >
-            <span
-              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                timeCalc.isOverdue && !isDone
-                  ? 'bg-amber-400 animate-ping'
-                  : timeCalc.level === 'red'
-                  ? 'bg-rose-500 animate-pulse'
-                  : 'bg-current'
-              }`}
-            />
-            <span className="truncate">{timeCalc.remainingText}</span>
-            {task.endDate && (
-              <span className="opacity-80 font-semibold border-l border-current/30 pl-1 shrink-0">
-                Fin: {formatCardDate(task.endDate)}
-              </span>
-            )}
-          </span>
+            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+              timeCalc.isOverdue && !isDone
+                ? 'bg-amber-400 animate-ping'
+                : timeCalc.level === 'red'
+                ? 'bg-rose-500 animate-pulse'
+                : 'bg-current'
+            }`}
+          />
+          <span className="truncate">{timeCalc.remainingText}</span>
+          {task.endDate && (
+            <span className="opacity-80 font-semibold border-l border-current/30 pl-1 shrink-0">
+              Fin: {formatCardDate(task.endDate)}
+            </span>
+          )}
+        </span>
 
-          {/* 2. Tablero / Etiqueta */}
+        {/* 2. Tablero / Etiqueta, Prioridad y Flechas (alineados a la derecha) */}
+        <div className="flex items-center gap-1 shrink-0 ml-auto">
           {board ? (
             <span
               className="inline-flex items-center px-1.5 py-0.2 rounded text-white font-bold text-[10px] leading-tight shrink-0 shadow-2xs max-w-[85px]"
@@ -307,34 +303,34 @@ export const TaskCard: React.FC<TaskCardProps> = ({
             </span>
           ) : null}
 
-          {/* 3. Criticidad */}
           <span
-            className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded font-bold text-[10px] leading-tight border shrink-0 ${criticidadClass}`}
-            title={`Criticidad: ${task.priority}`}
+            className={`inline-flex items-center justify-center px-1.5 py-0.5 rounded border shrink-0 ${criticidadClass}`}
+            title={`Prioridad: ${task.priority}`}
+            aria-label={`Prioridad: ${task.priority}`}
           >
-            <Flag className="w-2.5 h-2.5 text-slate-500 shrink-0" />
-            <span className="capitalize">{task.priority}</span>
+            <PriorityIcon priorityId={task.priority} priorities={allPriorities} className="w-3 h-3 shrink-0" />
           </span>
-        </div>
 
-        {/* 4. Flechas para cambiar de estado */}
-        <div className="flex items-center shrink-0 opacity-60 group-hover:opacity-100 transition-opacity">
-          <button
-            type="button"
-            onClick={handleMoveLeft}
-            className={`p-0.5 rounded transition-colors cursor-pointer ${arrowBtnHover}`}
-            title="Mover a estado anterior"
-          >
-            <ArrowLeft className="w-3 h-3" />
-          </button>
-          <button
-            type="button"
-            onClick={handleMoveRight}
-            className={`p-0.5 rounded transition-colors cursor-pointer ${arrowBtnHover}`}
-            title="Mover a siguiente estado"
-          >
-            <ArrowRight className="w-3 h-3" />
-          </button>
+          {showStatusArrows && (
+            <div className="flex items-center shrink-0 opacity-60 group-hover:opacity-100 transition-opacity">
+              <button
+                type="button"
+                onClick={handleMoveLeft}
+                className={`p-0.5 rounded transition-colors cursor-pointer ${arrowBtnHover}`}
+                title="Mover a estado anterior"
+              >
+                <ArrowLeft className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={handleMoveRight}
+                className={`p-0.5 rounded transition-colors cursor-pointer ${arrowBtnHover}`}
+                title="Mover a siguiente estado"
+              >
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

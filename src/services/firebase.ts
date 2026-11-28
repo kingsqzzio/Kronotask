@@ -440,7 +440,7 @@ export async function syncSingleTaskToCloud(
     if (!userDocKey || !task?.id) return;
     const taskRef = doc(db, 'user_data', userDocKey, 'tasks', task.id);
     const cleanPayload = JSON.parse(JSON.stringify(task));
-    await setDoc(taskRef, cleanPayload, { merge: true });
+    await setDoc(taskRef, cleanPayload);
   } catch (e) {
     console.warn(`[Realtime Sync] Error syncing single task ${task?.id}:`, e);
   }
