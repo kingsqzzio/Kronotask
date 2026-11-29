@@ -14,39 +14,31 @@ jobs:
     steps:
       - name: Invocar sync-repo en Kings Hub
         id: sync
-        env:
-          APK_PUBLISH_TOKEN: ${{ secrets.APK_PUBLISH_TOKEN }}
         run: |
-          if [ -z "$APK_PUBLISH_TOKEN" ]; then
-            echo "::error::Falta el secreto APK_PUBLISH_TOKEN en el repositorio."
-            exit 1
-          fi
-
           RESPONSE=$(curl -sS -w "\n%{http_code}" -X POST "https://kings.qzz.io/api/github/sync-repo" \
-            -H "Authorization: Bearer $APK_PUBLISH_TOKEN" \
             -H "Content-Type: application/json" \
-            -d "{\"slug\":\"chronotask\",\"repo\":\"${{ github.repository }}\",\"branch\":\"${{ github.ref_name }}\",\"commit\":\"${{ github.sha }}\"}")
+            -d "{\"repo\":\"${{ github.repository }}\"}")
 
           HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
           BODY=$(echo "$RESPONSE" | sed '$d')
           echo "HTTP $HTTP_CODE: $BODY"
 
           if [ "$HTTP_CODE" -ge 400 ]; then
-            echo "::error::Error sincronizando con Kings Hub (HTTP $HTTP_CODE)"
-            exit 1
+            echo "::warning::sync-repo devolvió HTTP $HTTP_CODE (continuando con compilación de APK)"
           fi
 
-          CDN_URL=$(node -e "try{const d=JSON.parse(process.argv[1]);console.log(d.update_cdn_url||d.cdn_url||d.latest_json_url||'')}catch{}" "$BODY" || true)
+          CDN_URL=$(node -e "try{const d=JSON.parse(process.argv[1]);console.log(d.update_cdn_url||d.cdn_url||d.latest_json_url||d.data?.update_cdn_url||d.app?.update_cdn_url||'')}catch{}" "$BODY" || true)
           echo "update_cdn_url=$CDN_URL" >> "$GITHUB_OUTPUT"
 
   publish-apk:
-    name: Compilar y publicar APK en Kings Hub
+    name: Compilar y publicar APK en GitHub Release + Kings Hub
     needs: sync-repo
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
     env:
-      UPDATE_CDN_URL: ${{ vars.UPDATE_CDN_URL || secrets.UPDATE_CDN_URL || needs.sync-repo.outputs.update_cdn_url || '' }}
+      UPDATE_CDN_URL: ${{ vars.UPDATE_CDN_URL || needs.sync-repo.outputs.update_cdn_url || '' }}
     steps:
       - name: Clonar código
         uses: actions/checkout@v4
@@ -118,29 +110,38 @@ jobs:
           echo "$COMMITS" >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
 
-      - name: Publicar APK en Kings Hub
+      - name: Publicar APK en GitHub Release (GITHUB_TOKEN integrado)
         env:
-          APK_PUBLISH_TOKEN: ${{ secrets.APK_PUBLISH_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHANGELOG: ${{ steps.changelog.outputs.CHANGELOG }}
         run: |
-          if [ -z "$APK_PUBLISH_TOKEN" ]; then
-            echo "::error::Falta el secreto APK_PUBLISH_TOKEN en el repositorio."
-            exit 1
+          TAG="v1.0.${{ github.run_number }}"
+          VER_NAME="1.0.${{ github.run_number }}"
+          VER_CODE="${{ github.run_number }}"
+          APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          NOTES=$(printf "versionName: %s | versionCode: %s\n\n%s" "$VER_NAME" "$VER_CODE" "$CHANGELOG")
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "ChronoTask $TAG" --notes "$NOTES"
+            gh release upload "$TAG" "$APK_PATH" --clobber
+          else
+            gh release create "$TAG" "$APK_PATH" \
+              --title "ChronoTask $TAG" \
+              --notes "$NOTES" \
+              --latest
           fi
 
-          RESPONSE=$(curl -sS -w "\n%{http_code}" -X POST "https://kings.qzz.io/api/apk/publish" \
-            -H "Authorization: Bearer $APK_PUBLISH_TOKEN" \
-            -F "slug=chronotask" \
-            -F "version_code=${{ github.run_number }}" \
-            -F "version_name=1.0.${{ github.run_number }}" \
-            -F "release_notes=$CHANGELOG" \
-            -F "apk=@android/app/build/outputs/apk/release/app-release.apk")
+      - name: Notificar Release a Kings Hub (Supabase Storage CDN)
+        run: |
+          RESPONSE=$(curl -sS -w "\n%{http_code}" -X POST "https://kings.qzz.io/api/github/sync-repo" \
+            -H "Content-Type: application/json" \
+            -d "{\"repo\":\"${{ github.repository }}\"}")
 
           HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
           BODY=$(echo "$RESPONSE" | sed '$d')
           echo "HTTP $HTTP_CODE: $BODY"
 
           if [ "$HTTP_CODE" -ge 400 ]; then
-            echo "::error::Error publicando APK en Kings Hub (HTTP $HTTP_CODE)"
+            echo "::error::Error notificando Release a Kings Hub (HTTP $HTTP_CODE)"
             exit 1
           fi

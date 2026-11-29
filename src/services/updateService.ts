@@ -123,7 +123,7 @@ export async function checkAppUpdates(cdnUrl = UPDATE_CDN_URL): Promise<ReleaseI
 
   if (!resolvedCdnUrl) {
     throw new Error(
-      'No hay URL de actualizaciones configurada (UPDATE_CDN_URL vacía en la compilación del APK). Configura el secreto/variable UPDATE_CDN_URL en GitHub o indícame la URL de latest.json.'
+      'No hay URL de actualizaciones configurada (UPDATE_CDN_URL vacía en la compilación del APK). Se asigna automáticamente al sincronizar con Kings Hub.'
     );
   }
 

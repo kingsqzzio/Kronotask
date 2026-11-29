@@ -1,12 +1,10 @@
 name: Compilar APK Android y Publicar Release
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
 
 env:
-  UPDATE_CDN_URL: ${{ vars.UPDATE_CDN_URL || secrets.UPDATE_CDN_URL || '' }}
+  UPDATE_CDN_URL: ${{ vars.UPDATE_CDN_URL || '' }}
 
 jobs:
   build-apk:
@@ -86,6 +84,8 @@ jobs:
           tag_name: v1.0.${{ github.run_number }}
           name: "KronoTask v1.0.${{ github.run_number }}"
           body: |
+            versionName: 1.0.${{ github.run_number }} | versionCode: ${{ github.run_number }}
+
             ${{ steps.changelog.outputs.CHANGELOG }}
           draft: false
           prerelease: false
