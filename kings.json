@@ -5,6 +5,10 @@
   "category": "utilities",
   "route_path": "/chronotask/",
   "render_url": "auto",
+  "render_type": "web_service",
+  "build_command": "npm install --include=dev && npm run build",
+  "start_command": "npm start",
   "status": "active",
+  "is_public": false,
   "image": "/chronotask/cover.png"
 }

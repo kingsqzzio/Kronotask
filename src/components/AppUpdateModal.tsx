@@ -56,6 +56,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ isOpen, onClose 
       setReleaseInfo(info);
       setIsDownloaded(ready);
     } catch (err: any) {
+      setReleaseInfo(null);
       setErrorMessage(err.message || 'No se pudo verificar actualizaciones.');
     } finally {
       setIsLoading(false);
@@ -139,7 +140,10 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ isOpen, onClose 
               <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
                 Versión instalada
               </span>
-              <span className="text-sm font-black text-slate-800">v{APP_CURRENT_VERSION}</span>
+              <span className="text-sm font-black text-slate-800">
+                v{releaseInfo?.currentVersion || APP_CURRENT_VERSION}
+                {releaseInfo?.currentVersionCode ? ` (build ${releaseInfo.currentVersionCode})` : ''}
+              </span>
             </div>
             <button
               type="button"
@@ -283,7 +287,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ isOpen, onClose 
                       Tienes instalada la versión más reciente
                     </h4>
                     <p className="text-xs text-emerald-700 mt-1 font-medium">
-                      KronoTask v{APP_CURRENT_VERSION} está completamente al día.
+                      KronoTask v{releaseInfo.currentVersion} está completamente al día.
                     </p>
                   </div>
                 </div>

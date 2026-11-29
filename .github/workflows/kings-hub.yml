@@ -1,0 +1,146 @@
+name: Kings Hub Sync & APK Publish
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  sync-repo:
+    name: Sincronizar repositorio con Kings Hub
+    runs-on: ubuntu-latest
+    outputs:
+      update_cdn_url: ${{ steps.sync.outputs.update_cdn_url }}
+    steps:
+      - name: Invocar sync-repo en Kings Hub
+        id: sync
+        env:
+          APK_PUBLISH_TOKEN: ${{ secrets.APK_PUBLISH_TOKEN }}
+        run: |
+          if [ -z "$APK_PUBLISH_TOKEN" ]; then
+            echo "::error::Falta el secreto APK_PUBLISH_TOKEN en el repositorio."
+            exit 1
+          fi
+
+          RESPONSE=$(curl -sS -w "\n%{http_code}" -X POST "https://kings.qzz.io/api/github/sync-repo" \
+            -H "Authorization: Bearer $APK_PUBLISH_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"slug\":\"chronotask\",\"repo\":\"${{ github.repository }}\",\"branch\":\"${{ github.ref_name }}\",\"commit\":\"${{ github.sha }}\"}")
+
+          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
+          BODY=$(echo "$RESPONSE" | sed '$d')
+          echo "HTTP $HTTP_CODE: $BODY"
+
+          if [ "$HTTP_CODE" -ge 400 ]; then
+            echo "::error::Error sincronizando con Kings Hub (HTTP $HTTP_CODE)"
+            exit 1
+          fi
+
+          CDN_URL=$(node -e "try{const d=JSON.parse(process.argv[1]);console.log(d.update_cdn_url||d.cdn_url||d.latest_json_url||'')}catch{}" "$BODY" || true)
+          echo "update_cdn_url=$CDN_URL" >> "$GITHUB_OUTPUT"
+
+  publish-apk:
+    name: Compilar y publicar APK en Kings Hub
+    needs: sync-repo
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      UPDATE_CDN_URL: ${{ vars.UPDATE_CDN_URL || secrets.UPDATE_CDN_URL || needs.sync-repo.outputs.update_cdn_url || '' }}
+    steps:
+      - name: Clonar código
+        uses: actions/checkout@v4
+
+      - name: Configurar Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Configurar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Instalar dependencias
+        run: npm install --legacy-peer-deps
+
+      - name: Compilar frontend web para APK (Vite)
+        env:
+          VITE_BASE_PATH: /
+          VITE_APP_VERSION: 1.0.${{ github.run_number }}
+          VITE_APP_VERSION_CODE: ${{ github.run_number }}
+          VITE_UPDATE_CDN_URL: ${{ env.UPDATE_CDN_URL }}
+        run: npm run build
+
+      - name: Sincronizar Capacitor con Android
+        run: npx cap sync android
+
+      - name: Permisos de ejecución a Gradle
+        run: chmod +x android/gradlew
+
+      - name: Asegurar Keystore de firma único y permanente
+        run: |
+          mkdir -p android/app
+          if [ ! -f android/app/release.keystore ] || [ ! -s android/app/release.keystore ]; then
+            echo "Restaurando keystore permanente de firma fija..."
+            echo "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" | base64 -d > android/app/release.keystore
+          fi
+          echo "Keystore permanente verificado con éxito (tamaño: $(wc -c < android/app/release.keystore) bytes)."
+
+      - name: Compilar APK Firmado
+        run: |
+          cd android
+          ./gradlew assembleRelease -PversionCode=${{ github.run_number }} -PversionName=1.0.${{ github.run_number }} -PUPDATE_CDN_URL="${{ env.UPDATE_CDN_URL }}" -PreleaseKeyAlias=kronotask -PreleaseKeyPassword=kronotask -PreleaseStorePassword=kronotask --stacktrace
+
+      - name: Verificar tamaño APK (< 50 MB)
+        run: |
+          APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "::error::No se encontró el APK generado en $APK_PATH"
+            exit 1
+          fi
+          APK_SIZE=$(wc -c < "$APK_PATH")
+          echo "Tamaño del APK: $APK_SIZE bytes"
+          if [ "$APK_SIZE" -ge 52428800 ]; then
+            echo "::error::El APK supera el límite de 50 MB ($APK_SIZE bytes)"
+            exit 1
+          fi
+
+      - name: Generar notas de novedades (Changelog)
+        id: changelog
+        run: |
+          COMMITS=$(git log -n 5 --no-merges --pretty=format:"• %s" | grep -v "Merge" || true)
+          if [ -z "$COMMITS" ]; then
+            COMMITS="• Mejoras en la estabilidad, interfaz móvil y corrección de errores."
+          fi
+          echo "CHANGELOG<<EOF" >> $GITHUB_OUTPUT
+          echo "$COMMITS" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Publicar APK en Kings Hub
+        env:
+          APK_PUBLISH_TOKEN: ${{ secrets.APK_PUBLISH_TOKEN }}
+          CHANGELOG: ${{ steps.changelog.outputs.CHANGELOG }}
+        run: |
+          if [ -z "$APK_PUBLISH_TOKEN" ]; then
+            echo "::error::Falta el secreto APK_PUBLISH_TOKEN en el repositorio."
+            exit 1
+          fi
+
+          RESPONSE=$(curl -sS -w "\n%{http_code}" -X POST "https://kings.qzz.io/api/apk/publish" \
+            -H "Authorization: Bearer $APK_PUBLISH_TOKEN" \
+            -F "slug=chronotask" \
+            -F "version_code=${{ github.run_number }}" \
+            -F "version_name=1.0.${{ github.run_number }}" \
+            -F "release_notes=$CHANGELOG" \
+            -F "apk=@android/app/build/outputs/apk/release/app-release.apk")
+
+          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
+          BODY=$(echo "$RESPONSE" | sed '$d')
+          echo "HTTP $HTTP_CODE: $BODY"
+
+          if [ "$HTTP_CODE" -ge 400 ]; then
+            echo "::error::Error publicando APK en Kings Hub (HTTP $HTTP_CODE)"
+            exit 1
+          fi

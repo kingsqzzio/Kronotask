@@ -460,18 +460,29 @@ export function stopRecurringSeriesAfter(
   );
   const nowIso = new Date().toISOString();
 
-  const updatedRemainingTasks: TaskItem[] = remainingSeriesTasks.map((t) => ({
-    ...t,
-    recurrenceTotal: newTotal,
-    recurrence: t.recurrence
-      ? {
-          ...t.recurrence,
-          endCondition: (t.recurrence.endCondition === 'never' ? 'count' : t.recurrence.endCondition) as RecurrenceRule['endCondition'],
-          repeatCount: newTotal,
-        }
-      : undefined,
-    updatedAt: nowIso,
-  }));
+  const clearSeriesMeta = remainingSeriesTasks.length <= 1;
+  const updatedRemainingTasks: TaskItem[] = remainingSeriesTasks.map((t, idx) => {
+    const base: TaskItem = {
+      ...t,
+      recurrence: t.recurrence
+        ? {
+            ...t.recurrence,
+            endCondition: (t.recurrence.endCondition === 'never' ? 'count' : t.recurrence.endCondition) as RecurrenceRule['endCondition'],
+            repeatCount: newTotal,
+          }
+        : undefined,
+      updatedAt: nowIso,
+    };
+    if (clearSeriesMeta) {
+      delete base.recurrenceSeriesId;
+      delete base.recurrenceIndex;
+      delete base.recurrenceTotal;
+    } else {
+      base.recurrenceIndex = idx + 1;
+      base.recurrenceTotal = newTotal;
+    }
+    return base;
+  });
 
   return {
     updatedRemainingTasks,
@@ -521,13 +532,13 @@ export function consolidateSeriesToSingleTask(
     endDate: latestEnd,
     status: allDone ? 'done' : someDone && referenceTask.status === 'todo' ? 'in_progress' : referenceTask.status,
     completedAt: allDone ? referenceTask.completedAt || nowIso : null,
-    recurrence: undefined,
-    recurrenceSeriesId: undefined,
-    recurrenceIndex: undefined,
-    recurrenceTotal: undefined,
     createdAt: firstCycle.createdAt || referenceTask.createdAt,
     updatedAt: nowIso,
   };
+  delete consolidatedTask.recurrence;
+  delete consolidatedTask.recurrenceSeriesId;
+  delete consolidatedTask.recurrenceIndex;
+  delete consolidatedTask.recurrenceTotal;
 
   return {
     consolidatedTask,

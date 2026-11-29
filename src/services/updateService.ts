@@ -102,8 +102,9 @@ export async function checkAppUpdates(cdnUrl = UPDATE_CDN_URL): Promise<ReleaseI
   let activeVersionCode = APP_CURRENT_VERSION_CODE;
   let activeVersionName = APP_CURRENT_VERSION;
   let resolvedCdnUrl = cdnUrl.trim();
+  const isNativeAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
 
-  if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
+  if (isNativeAndroid) {
     try {
       const info = await AppUpdater.getAppVersionInfo();
       if (typeof info.versionCode === 'number' && info.versionCode > 0) {
@@ -121,20 +122,39 @@ export async function checkAppUpdates(cdnUrl = UPDATE_CDN_URL): Promise<ReleaseI
   }
 
   if (!resolvedCdnUrl) {
+    throw new Error(
+      'No hay URL de actualizaciones configurada (UPDATE_CDN_URL vacía en la compilación del APK). Configura el secreto/variable UPDATE_CDN_URL en GitHub o indícame la URL de latest.json.'
+    );
+  }
+
+  if (isNativeAndroid) {
+    const nativeRes = await AppUpdater.checkForUpdates({ url: resolvedCdnUrl });
+    const latestVersionCode = Number(nativeRes?.latestVersionCode || 0);
+    const latestVersionName = String(nativeRes?.latestVersionName || activeVersionName).replace(/^v/i, '');
+    const apkDownloadUrl = String(nativeRes?.apkUrl || '').trim();
+    const sizeBytes = Number(nativeRes?.sizeBytes || 0);
+
+    const hasUpdateByCode = latestVersionCode > 0 ? latestVersionCode > activeVersionCode : false;
+    const hasUpdateBySemver =
+      latestVersionCode <= 0 ? compareVersions(latestVersionName, activeVersionName) > 0 : false;
+    const hasUpdate = Boolean(apkDownloadUrl) && (Boolean(nativeRes?.hasUpdate) || hasUpdateByCode || hasUpdateBySemver);
+
     return {
-      hasUpdate: false,
+      hasUpdate,
       currentVersion: activeVersionName,
       currentVersionCode: activeVersionCode,
-      latestVersion: activeVersionName,
-      latestVersionCode: activeVersionCode,
-      releaseNotes: `• Tu app está ejecutando la versión v${activeVersionName}.`,
-      apkDownloadUrl: '',
+      latestVersion: latestVersionName,
+      latestVersionCode: latestVersionCode || activeVersionCode,
+      releaseNotes: cleanReleaseNotes(nativeRes?.releaseNotes),
+      apkDownloadUrl,
+      apkSizeMb: sizeBytes > 0 ? Math.round((sizeBytes / (1024 * 1024)) * 10) / 10 : undefined,
+      releaseName: `v${latestVersionName}`,
     };
   }
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15_000);
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 15_000);
     const response = await fetch(resolvedCdnUrl, {
       method: 'GET',
       headers: { Accept: 'application/json' },
@@ -144,21 +164,13 @@ export async function checkAppUpdates(cdnUrl = UPDATE_CDN_URL): Promise<ReleaseI
     clearTimeout(timeoutId);
 
     if (!response.ok) {
-      return {
-        hasUpdate: false,
-        currentVersion: activeVersionName,
-        currentVersionCode: activeVersionCode,
-        latestVersion: activeVersionName,
-        latestVersionCode: activeVersionCode,
-        releaseNotes: `• Tu app está ejecutando la versión v${activeVersionName}. No hay nuevas versiones disponibles por el momento.`,
-        apkDownloadUrl: '',
-      };
+      throw new Error(`No se pudo consultar actualizaciones (HTTP ${response.status}).`);
     }
 
     const data = await response.json();
     const latestVersionCode = Number(data?.version_code ?? data?.versionCode ?? 0);
     const latestVersionName = String(
-      data?.version_name || data?.version || data?.tag_name || activeVersionName
+      data?.version_name || data?.versionName || data?.version || data?.tag_name || activeVersionName
     ).replace(/^v/i, '');
     const apkDownloadUrl = String(data?.apk_url || data?.apkUrl || '').trim();
     const sizeBytes = Number(data?.size_bytes || data?.sizeBytes || 0);
@@ -174,22 +186,15 @@ export async function checkAppUpdates(cdnUrl = UPDATE_CDN_URL): Promise<ReleaseI
       currentVersionCode: activeVersionCode,
       latestVersion: latestVersionName,
       latestVersionCode: latestVersionCode || activeVersionCode,
-      releaseNotes: cleanReleaseNotes(data?.release_notes || data?.notes || data?.changelog || data?.body),
+      releaseNotes: cleanReleaseNotes(data?.release_notes || data?.releaseNotes || data?.notes || data?.changelog || data?.body),
       apkDownloadUrl,
       apkSizeMb: sizeBytes > 0 ? Math.round((sizeBytes / (1024 * 1024)) * 10) / 10 : undefined,
       publishedAt: data?.published_at || data?.updated_at,
       releaseName: data?.name || `v${latestVersionName}`,
     };
-  } catch {
-    return {
-      hasUpdate: false,
-      currentVersion: activeVersionName,
-      currentVersionCode: activeVersionCode,
-      latestVersion: activeVersionName,
-      latestVersionCode: activeVersionCode,
-      releaseNotes: `• Tu app está ejecutando la versión oficial v${activeVersionName}.`,
-      apkDownloadUrl: '',
-    };
+  } catch (err: any) {
+    clearTimeout(timeoutId);
+    throw new Error(err?.message || 'Error al consultar el servidor de actualizaciones.');
   }
 }
 

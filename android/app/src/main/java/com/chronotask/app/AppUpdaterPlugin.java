@@ -64,6 +64,7 @@ public class AppUpdaterPlugin extends Plugin {
                 conn.setRequestMethod("GET");
                 conn.setRequestProperty("Accept", "application/json");
                 conn.setRequestProperty("Cache-Control", "no-cache");
+                conn.setUseCaches(false);
                 conn.setConnectTimeout(CDN_CHECK_TIMEOUT_MS);
                 conn.setReadTimeout(CDN_CHECK_TIMEOUT_MS);
                 conn.setInstanceFollowRedirects(true);
@@ -86,13 +87,16 @@ public class AppUpdaterPlugin extends Plugin {
                 }
 
                 JSONObject json = new JSONObject(sb.toString());
-                int latestVersionCode = json.optInt("version_code", 0);
+                int latestVersionCode = json.optInt("version_code", json.optInt("versionCode", 0));
                 String latestVersionName = json.optString("version_name",
-                    json.optString("version", BuildConfig.VERSION_NAME));
-                String apkUrl = json.optString("apk_url", "");
+                    json.optString("versionName",
+                        json.optString("version",
+                            json.optString("tag_name", BuildConfig.VERSION_NAME))));
+                String apkUrl = json.optString("apk_url", json.optString("apkUrl", "")).trim();
                 String releaseNotes = json.optString("release_notes",
-                    json.optString("notes", json.optString("changelog", "")));
-                long sizeBytes = json.optLong("size_bytes", 0);
+                    json.optString("releaseNotes",
+                        json.optString("notes", json.optString("changelog", ""))));
+                long sizeBytes = json.optLong("size_bytes", json.optLong("sizeBytes", 0));
 
                 boolean hasUpdate = latestVersionCode > BuildConfig.VERSION_CODE && !apkUrl.isEmpty();
 
@@ -183,6 +187,20 @@ public class AppUpdaterPlugin extends Plugin {
         return conn;
     }
 
+    private File getApkDestinationFile(Context context) {
+        File downloadDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        if (downloadDir == null) {
+            downloadDir = context.getExternalFilesDir(null);
+        }
+        if (downloadDir == null) {
+            downloadDir = context.getCacheDir();
+        }
+        if (!downloadDir.exists()) {
+            downloadDir.mkdirs();
+        }
+        return new File(downloadDir, "app-update.apk");
+    }
+
     @PluginMethod
     public void downloadApk(PluginCall call) {
         String apkUrl = call.getString("url");
@@ -192,20 +210,84 @@ public class AppUpdaterPlugin extends Plugin {
         }
 
         new Thread(() -> {
+            Context context = getContext();
+            File apkFile = getApkDestinationFile(context);
+            if (apkFile.exists()) {
+                apkFile.delete();
+            }
+
+            // Primary path: Android DownloadManager
+            try {
+                DownloadManager dm = (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);
+                if (dm != null) {
+                    DownloadManager.Request request = new DownloadManager.Request(Uri.parse(apkUrl));
+                    request.setTitle("Actualización ChronoTask");
+                    request.setDescription("Descargando nueva versión...");
+                    request.setMimeType("application/vnd.android.package-archive");
+                    request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                    request.setAllowedOverMetered(true);
+                    request.setAllowedOverRoaming(true);
+                    request.setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, "app-update.apk");
+
+                    long downloadId = dm.enqueue(request);
+                    long deadline = System.currentTimeMillis() + 180_000L;
+                    boolean dmSucceeded = false;
+
+                    while (System.currentTimeMillis() < deadline) {
+                        DownloadManager.Query query = new DownloadManager.Query().setFilterById(downloadId);
+                        try (android.database.Cursor cursor = dm.query(query)) {
+                            if (cursor == null || !cursor.moveToFirst()) {
+                                break;
+                            }
+                            int statusIdx = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS);
+                            int bytesIdx = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR);
+                            int totalIdx = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES);
+
+                            int status = statusIdx >= 0 ? cursor.getInt(statusIdx) : DownloadManager.STATUS_FAILED;
+                            long downloaded = bytesIdx >= 0 ? cursor.getLong(bytesIdx) : 0L;
+                            long total = totalIdx >= 0 ? cursor.getLong(totalIdx) : -1L;
+
+                            if (total > 0) {
+                                int progress = (int) Math.min(100, (downloaded * 100L) / total);
+                                JSObject progressObj = new JSObject();
+                                progressObj.put("progress", progress);
+                                progressObj.put("bytesDownloaded", downloaded);
+                                progressObj.put("totalBytes", total);
+                                notifyListeners("downloadProgress", progressObj);
+                            }
+
+                            if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                                dmSucceeded = apkFile.exists() && apkFile.length() > 100 * 1024;
+                                break;
+                            } else if (status == DownloadManager.STATUS_FAILED) {
+                                dm.remove(downloadId);
+                                break;
+                            }
+                        }
+                        Thread.sleep(350);
+                    }
+
+                    if (dmSucceeded) {
+                        JSObject completeObj = new JSObject();
+                        completeObj.put("success", true);
+                        completeObj.put("path", apkFile.getAbsolutePath());
+                        notifyListeners("downloadComplete", completeObj);
+                        call.resolve(completeObj);
+                        return;
+                    }
+                }
+            } catch (Exception dmErr) {
+                // Fall back to direct HTTP download with 60s timeout
+            }
+
+            // Fallback path: Direct HttpURLConnection with 60s timeout (for waking Render Free services)
             HttpURLConnection conn = null;
             try {
-                Context context = getContext();
-                conn = openApkConnectionWithTimeout(apkUrl);
-
-                int fileLength = conn.getContentLength();
-                File downloadDir = context.getExternalFilesDir(null);
-                if (downloadDir == null) {
-                    downloadDir = context.getCacheDir();
-                }
-                File apkFile = new File(downloadDir, "app-update.apk");
                 if (apkFile.exists()) {
                     apkFile.delete();
                 }
+                conn = openApkConnectionWithTimeout(apkUrl);
+                int fileLength = conn.getContentLength();
 
                 try (InputStream is = conn.getInputStream();
                      FileOutputStream fos = new FileOutputStream(apkFile)) {
@@ -248,11 +330,7 @@ public class AppUpdaterPlugin extends Plugin {
     public void checkDownloadedApk(PluginCall call) {
         try {
             Context context = getContext();
-            File downloadDir = context.getExternalFilesDir(null);
-            if (downloadDir == null) {
-                downloadDir = context.getCacheDir();
-            }
-            File apkFile = new File(downloadDir, "app-update.apk");
+            File apkFile = getApkDestinationFile(context);
             boolean exists = apkFile.exists() && apkFile.length() > 500 * 1024;
             JSObject res = new JSObject();
             res.put("exists", exists);
@@ -272,11 +350,7 @@ public class AppUpdaterPlugin extends Plugin {
     public void deleteDownloadedApk(PluginCall call) {
         try {
             Context context = getContext();
-            File downloadDir = context.getExternalFilesDir(null);
-            if (downloadDir == null) {
-                downloadDir = context.getCacheDir();
-            }
-            File apkFile = new File(downloadDir, "app-update.apk");
+            File apkFile = getApkDestinationFile(context);
             boolean deleted = false;
             if (apkFile.exists()) {
                 deleted = apkFile.delete();
@@ -295,11 +369,7 @@ public class AppUpdaterPlugin extends Plugin {
     public void installApk(PluginCall call) {
         try {
             Context context = getContext();
-            File downloadDir = context.getExternalFilesDir(null);
-            if (downloadDir == null) {
-                downloadDir = context.getCacheDir();
-            }
-            File apkFile = new File(downloadDir, "app-update.apk");
+            File apkFile = getApkDestinationFile(context);
             if (!apkFile.exists()) {
                 call.reject("No se encontró el archivo APK descargado. Por favor, descargue nuevamente.");
                 return;
@@ -329,11 +399,7 @@ public class AppUpdaterPlugin extends Plugin {
                 conn = openApkConnectionWithTimeout(apkUrl);
 
                 int fileLength = conn.getContentLength();
-                File downloadDir = context.getExternalFilesDir(null);
-                if (downloadDir == null) {
-                    downloadDir = context.getCacheDir();
-                }
-                File apkFile = new File(downloadDir, "app-update.apk");
+                File apkFile = getApkDestinationFile(context);
                 if (apkFile.exists()) {
                     apkFile.delete();
                 }
