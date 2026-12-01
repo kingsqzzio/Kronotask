@@ -135,13 +135,14 @@ jobs:
         run: |
           RESPONSE=$(curl -sS -w "\n%{http_code}" -X POST "https://kings.qzz.io/api/github/sync-repo" \
             -H "Content-Type: application/json" \
-            -d "{\"repo\":\"${{ github.repository }}\"}")
+            -d "{\"repo\":\"${{ github.repository }}\"}" || true)
 
           HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
           BODY=$(echo "$RESPONSE" | sed '$d')
-          echo "HTTP $HTTP_CODE: $BODY"
+          echo "HTTP $HTTP_CODE"
 
-          if [ "$HTTP_CODE" -ge 400 ]; then
-            echo "::error::Error notificando Release a Kings Hub (HTTP $HTTP_CODE)"
-            exit 1
+          if [ -z "$HTTP_CODE" ] || [ "$HTTP_CODE" -ge 400 ] 2>/dev/null; then
+            echo "::warning::Kings Hub (/api/github/sync-repo) respondió HTTP ${HTTP_CODE:-error}. El APK y GitHub Release se publicaron correctamente."
+          else
+            echo "$BODY"
           fi
