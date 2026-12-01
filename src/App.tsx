@@ -19,6 +19,7 @@ import {
   BackgroundTone,
   CloudBackupSnapshot,
   PlanningPeriodConfig,
+  NotificationScheduleConfig,
 } from './types';
 import {
   loadTasks,
@@ -41,6 +42,8 @@ import {
   saveBackgroundTone,
   loadPlanningPeriod,
   savePlanningPeriod,
+  loadNotificationSchedule,
+  saveNotificationSchedule,
 } from './services/storage';
 import { Capacitor } from '@capacitor/core';
 import {
@@ -250,11 +253,24 @@ export default function App() {
   const [notificationPermission, setNotificationPermission] = useState<NotificationPermission>(
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'default'
   );
+  const [notificationSchedule, setNotificationSchedule] = useState<NotificationScheduleConfig>(() =>
+    loadNotificationSchedule()
+  );
 
-  // Safe ref for recurring checker
+  // Safe refs for recurring checker
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
+  const quadrantConfigRef = useRef(quadrantConfig);
+  quadrantConfigRef.current = quadrantConfig;
+  const notificationScheduleRef = useRef(notificationSchedule);
+  notificationScheduleRef.current = notificationSchedule;
   const [, setTicker] = useState(0);
+
+  const handleNotificationScheduleChange = (nextConfig: NotificationScheduleConfig) => {
+    setNotificationSchedule(nextConfig);
+    saveNotificationSchedule(nextConfig);
+    scheduleTaskOSNotifications(tasksRef.current, quadrantConfigRef.current, nextConfig);
+  };
 
   // Auth: Google Sign-In on Native Android APK, Kings Hub Delegated Session on Web
   useEffect(() => {
@@ -688,7 +704,9 @@ export default function App() {
             saveTasks(updated);
             return updated;
           });
-        }
+        },
+        quadrantConfigRef.current,
+        notificationScheduleRef.current
       );
     };
 
@@ -700,6 +718,11 @@ export default function App() {
 
     return () => clearInterval(interval);
   }, []);
+
+  // Re-sync Android scheduled notifications whenever tasks, quadrant thresholds, or schedule config change
+  useEffect(() => {
+    scheduleTaskOSNotifications(tasks, quadrantConfig, notificationSchedule);
+  }, [tasks, quadrantConfig, notificationSchedule]);
 
   // Comprobar actualización únicamente al iniciar la app y limpiar APKs de versiones previas
   useEffect(() => {
@@ -748,7 +771,7 @@ export default function App() {
     const cleanTasks = deduplicateTasks(newTasks);
     setTasks(cleanTasks);
     saveTasks(cleanTasks);
-    scheduleTaskOSNotifications(cleanTasks);
+    scheduleTaskOSNotifications(cleanTasks, quadrantConfigRef.current, notificationScheduleRef.current);
   };
 
   // Google Sign-In/Sign-Out activo únicamente en APK nativo Android; en Web delega a Kings Hub
@@ -2212,6 +2235,11 @@ export default function App() {
             setIsTaskModalOpen(true);
           }
         }}
+        scheduleConfig={notificationSchedule}
+        onUpdateScheduleConfig={handleNotificationScheduleChange}
+        tasks={tasks}
+        quadrantConfig={quadrantConfig}
+        onAddInAppNotification={(notif) => setInAppNotifications((prev) => [notif, ...prev])}
       />
 
       {/* Semáforo Filter Modal */}

@@ -1,4 +1,11 @@
-import { TaskItem } from '../types';
+import {
+  TaskItem,
+  QuadrantConfig,
+  DEFAULT_QUADRANT_CONFIG,
+  NotificationScheduleConfig,
+  DEFAULT_NOTIFICATION_SCHEDULE,
+} from '../types';
+import { getQuadrantForTask } from '../utils/prioritySort';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
@@ -185,7 +192,12 @@ export async function requestNotificationPermission(): Promise<NotificationPermi
 
 let notificationIdTracker = 1000;
 
-export async function sendPushNotification(title: string, options?: NotificationOptions) {
+export interface PushNotificationOptions extends NotificationOptions {
+  largeBody?: string;
+  summaryText?: string;
+}
+
+export async function sendPushNotification(title: string, options?: PushNotificationOptions) {
   // If running in Capacitor Android, trigger native OS notification
   if (Capacitor.isNativePlatform()) {
     try {
@@ -201,11 +213,13 @@ export async function sendPushNotification(title: string, options?: Notification
             id: Math.floor(Date.now() % 100000) + notificationIdTracker,
             title,
             body: options?.body || '',
+            largeBody: options?.largeBody,
+            summaryText: options?.summaryText,
             channelId: useSilentChannel ? SILENT_CHANNEL_ID : ALERT_CHANNEL_ID,
             smallIcon: 'ic_launcher',
             largeIcon: 'ic_launcher',
             iconColor: '#2563eb',
-            schedule: { at: new Date(Date.now() + 150) },
+            schedule: { at: new Date(Date.now() + 150), allowWhileIdle: true },
           },
         ],
       });
@@ -222,6 +236,7 @@ export async function sendPushNotification(title: string, options?: Notification
       new Notification(title, {
         icon: iconPath,
         badge: iconPath,
+        body: options?.largeBody || options?.body,
         ...options,
       });
     } catch (e) {
@@ -267,13 +282,220 @@ function buildTaskBody(task: TaskItem, extraInfo?: string): string {
   return extraInfo ? `${base}\n${extraInfo}` : base;
 }
 
+const LAST_BRIEFING_DATE_KEY = 'kronotask_last_briefing_date_v1';
+
+function getLocalDateKey(ms: number = Date.now()): string {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function parseScheduleTime(timeStr: string): { hour: number; minute: number } {
+  const [hRaw, mRaw] = String(timeStr || '09:00').split(':');
+  const h = Number.parseInt(hRaw, 10);
+  const m = Number.parseInt(mRaw, 10);
+  return {
+    hour: Number.isFinite(h) && h >= 0 && h <= 23 ? h : 9,
+    minute: Number.isFinite(m) && m >= 0 && m <= 59 ? m : 0,
+  };
+}
+
+function formatDueCompact(isoString: string, referenceMs: number): string {
+  try {
+    const d = new Date(isoString);
+    if (isNaN(d.getTime())) return isoString;
+    const ref = new Date(referenceMs);
+    const sameDay =
+      d.getFullYear() === ref.getFullYear() &&
+      d.getMonth() === ref.getMonth() &&
+      d.getDate() === ref.getDate();
+
+    const hhmm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (sameDay) {
+      return `Hoy ${hhmm}`;
+    }
+
+    const dayNames = ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'];
+    const dd = String(d.getDate()).padStart(2, '0');
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    return `${dayNames[d.getDay()]} ${dd}/${mm} ${hhmm}`;
+  } catch {
+    return isoString;
+  }
+}
+
+export interface QuadrantBriefing {
+  q1Tasks: TaskItem[];
+  q2Tasks: TaskItem[];
+  title: string;
+  shortBody: string;
+  largeBody: string;
+  summaryText: string;
+}
+
+/**
+ * Builds the notification briefing showing Q1 tasks and ONLY a compact list of Q2 tasks,
+ * both strictly ordered by due date (endDate ascending).
+ */
+export function buildQuadrantBriefing(
+  tasks: TaskItem[],
+  quadrantConfig: QuadrantConfig = DEFAULT_QUADRANT_CONFIG,
+  referenceMs: number = Date.now()
+): QuadrantBriefing {
+  const activeTasks = tasks.filter((t) => t && t.status !== 'done');
+
+  const q1Tasks = activeTasks
+    .filter((t) => getQuadrantForTask(t, referenceMs, quadrantConfig) === 1)
+    .sort((a, b) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime());
+
+  const q2Tasks = activeTasks
+    .filter((t) => getQuadrantForTask(t, referenceMs, quadrantConfig) === 2)
+    .sort((a, b) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime());
+
+  const title =
+    q1Tasks.length > 0 && q2Tasks.length > 0
+      ? `📋 Q1 (${q1Tasks.length}) y Q2 (${q2Tasks.length}) · Resumen`
+      : q1Tasks.length > 0
+      ? `🔥 Q1 Urgente: ${q1Tasks.length} tarea(s)`
+      : q2Tasks.length > 0
+      ? `⚡ Q2 Esta Semana: ${q2Tasks.length} tarea(s)`
+      : '✅ Sin tareas en Q1 ni Q2';
+
+  const summaryText = `${q1Tasks.length} en Q1 · ${q2Tasks.length} en Q2`;
+
+  const sections: string[] = [];
+
+  if (q1Tasks.length > 0) {
+    const q1Lines = q1Tasks.map((t) => {
+      const endMs = new Date(t.endDate).getTime();
+      const dueStr = formatDueCompact(t.endDate, referenceMs);
+      const overdueTag = !isNaN(endMs) && referenceMs >= endMs ? 'VENCIDA · ' : '';
+      return `• [${overdueTag}${dueStr}] ${t.title} (${getStatusLabel(t.status)})`;
+    });
+    sections.push(`🔥 Q1 — Atender ahora (${q1Tasks.length}):\n${q1Lines.join('\n')}`);
+  }
+
+  if (q2Tasks.length > 0) {
+    const maxCompactQ2 = 8;
+    const visibleQ2 = q2Tasks.slice(0, maxCompactQ2);
+    const q2Lines = visibleQ2.map((t) => `• ${formatDueCompact(t.endDate, referenceMs)} · ${t.title}`);
+    if (q2Tasks.length > maxCompactQ2) {
+      q2Lines.push(`• ... y ${q2Tasks.length - maxCompactQ2} más en Q2`);
+    }
+    sections.push(`⚡ Q2 — Esta semana (${q2Tasks.length}):\n${q2Lines.join('\n')}`);
+  }
+
+  const largeBody =
+    sections.length > 0
+      ? sections.join('\n\n')
+      : 'No tienes tareas pendientes en Q1 ni en Q2.';
+
+  let shortBody = '';
+  if (q1Tasks.length > 0) {
+    shortBody = `Q1: ${q1Tasks[0].title} (${formatDueCompact(q1Tasks[0].endDate, referenceMs)})`;
+    if (q1Tasks.length > 1) shortBody += ` +${q1Tasks.length - 1}`;
+    if (q2Tasks.length > 0) shortBody += ` | Q2: ${q2Tasks.length} tarea(s)`;
+  } else if (q2Tasks.length > 0) {
+    shortBody = `Q2: ${q2Tasks[0].title} (${formatDueCompact(q2Tasks[0].endDate, referenceMs)})`;
+    if (q2Tasks.length > 1) shortBody += ` +${q2Tasks.length - 1}`;
+  } else {
+    shortBody = 'Sin tareas en Q1 ni Q2.';
+  }
+
+  return {
+    q1Tasks,
+    q2Tasks,
+    title,
+    shortBody,
+    largeBody,
+    summaryText,
+  };
+}
+
+function matchesPeriodicDay(
+  candidate: Date,
+  scheduleConfig: NotificationScheduleConfig,
+  anchorMs: number
+): boolean {
+  const day = candidate.getDay();
+  switch (scheduleConfig.periodicity) {
+    case 'daily':
+      return true;
+    case 'weekdays':
+      return day >= 1 && day <= 5;
+    case 'weekly':
+      return day === (scheduleConfig.weekDay ?? 1);
+    case 'every_x_days': {
+      const interval = Math.max(2, scheduleConfig.intervalDays || 2);
+      const anchor = new Date(anchorMs);
+      anchor.setHours(0, 0, 0, 0);
+      const candMid = new Date(candidate.getFullYear(), candidate.getMonth(), candidate.getDate());
+      const diffDays = Math.round((candMid.getTime() - anchor.getTime()) / (24 * 60 * 60 * 1000));
+      return diffDays >= 0 && diffDays % interval === 0;
+    }
+    case 'disabled':
+    default:
+      return false;
+  }
+}
+
+export function getNextScheduledBriefingDates(
+  scheduleConfig: NotificationScheduleConfig = DEFAULT_NOTIFICATION_SCHEDULE,
+  fromMs: number = Date.now(),
+  count: number = 14
+): Date[] {
+  if (!scheduleConfig.enabled || scheduleConfig.periodicity === 'disabled') {
+    return [];
+  }
+
+  const { hour, minute } = parseScheduleTime(scheduleConfig.time);
+  let anchorMs = fromMs;
+  try {
+    const lastStr = localStorage.getItem(LAST_BRIEFING_DATE_KEY);
+    if (lastStr) {
+      const parsed = new Date(`${lastStr}T00:00:00`);
+      if (!isNaN(parsed.getTime())) {
+        anchorMs = parsed.getTime();
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  const results: Date[] = [];
+  const base = new Date(fromMs);
+
+  for (let offset = 0; offset < 180 && results.length < count; offset++) {
+    const candidate = new Date(
+      base.getFullYear(),
+      base.getMonth(),
+      base.getDate() + offset,
+      hour,
+      minute,
+      0,
+      0
+    );
+    if (candidate.getTime() <= fromMs) continue;
+    if (matchesPeriodicDay(candidate, scheduleConfig, anchorMs)) {
+      results.push(candidate);
+    }
+  }
+
+  return results;
+}
+
 export function checkTaskRemindersAndSchedules(
   tasks: TaskItem[],
   onInAppNotification: (notif: InAppNotification) => void,
-  onAutoReactivateWaitingTask: (taskId: string) => void
+  onAutoReactivateWaitingTask: (taskId: string) => void,
+  quadrantConfig: QuadrantConfig = DEFAULT_QUADRANT_CONFIG,
+  scheduleConfig: NotificationScheduleConfig = DEFAULT_NOTIFICATION_SCHEDULE
 ) {
   const now = Date.now();
-  const todayDateStr = new Date().toISOString().slice(0, 10);
+  const nowDate = new Date(now);
+  const todayDateStr = getLocalDateKey(now);
 
   // 1. Check "En Espera" auto reactivation after 4 days
   tasks.forEach((task) => {
@@ -302,71 +524,58 @@ export function checkTaskRemindersAndSchedules(
     }
   });
 
-  // 2. Daily Briefing Check (Tasks due today)
-  const dailyBriefingKey = `daily-briefing-${todayDateStr}`;
-  if (!notifiedEventsCache.has(dailyBriefingKey)) {
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
-    const endOfToday = new Date();
-    endOfToday.setHours(23, 59, 59, 999);
+  // 2. Configurable Periodic Q1 + Compact Q2 Briefing
+  if (scheduleConfig.enabled && scheduleConfig.periodicity !== 'disabled') {
+    const { hour, minute } = parseScheduleTime(scheduleConfig.time);
+    const currentMinutes = nowDate.getHours() * 60 + nowDate.getMinutes();
+    const targetMinutes = hour * 60 + minute;
 
-    const tasksToday = tasks.filter((t) => {
-      if (t.status === 'done') return false;
-      const end = new Date(t.endDate).getTime();
-      return end >= startOfToday.getTime() && end <= endOfToday.getTime();
-    });
+    let lastSentDate = '';
+    try {
+      lastSentDate = localStorage.getItem(LAST_BRIEFING_DATE_KEY) || '';
+    } catch {
+      lastSentDate = '';
+    }
 
-    if (tasksToday.length > 0) {
-      notifiedEventsCache.add(dailyBriefingKey);
-      const briefingBody = tasksToday
-        .map((t) => `• ${t.title}\n  Inicio: ${formatTime(t.startDate)} - Fin: ${formatTime(t.endDate)} | Estado: ${getStatusLabel(t.status)}`)
-        .join('\n\n');
+    const anchorMs = lastSentDate
+      ? new Date(`${lastSentDate}T00:00:00`).getTime() || now
+      : now;
 
-      sendPushNotification(`📅 Agenda de Hoy: ${tasksToday.length} tarea(s)`, {
-        body: briefingBody,
-      });
-      onInAppNotification({
-        id: `daily-note-${todayDateStr}`,
-        title: `📅 Agenda de Hoy (${tasksToday.length} tareas)`,
-        body: briefingBody,
-        type: 'info',
-        timestamp: new Date().toISOString(),
-      });
+    const periodicKey = `periodic-briefing-${todayDateStr}-${scheduleConfig.periodicity}-${scheduleConfig.time}`;
+    const shouldFireToday =
+      lastSentDate !== todayDateStr &&
+      !notifiedEventsCache.has(periodicKey) &&
+      currentMinutes >= targetMinutes &&
+      matchesPeriodicDay(nowDate, scheduleConfig, anchorMs);
+
+    if (shouldFireToday) {
+      const briefing = buildQuadrantBriefing(tasks, quadrantConfig, now);
+      if (briefing.q1Tasks.length > 0 || briefing.q2Tasks.length > 0) {
+        notifiedEventsCache.add(periodicKey);
+        try {
+          localStorage.setItem(LAST_BRIEFING_DATE_KEY, todayDateStr);
+        } catch {
+          // ignore
+        }
+
+        sendPushNotification(briefing.title, {
+          body: briefing.shortBody,
+          largeBody: briefing.largeBody,
+          summaryText: briefing.summaryText,
+        });
+        onInAppNotification({
+          id: `periodic-briefing-${todayDateStr}-${now}`,
+          title: briefing.title,
+          body: briefing.largeBody,
+          type: briefing.q1Tasks.length > 0 ? 'warning' : 'info',
+          timestamp: new Date().toISOString(),
+        });
+      }
     }
   }
 
-  // 3. Monday Weekly Briefing Check
-  const isMonday = new Date().getDay() === 1;
-  const weeklyBriefingKey = `weekly-briefing-${todayDateStr}`;
-  if (isMonday && !notifiedEventsCache.has(weeklyBriefingKey)) {
-    const sunday = new Date();
-    sunday.setDate(sunday.getDate() + 6);
-    sunday.setHours(23, 59, 59, 999);
-
-    const tasksThisWeek = tasks.filter((t) => {
-      if (t.status === 'done') return false;
-      const end = new Date(t.endDate).getTime();
-      return end >= now && end <= sunday.getTime();
-    });
-
-    if (tasksThisWeek.length > 0) {
-      notifiedEventsCache.add(weeklyBriefingKey);
-      const weeklyBody = tasksThisWeek
-        .slice(0, 5)
-        .map((t) => `• ${t.title} (${formatTime(t.startDate)} - ${formatTime(t.endDate)}) [${getStatusLabel(t.status)}]`)
-        .join('\n');
-
-      sendPushNotification(`🗓️ Resumen Semanal: ${tasksThisWeek.length} tareas`, {
-        body: weeklyBody,
-      });
-      onInAppNotification({
-        id: `weekly-note-${todayDateStr}`,
-        title: `🗓️ Resumen Semanal (${tasksThisWeek.length} tareas)`,
-        body: weeklyBody,
-        type: 'info',
-        timestamp: new Date().toISOString(),
-      });
-    }
+  if (scheduleConfig.includeIndividualTaskAlerts === false) {
+    return;
   }
 
   // 4. Task Start Time & Deadline Reminders
@@ -508,9 +717,15 @@ export function checkTaskRemindersAndSchedules(
 }
 
 /**
- * Schedules Native Android Local Notifications in advance using Capacitor LocalNotifications plugin
+ * Schedules Native Android Local Notifications in advance using Capacitor LocalNotifications plugin.
+ * Includes the periodic Q1 + compact Q2 briefing at the configured time/periodicity,
+ * plus optional individual task alerts sorted chronologically.
  */
-export async function scheduleTaskOSNotifications(tasks: TaskItem[]) {
+export async function scheduleTaskOSNotifications(
+  tasks: TaskItem[],
+  quadrantConfig: QuadrantConfig = DEFAULT_QUADRANT_CONFIG,
+  scheduleConfig: NotificationScheduleConfig = DEFAULT_NOTIFICATION_SCHEDULE
+) {
   if (!Capacitor.isNativePlatform()) return;
 
   try {
@@ -522,87 +737,125 @@ export async function scheduleTaskOSNotifications(tasks: TaskItem[]) {
       await LocalNotifications.cancel(pending);
     }
 
-    const notificationsToSchedule: any[] = [];
     const now = Date.now();
-    let idCounter = 1000;
+    const briefingNotifications: any[] = [];
 
-    tasks.forEach((task) => {
-      if (task.status === 'done') return;
+    // 1. Schedule next 14 periodic Q1 + compact Q2 briefings at configured periodicity & time
+    const nextBriefingDates = getNextScheduledBriefingDates(scheduleConfig, now, 14);
+    nextBriefingDates.forEach((fireDate, idx) => {
+      const briefing = buildQuadrantBriefing(tasks, quadrantConfig, fireDate.getTime());
+      if (briefing.q1Tasks.length === 0 && briefing.q2Tasks.length === 0) return;
 
-      const startTime = new Date(task.startDate).getTime();
-      const endTime = new Date(task.endDate).getTime();
-      const body = buildTaskBody(task);
-
-      // 1. Task Start Exact Time Notification
-      if (startTime > now) {
-        notificationsToSchedule.push({
-          id: idCounter++,
-          title: `▶️ ¡Hora de Iniciar!: ${task.title}`,
-          body,
-          channelId: ALERT_CHANNEL_ID,
-          smallIcon: 'ic_launcher',
-          largeIcon: 'ic_launcher',
-          iconColor: '#2563eb',
-          schedule: { at: new Date(startTime) },
-        });
-      }
-
-      // 2. Task Start Reminders (e.g. 5m, 15m, 30m before start)
-      if (task.reminders) {
-        task.reminders.forEach((rem) => {
-          const remTime = startTime - rem.offsetMinutes * 60 * 1000;
-          if (remTime > now) {
-            notificationsToSchedule.push({
-              id: idCounter++,
-              title: `🚀 Recordatorio (Faltan ${rem.offsetMinutes}m): ${task.title}`,
-              body,
-              channelId: ALERT_CHANNEL_ID,
-              smallIcon: 'ic_launcher',
-              largeIcon: 'ic_launcher',
-              iconColor: '#2563eb',
-              schedule: { at: new Date(remTime) },
-            });
-          }
-        });
-      }
-
-      // 3. Task Deadline / End Time
-      if (endTime > now) {
-        notificationsToSchedule.push({
-          id: idCounter++,
-          title: `⚠️ Fecha Límite: ${task.title}`,
-          body,
-          channelId: ALERT_CHANNEL_ID,
-          smallIcon: 'ic_launcher',
-          largeIcon: 'ic_launcher',
-          iconColor: '#2563eb',
-          schedule: { at: new Date(endTime) },
-        });
-      }
-
-      // 4. Task Deadline Reminders
-      if (task.reminders) {
-        task.reminders.forEach((rem) => {
-          const remEnd = endTime - rem.offsetMinutes * 60 * 1000;
-          if (remEnd > now) {
-            notificationsToSchedule.push({
-              id: idCounter++,
-              title: `⏰ Recordatorio Entrega (${rem.offsetMinutes}m): ${task.title}`,
-              body,
-              channelId: ALERT_CHANNEL_ID,
-              smallIcon: 'ic_launcher',
-              largeIcon: 'ic_launcher',
-              iconColor: '#2563eb',
-              schedule: { at: new Date(remEnd) },
-            });
-          }
-        });
-      }
+      briefingNotifications.push({
+        id: 100 + idx,
+        title: briefing.title,
+        body: briefing.shortBody,
+        largeBody: briefing.largeBody,
+        summaryText: briefing.summaryText,
+        channelId: ALERT_CHANNEL_ID,
+        smallIcon: 'ic_launcher',
+        largeIcon: 'ic_launcher',
+        iconColor: '#2563eb',
+        schedule: { at: fireDate, allowWhileIdle: true },
+      });
     });
 
-    if (notificationsToSchedule.length > 0) {
+    // 2. Schedule individual task alerts (sorted chronologically so nearest ones always fit)
+    const individualAlerts: { fireAt: number; payload: Omit<any, 'id'> }[] = [];
+
+    if (scheduleConfig.includeIndividualTaskAlerts !== false) {
+      tasks.forEach((task) => {
+        if (task.status === 'done') return;
+
+        const startTime = new Date(task.startDate).getTime();
+        const endTime = new Date(task.endDate).getTime();
+        const body = buildTaskBody(task);
+
+        if (startTime > now) {
+          individualAlerts.push({
+            fireAt: startTime,
+            payload: {
+              title: `▶️ ¡Hora de Iniciar!: ${task.title}`,
+              body,
+              channelId: ALERT_CHANNEL_ID,
+              smallIcon: 'ic_launcher',
+              largeIcon: 'ic_launcher',
+              iconColor: '#2563eb',
+              schedule: { at: new Date(startTime), allowWhileIdle: true },
+            },
+          });
+        }
+
+        if (task.reminders) {
+          task.reminders.forEach((rem) => {
+            const remTime = startTime - rem.offsetMinutes * 60 * 1000;
+            if (remTime > now) {
+              individualAlerts.push({
+                fireAt: remTime,
+                payload: {
+                  title: `🚀 Recordatorio (Faltan ${rem.offsetMinutes}m): ${task.title}`,
+                  body,
+                  channelId: ALERT_CHANNEL_ID,
+                  smallIcon: 'ic_launcher',
+                  largeIcon: 'ic_launcher',
+                  iconColor: '#2563eb',
+                  schedule: { at: new Date(remTime), allowWhileIdle: true },
+                },
+              });
+            }
+          });
+        }
+
+        if (endTime > now) {
+          individualAlerts.push({
+            fireAt: endTime,
+            payload: {
+              title: `⚠️ Fecha Límite: ${task.title}`,
+              body,
+              channelId: ALERT_CHANNEL_ID,
+              smallIcon: 'ic_launcher',
+              largeIcon: 'ic_launcher',
+              iconColor: '#2563eb',
+              schedule: { at: new Date(endTime), allowWhileIdle: true },
+            },
+          });
+        }
+
+        if (task.reminders) {
+          task.reminders.forEach((rem) => {
+            const remEnd = endTime - rem.offsetMinutes * 60 * 1000;
+            if (remEnd > now) {
+              individualAlerts.push({
+                fireAt: remEnd,
+                payload: {
+                  title: `⏰ Recordatorio Entrega (${rem.offsetMinutes}m): ${task.title}`,
+                  body,
+                  channelId: ALERT_CHANNEL_ID,
+                  smallIcon: 'ic_launcher',
+                  largeIcon: 'ic_launcher',
+                  iconColor: '#2563eb',
+                  schedule: { at: new Date(remEnd), allowWhileIdle: true },
+                },
+              });
+            }
+          });
+        }
+      });
+    }
+
+    individualAlerts.sort((a, b) => a.fireAt - b.fireAt);
+    const maxIndividualSlots = Math.max(0, 50 - briefingNotifications.length);
+    const scheduledIndividual = individualAlerts
+      .slice(0, maxIndividualSlots)
+      .map((item, idx) => ({
+        id: 1000 + idx,
+        ...item.payload,
+      }));
+
+    const allToSchedule = [...briefingNotifications, ...scheduledIndividual];
+    if (allToSchedule.length > 0) {
       await LocalNotifications.schedule({
-        notifications: notificationsToSchedule.slice(0, 50),
+        notifications: allToSchedule,
       });
     }
   } catch (e) {

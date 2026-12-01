@@ -10,6 +10,8 @@ import {
   BackgroundTone,
   PlanningPeriodConfig,
   DEFAULT_PLANNING_PERIOD,
+  NotificationScheduleConfig,
+  DEFAULT_NOTIFICATION_SCHEDULE,
 } from '../types';
 
 const STORAGE_BG_TONE_KEY = 'kronotask_bg_tone_v1';
@@ -365,6 +367,34 @@ export function savePlanningPeriod(config: PlanningPeriodConfig) {
     localStorage.setItem(STORAGE_PLANNING_PERIOD_KEY, JSON.stringify(config));
   } catch (e) {
     console.error('Error saving planning period:', e);
+  }
+}
+
+const STORAGE_NOTIFICATION_SCHEDULE_KEY = 'kronotask_notification_schedule_v1';
+
+export function loadNotificationSchedule(): NotificationScheduleConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_NOTIFICATION_SCHEDULE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        return {
+          ...DEFAULT_NOTIFICATION_SCHEDULE,
+          ...parsed,
+        };
+      }
+    }
+  } catch (e) {
+    console.error('Error loading notification schedule:', e);
+  }
+  return DEFAULT_NOTIFICATION_SCHEDULE;
+}
+
+export function saveNotificationSchedule(config: NotificationScheduleConfig) {
+  try {
+    localStorage.setItem(STORAGE_NOTIFICATION_SCHEDULE_KEY, JSON.stringify(config));
+  } catch (e) {
+    console.error('Error saving notification schedule:', e);
   }
 }
 

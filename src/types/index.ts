@@ -189,6 +189,26 @@ export const DEFAULT_PLANNING_PERIOD: PlanningPeriodConfig = {
   endDate: '',
 };
 
+export type NotificationPeriodicity = 'daily' | 'weekdays' | 'weekly' | 'every_x_days' | 'disabled';
+
+export interface NotificationScheduleConfig {
+  enabled: boolean;
+  periodicity: NotificationPeriodicity;
+  time: string; // HH:mm, e.g. '09:00'
+  weekDay: number; // 0 (Dom) - 6 (Sáb)
+  intervalDays: number; // >= 2 when periodicity === 'every_x_days'
+  includeIndividualTaskAlerts: boolean;
+}
+
+export const DEFAULT_NOTIFICATION_SCHEDULE: NotificationScheduleConfig = {
+  enabled: true,
+  periodicity: 'daily',
+  time: '09:00',
+  weekDay: 1,
+  intervalDays: 2,
+  includeIndividualTaskAlerts: true,
+};
+
 export interface CloudBackupSnapshot {
   id: string;
   createdAt: string;
@@ -207,6 +227,7 @@ export interface CloudBackupSnapshot {
     acceptedCollisions?: string[];
     bgTone?: BackgroundTone;
     planningPeriod?: PlanningPeriodConfig;
+    notificationSchedule?: NotificationScheduleConfig;
   };
 }
 
