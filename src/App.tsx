@@ -68,6 +68,8 @@ import {
   scheduleTaskOSNotifications,
   requestNotificationPermission,
   soundService,
+  clearTaskNotificationCache,
+  registerNotificationActionListener,
 } from './services/notifications';
 import {
   calculateNextOccurrence,
@@ -257,13 +259,16 @@ export default function App() {
     loadNotificationSchedule()
   );
 
-  // Safe refs for recurring checker
+  // Safe refs for recurring checker & native notification action handlers
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
   const quadrantConfigRef = useRef(quadrantConfig);
   quadrantConfigRef.current = quadrantConfig;
   const notificationScheduleRef = useRef(notificationSchedule);
   notificationScheduleRef.current = notificationSchedule;
+  const currentUserRef = useRef(currentUser);
+  currentUserRef.current = currentUser;
+  const realtimeSyncEnabledRef = useRef(true);
   const [, setTicker] = useState(0);
 
   const handleNotificationScheduleChange = (nextConfig: NotificationScheduleConfig) => {
@@ -380,6 +385,7 @@ export default function App() {
     const saved = localStorage.getItem('kronotask_realtime_sync_enabled');
     return saved !== null ? saved === 'true' : true;
   });
+  realtimeSyncEnabledRef.current = realtimeSyncEnabled;
   const [realtimeStatus, setRealtimeStatus] = useState<'connected' | 'syncing' | 'idle' | 'paused'>('idle');
 
   const handleToggleRealtimeSync = () => {
@@ -717,6 +723,86 @@ export default function App() {
     }, 10000);
 
     return () => clearInterval(interval);
+  }, []);
+
+  const handleExtendTaskTime = (
+    taskId: string,
+    minutesToAdd: number,
+    options?: { logInAppNotification?: boolean }
+  ) => {
+    if (!taskId || !Number.isFinite(minutesToAdd) || minutesToAdd <= 0) return;
+
+    const target = tasksRef.current.find((t) => t.id === taskId);
+    if (!target || target.status === 'done') return;
+
+    const now = Date.now();
+    const currentEndMs = new Date(target.endDate).getTime();
+    const baseMs = isNaN(currentEndMs) ? now : Math.max(now, currentEndMs);
+    const updatedNewEndIso = new Date(baseMs + minutesToAdd * 60 * 1000).toISOString();
+
+    const updatedTask: TaskItem = {
+      ...target,
+      endDate: updatedNewEndIso,
+      updatedAt: new Date(now).toISOString(),
+    };
+
+    const nextTasks = tasksRef.current.map((t) => (t.id === taskId ? updatedTask : t));
+    tasksRef.current = nextTasks;
+    setTasks(nextTasks);
+    saveTasks(nextTasks);
+    clearTaskNotificationCache(taskId);
+    scheduleTaskOSNotifications(
+      nextTasks,
+      quadrantConfigRef.current,
+      notificationScheduleRef.current
+    );
+
+    if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+      syncSingleTaskToCloud(currentUserRef.current, updatedTask);
+    }
+
+    if (options?.logInAppNotification) {
+      const label =
+        minutesToAdd >= 24 * 60 && minutesToAdd % (24 * 60) === 0
+          ? `+${minutesToAdd / (24 * 60)} día(s)`
+          : minutesToAdd >= 60 && minutesToAdd % 60 === 0
+          ? `+${minutesToAdd / 60} h`
+          : `+${minutesToAdd} min`;
+      const newEndDateObj = new Date(updatedNewEndIso);
+      const formattedEnd = `${newEndDateObj.toLocaleDateString([], {
+        day: '2-digit',
+        month: 'short',
+      })} ${newEndDateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+
+      setInAppNotifications((prev) => [
+        {
+          id: `extend-${taskId}-${now}`,
+          title: `⏱️ Tiempo extendido (${label}): ${updatedTask.title}`,
+          body: `Nueva fecha límite: ${formattedEnd}`,
+          type: 'success',
+          timestamp: new Date(now).toISOString(),
+          taskId: updatedTask.id,
+        },
+        ...prev,
+      ]);
+    }
+  };
+
+  // Register Android OS notification action buttons (+15m, +1h, +1d) & tap-to-open listener
+  useEffect(() => {
+    const cleanup = registerNotificationActionListener({
+      onExtendTaskTime: (taskId, minutesToAdd) => {
+        handleExtendTaskTime(taskId, minutesToAdd, { logInAppNotification: true });
+      },
+      onOpenTask: (taskId) => {
+        const found = tasksRef.current.find((t) => t.id === taskId);
+        if (found) {
+          setSelectedTask(found);
+          setIsTaskModalOpen(true);
+        }
+      },
+    });
+    return cleanup;
   }, []);
 
   // Re-sync Android scheduled notifications whenever tasks, quadrant thresholds, or schedule config change
@@ -2235,6 +2321,7 @@ export default function App() {
             setIsTaskModalOpen(true);
           }
         }}
+        onExtendTaskTime={(taskId, minutesToAdd) => handleExtendTaskTime(taskId, minutesToAdd)}
         scheduleConfig={notificationSchedule}
         onUpdateScheduleConfig={handleNotificationScheduleChange}
         tasks={tasks}

@@ -142,30 +142,57 @@ let isChannelCreated = false;
 
 const ALERT_CHANNEL_ID = 'kronotask_alerts_v2';
 const SILENT_CHANNEL_ID = 'kronotask_alerts_silent';
+export const TASK_TIME_ACTION_TYPE_ID = 'CHRONOTASK_TASK_TIME_ACTIONS';
+
+let areActionTypesRegistered = false;
+
+async function ensureActionTypesRegistered() {
+  if (!Capacitor.isNativePlatform() || areActionTypesRegistered) return;
+  try {
+    await LocalNotifications.registerActionTypes({
+      types: [
+        {
+          id: TASK_TIME_ACTION_TYPE_ID,
+          actions: [
+            { id: 'extend_15m', title: '+15 min', foreground: false },
+            { id: 'extend_1h', title: '+1 hora', foreground: false },
+            { id: 'extend_1d', title: '+1 día', foreground: false },
+          ],
+        },
+      ],
+    });
+    areActionTypesRegistered = true;
+  } catch (e) {
+    console.warn('Could not register notification action types:', e);
+  }
+}
 
 async function setupAndroidNotificationChannel() {
-  if (Capacitor.isNativePlatform() && !isChannelCreated) {
-    try {
-      await LocalNotifications.deleteChannel({ id: 'kronotask_alerts' }).catch(() => {});
-      await LocalNotifications.createChannel({
-        id: ALERT_CHANNEL_ID,
-        name: 'Recordatorios KronoTask',
-        description: 'Alertas de vencimiento y avisos de entrega',
-        importance: 4,
-        visibility: 1,
-        vibration: true,
-      });
-      await LocalNotifications.createChannel({
-        id: SILENT_CHANNEL_ID,
-        name: 'Recordatorios Silenciosos KronoTask',
-        description: 'Avisos discretos sin sonido durante llamadas o modo silencio',
-        importance: 2,
-        visibility: 1,
-        vibration: false,
-      });
-      isChannelCreated = true;
-    } catch (e) {
-      console.warn('Could not register Android notification channel:', e);
+  if (Capacitor.isNativePlatform()) {
+    await ensureActionTypesRegistered();
+    if (!isChannelCreated) {
+      try {
+        await LocalNotifications.deleteChannel({ id: 'kronotask_alerts' }).catch(() => {});
+        await LocalNotifications.createChannel({
+          id: ALERT_CHANNEL_ID,
+          name: 'Recordatorios KronoTask',
+          description: 'Alertas de vencimiento y avisos de entrega',
+          importance: 4,
+          visibility: 1,
+          vibration: true,
+        });
+        await LocalNotifications.createChannel({
+          id: SILENT_CHANNEL_ID,
+          name: 'Recordatorios Silenciosos KronoTask',
+          description: 'Avisos discretos sin sonido durante llamadas o modo silencio',
+          importance: 2,
+          visibility: 1,
+          vibration: false,
+        });
+        isChannelCreated = true;
+      } catch (e) {
+        console.warn('Could not register Android notification channel:', e);
+      }
     }
   }
 }
@@ -195,6 +222,7 @@ let notificationIdTracker = 1000;
 export interface PushNotificationOptions extends NotificationOptions {
   largeBody?: string;
   summaryText?: string;
+  taskId?: string;
 }
 
 export async function sendPushNotification(title: string, options?: PushNotificationOptions) {
@@ -219,6 +247,8 @@ export async function sendPushNotification(title: string, options?: PushNotifica
             smallIcon: 'ic_launcher',
             largeIcon: 'ic_launcher',
             iconColor: '#2563eb',
+            actionTypeId: options?.taskId ? TASK_TIME_ACTION_TYPE_ID : undefined,
+            extra: options?.taskId ? { taskId: options.taskId } : undefined,
             schedule: { at: new Date(Date.now() + 150), allowWhileIdle: true },
           },
         ],
@@ -247,6 +277,79 @@ export async function sendPushNotification(title: string, options?: PushNotifica
 
 const notifiedEventsCache = new Set<string>();
 const FOUR_DAYS_MS = 4 * 24 * 60 * 60 * 1000;
+
+export function clearTaskNotificationCache(taskId: string) {
+  const keysToDelete: string[] = [];
+  notifiedEventsCache.forEach((key) => {
+    if (
+      key === `overdue-${taskId}` ||
+      key === `imminent-${taskId}` ||
+      key === `start-exact-${taskId}` ||
+      key.startsWith(`rem-start-${taskId}-`) ||
+      key.startsWith(`rem-end-${taskId}-`) ||
+      key.startsWith(`unstarted-${taskId}-`)
+    ) {
+      keysToDelete.push(key);
+    }
+  });
+  keysToDelete.forEach((k) => notifiedEventsCache.delete(k));
+}
+
+export function registerNotificationActionListener(handlers: {
+  onExtendTaskTime: (taskId: string, minutesToAdd: number) => void;
+  onOpenTask?: (taskId: string) => void;
+}): () => void {
+  if (!Capacitor.isNativePlatform()) {
+    return () => {};
+  }
+
+  let isDisposed = false;
+  let listenerHandle: { remove: () => Promise<void> } | null = null;
+
+  ensureActionTypesRegistered().then(async () => {
+    if (isDisposed) return;
+    try {
+      const handle = await LocalNotifications.addListener(
+        'localNotificationActionPerformed',
+        (event) => {
+          const extra = event.notification?.extra as { taskId?: string } | undefined;
+          const taskId = extra?.taskId;
+          if (!taskId) return;
+
+          const notifId = event.notification?.id;
+
+          if (event.actionId === 'extend_15m') {
+            handlers.onExtendTaskTime(taskId, 15);
+          } else if (event.actionId === 'extend_1h') {
+            handlers.onExtendTaskTime(taskId, 60);
+          } else if (event.actionId === 'extend_1d') {
+            handlers.onExtendTaskTime(taskId, 24 * 60);
+          } else if (event.actionId === 'tap' && handlers.onOpenTask) {
+            handlers.onOpenTask(taskId);
+          }
+
+          if (typeof notifId === 'number') {
+            LocalNotifications.removeDeliveredNotificationsById({ ids: [notifId] }).catch(() => {});
+          }
+        }
+      );
+      if (isDisposed) {
+        await handle.remove();
+      } else {
+        listenerHandle = handle;
+      }
+    } catch (e) {
+      console.warn('Could not attach localNotificationActionPerformed listener:', e);
+    }
+  });
+
+  return () => {
+    isDisposed = true;
+    if (listenerHandle) {
+      listenerHandle.remove().catch(() => {});
+    }
+  };
+}
 
 function formatTime(isoString: string): string {
   try {
@@ -510,6 +613,7 @@ export function checkTaskRemindersAndSchedules(
         const bodyText = buildTaskBody(task, `Estuvo en espera durante 4 días. Cambiada a 'En Progreso'.`);
         sendPushNotification(`⚡ Reactivación Automática: ${task.title}`, {
           body: bodyText,
+          taskId: task.id,
         });
         onInAppNotification({
           id: `reactivate-${task.id}-${now}`,
@@ -599,7 +703,7 @@ export function checkTaskRemindersAndSchedules(
               soundService.playChime('reminder');
             }
             const body = buildTaskBody(task, `Inicia en ${rem.offsetMinutes} minutos.`);
-            sendPushNotification(`🚀 Inicia Pronto: ${task.title}`, { body });
+            sendPushNotification(`🚀 Inicia Pronto: ${task.title}`, { body, taskId: task.id });
             onInAppNotification({
               id: `notif-start-${Date.now()}-${Math.random()}`,
               title: `🚀 Inicia Pronto: ${task.title}`,
@@ -621,7 +725,7 @@ export function checkTaskRemindersAndSchedules(
         soundService.playChime('reminder');
       }
       const body = buildTaskBody(task, `Llegó la hora de inicio programada.`);
-      sendPushNotification(`▶️ ¡Hora de Iniciar!: ${task.title}`, { body });
+      sendPushNotification(`▶️ ¡Hora de Iniciar!: ${task.title}`, { body, taskId: task.id });
       onInAppNotification({
         id: `notif-startexact-${Date.now()}-${Math.random()}`,
         title: `▶️ ¡Hora de Iniciar!: ${task.title}`,
@@ -640,7 +744,7 @@ export function checkTaskRemindersAndSchedules(
         soundService.playChime('reminder');
       }
       const body = buildTaskBody(task, `Hora de inicio transcurrida; sigue en 'Por Hacer'.`);
-      sendPushNotification(`⚠️ Inicio Pendiente: ${task.title}`, { body });
+      sendPushNotification(`⚠️ Inicio Pendiente: ${task.title}`, { body, taskId: task.id });
       onInAppNotification({
         id: `notif-unstarted-${Date.now()}-${Math.random()}`,
         title: `⚠️ Tarea por Iniciar: ${task.title}`,
@@ -662,7 +766,7 @@ export function checkTaskRemindersAndSchedules(
               soundService.playChime('reminder');
             }
             const body = buildTaskBody(task, `Faltan ${rem.offsetMinutes} minutos para la fecha límite.`);
-            sendPushNotification(`⏰ Recordatorio Vencimiento: ${task.title}`, { body });
+            sendPushNotification(`⏰ Recordatorio Vencimiento: ${task.title}`, { body, taskId: task.id });
             onInAppNotification({
               id: `notif-end-${Date.now()}-${Math.random()}`,
               title: `Recordatorio: ${task.title}`,
@@ -684,7 +788,7 @@ export function checkTaskRemindersAndSchedules(
         soundService.playChime('reminder');
       }
       const body = buildTaskBody(task, `Quedan ${endDiffMinutes} minutos para el plazo límite.`);
-      sendPushNotification(`⚠️ Vencimiento Próximo: ${task.title}`, { body });
+      sendPushNotification(`⚠️ Vencimiento Próximo: ${task.title}`, { body, taskId: task.id });
       onInAppNotification({
         id: `notif-${Date.now()}-${Math.random()}`,
         title: `Vencimiento Próximo: ${task.title}`,
@@ -703,7 +807,7 @@ export function checkTaskRemindersAndSchedules(
         soundService.playChime('overdue');
       }
       const body = buildTaskBody(task, `Fecha límite superada.`);
-      sendPushNotification(`🚨 Tarea Vencida: ${task.title}`, { body });
+      sendPushNotification(`🚨 Tarea Vencida: ${task.title}`, { body, taskId: task.id });
       onInAppNotification({
         id: `notif-${Date.now()}-${Math.random()}`,
         title: `🚨 Tarea Vencida: ${task.title}`,
@@ -781,6 +885,8 @@ export async function scheduleTaskOSNotifications(
               smallIcon: 'ic_launcher',
               largeIcon: 'ic_launcher',
               iconColor: '#2563eb',
+              actionTypeId: TASK_TIME_ACTION_TYPE_ID,
+              extra: { taskId: task.id },
               schedule: { at: new Date(startTime), allowWhileIdle: true },
             },
           });
@@ -799,6 +905,8 @@ export async function scheduleTaskOSNotifications(
                   smallIcon: 'ic_launcher',
                   largeIcon: 'ic_launcher',
                   iconColor: '#2563eb',
+                  actionTypeId: TASK_TIME_ACTION_TYPE_ID,
+                  extra: { taskId: task.id },
                   schedule: { at: new Date(remTime), allowWhileIdle: true },
                 },
               });
@@ -816,6 +924,8 @@ export async function scheduleTaskOSNotifications(
               smallIcon: 'ic_launcher',
               largeIcon: 'ic_launcher',
               iconColor: '#2563eb',
+              actionTypeId: TASK_TIME_ACTION_TYPE_ID,
+              extra: { taskId: task.id },
               schedule: { at: new Date(endTime), allowWhileIdle: true },
             },
           });
@@ -834,6 +944,8 @@ export async function scheduleTaskOSNotifications(
                   smallIcon: 'ic_launcher',
                   largeIcon: 'ic_launcher',
                   iconColor: '#2563eb',
+                  actionTypeId: TASK_TIME_ACTION_TYPE_ID,
+                  extra: { taskId: task.id },
                   schedule: { at: new Date(remEnd), allowWhileIdle: true },
                 },
               });

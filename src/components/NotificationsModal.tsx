@@ -25,6 +25,7 @@ import {
   Send,
   ChevronDown,
   ChevronUp,
+  Plus,
 } from 'lucide-react';
 
 interface NotificationsModalProps {
@@ -34,6 +35,7 @@ interface NotificationsModalProps {
   onDismiss: (id: string) => void;
   onClearAll: () => void;
   onSelectTask: (taskId: string) => void;
+  onExtendTaskTime: (taskId: string, minutesToAdd: number) => void;
   scheduleConfig: NotificationScheduleConfig;
   onUpdateScheduleConfig: (next: NotificationScheduleConfig) => void;
   tasks: TaskItem[];
@@ -58,6 +60,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
   onDismiss,
   onClearAll,
   onSelectTask,
+  onExtendTaskTime,
   scheduleConfig,
   onUpdateScheduleConfig,
   tasks,
@@ -66,6 +69,11 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
 }) => {
   const [isConfigExpanded, setIsConfigExpanded] = useState(true);
   const [testSentFeedback, setTestSentFeedback] = useState(false);
+  const [customExtendNotifId, setCustomExtendNotifId] = useState<string | null>(null);
+  const [customAmount, setCustomAmount] = useState<number>(30);
+  const [customUnit, setCustomUnit] = useState<'min' | 'hours' | 'days'>('min');
+  const [extendedFeedbackMap, setExtendedFeedbackMap] = useState<Record<string, string>>({});
+  const [expandedSummaryId, setExpandedSummaryId] = useState<string | null>(null);
 
   const previewBriefing = useMemo(
     () => buildQuadrantBriefing(tasks, quadrantConfig, Date.now()),
@@ -112,6 +120,26 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
     }
     setTestSentFeedback(true);
     setTimeout(() => setTestSentFeedback(false), 2500);
+  };
+
+  const triggerExtend = (notifKey: string, taskId: string, minutesToAdd: number, label: string) => {
+    onExtendTaskTime(taskId, minutesToAdd);
+    setExtendedFeedbackMap((prev) => ({ ...prev, [notifKey]: `✓ ${label}` }));
+    setTimeout(() => {
+      setExtendedFeedbackMap((prev) => {
+        const next = { ...prev };
+        delete next[notifKey];
+        return next;
+      });
+    }, 2200);
+  };
+
+  const handleApplyCustomExtend = (notifId: string, taskId: string) => {
+    const cleanAmount = Math.max(1, Number(customAmount) || 1);
+    const multiplier = customUnit === 'days' ? 24 * 60 : customUnit === 'hours' ? 60 : 1;
+    const unitLabel = customUnit === 'days' ? 'd' : customUnit === 'hours' ? 'h' : 'min';
+    triggerExtend(notifId, taskId, cleanAmount * multiplier, `+${cleanAmount} ${unitLabel}`);
+    setCustomExtendNotifId(null);
   };
 
   const periodicityOptions: { id: NotificationPeriodicity; label: string }[] = [
@@ -372,34 +400,228 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                   }
                 };
 
+                const linkedTask = n.taskId ? tasks.find((t) => t.id === n.taskId) : undefined;
+                const canExtendLinkedTask = Boolean(linkedTask && linkedTask.status !== 'done');
+                const isBriefingNotif = !n.taskId && n.id.includes('briefing');
+                const q1q2QuickTasks = isBriefingNotif
+                  ? [...previewBriefing.q1Tasks, ...previewBriefing.q2Tasks].slice(0, 6)
+                  : [];
+
                 return (
                   <div
                     key={n.id}
                     className={`p-3.5 rounded-xl border transition-all flex items-start gap-3 ${getBgColor()}`}
                   >
                     <div className="shrink-0 mt-0.5">{getIcon()}</div>
-                    <div
-                      className={`flex-1 ${n.taskId ? 'cursor-pointer' : ''}`}
-                      onClick={() => {
-                        if (n.taskId) {
-                          onSelectTask(n.taskId);
-                          onClose();
-                        }
-                      }}
-                    >
-                      <h4 className="text-xs sm:text-sm font-bold text-slate-900 leading-tight">{n.title}</h4>
-                      <p className="text-xs text-slate-600 mt-1 leading-snug whitespace-pre-line">{n.body}</p>
-                      <div className="flex items-center gap-2 mt-1.5">
-                        <span className="text-[10px] text-slate-400">
-                          {new Date(n.timestamp).toLocaleDateString([], { month: 'short', day: 'numeric' })}{' '}
-                          {new Date(n.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                        </span>
-                        {n.taskId && (
-                          <span className="text-[10px] font-bold text-blue-600 hover:underline">
-                            Ver tarea →
+                    <div className="flex-1 min-w-0">
+                      <div
+                        className={n.taskId ? 'cursor-pointer' : ''}
+                        onClick={() => {
+                          if (n.taskId) {
+                            onSelectTask(n.taskId);
+                            onClose();
+                          }
+                        }}
+                      >
+                        <h4 className="text-xs sm:text-sm font-bold text-slate-900 leading-tight">{n.title}</h4>
+                        <p className="text-xs text-slate-600 mt-1 leading-snug whitespace-pre-line">{n.body}</p>
+                        <div className="flex items-center gap-2 mt-1.5 flex-wrap">
+                          <span className="text-[10px] text-slate-400">
+                            {new Date(n.timestamp).toLocaleDateString([], { month: 'short', day: 'numeric' })}{' '}
+                            {new Date(n.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                           </span>
-                        )}
+                          {linkedTask && (
+                            <span className="text-[10px] font-semibold text-slate-500">
+                              · Vence:{' '}
+                              {new Date(linkedTask.endDate).toLocaleDateString([], {
+                                day: '2-digit',
+                                month: 'short',
+                              })}{' '}
+                              {new Date(linkedTask.endDate).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                          )}
+                          {n.taskId && (
+                            <span className="text-[10px] font-bold text-blue-600 hover:underline">
+                              Ver tarea →
+                            </span>
+                          )}
+                        </div>
                       </div>
+
+                      {/* Quick Time Extension Controls for individual task notifications */}
+                      {canExtendLinkedTask && linkedTask && (
+                        <div
+                          className="mt-2.5 pt-2 border-t border-slate-200/70 space-y-2"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[10px] font-bold text-slate-500 inline-flex items-center gap-1 mr-0.5">
+                              <Clock className="w-3 h-3 text-indigo-500" />
+                              Agregar tiempo:
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => triggerExtend(n.id, linkedTask.id, 15, '+15 min')}
+                              className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 shadow-2xs cursor-pointer transition-colors"
+                            >
+                              +15 min
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => triggerExtend(n.id, linkedTask.id, 60, '+1 hora')}
+                              className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 shadow-2xs cursor-pointer transition-colors"
+                            >
+                              +1 hora
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => triggerExtend(n.id, linkedTask.id, 24 * 60, '+1 día')}
+                              className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 shadow-2xs cursor-pointer transition-colors"
+                            >
+                              +1 día
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCustomExtendNotifId((curr) => (curr === n.id ? null : n.id))
+                              }
+                              className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border cursor-pointer transition-colors inline-flex items-center gap-0.5 ${
+                                customExtendNotifId === n.id
+                                  ? 'bg-indigo-600 text-white border-indigo-600'
+                                  : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200'
+                              }`}
+                            >
+                              <Plus className="w-2.5 h-2.5" />
+                              Otro
+                            </button>
+                            {extendedFeedbackMap[n.id] && (
+                              <span className="text-[10px] font-bold text-emerald-600 ml-auto">
+                                {extendedFeedbackMap[n.id]}
+                              </span>
+                            )}
+                          </div>
+
+                          {customExtendNotifId === n.id && (
+                            <div className="flex items-center gap-1.5 flex-wrap bg-white/90 p-2 rounded-lg border border-indigo-200">
+                              <input
+                                type="number"
+                                min={1}
+                                max={999}
+                                value={customAmount}
+                                onChange={(e) =>
+                                  setCustomAmount(Math.max(1, parseInt(e.target.value, 10) || 1))
+                                }
+                                className="w-16 px-2 py-1 text-xs font-bold text-slate-800 border border-slate-300 rounded-md bg-slate-50"
+                              />
+                              <select
+                                value={customUnit}
+                                onChange={(e) =>
+                                  setCustomUnit(e.target.value as 'min' | 'hours' | 'days')
+                                }
+                                className="px-2 py-1 text-xs font-bold text-slate-700 border border-slate-300 rounded-md bg-slate-50"
+                              >
+                                <option value="min">minutos</option>
+                                <option value="hours">horas</option>
+                                <option value="days">días</option>
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() => handleApplyCustomExtend(n.id, linkedTask.id)}
+                                className="px-2.5 py-1 rounded-md text-[11px] font-bold bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer"
+                              >
+                                Aplicar
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Quick Time Extension Drawer inside Q1+Q2 Periodic Briefing notifications */}
+                      {isBriefingNotif && q1q2QuickTasks.length > 0 && (
+                        <div className="mt-2.5 pt-2 border-t border-slate-200/70">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedSummaryId((curr) => (curr === n.id ? null : n.id))
+                            }
+                            className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-700 hover:text-indigo-900 cursor-pointer"
+                          >
+                            <Clock className="w-3 h-3" />
+                            <span>
+                              {expandedSummaryId === n.id
+                                ? 'Ocultar acciones rápidas de tiempo'
+                                : 'Agregar tiempo a una tarea de Q1/Q2'}
+                            </span>
+                            {expandedSummaryId === n.id ? (
+                              <ChevronUp className="w-3 h-3" />
+                            ) : (
+                              <ChevronDown className="w-3 h-3" />
+                            )}
+                          </button>
+
+                          {expandedSummaryId === n.id && (
+                            <div className="mt-2 space-y-1.5">
+                              {q1q2QuickTasks.map((qt) => {
+                                const fbKey = `${n.id}-${qt.id}`;
+                                return (
+                                  <div
+                                    key={qt.id}
+                                    className="flex items-center justify-between gap-2 bg-white/90 px-2.5 py-1.5 rounded-lg border border-slate-200"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onSelectTask(qt.id);
+                                        onClose();
+                                      }}
+                                      className="text-[11px] font-semibold text-slate-800 hover:text-blue-600 truncate text-left cursor-pointer flex-1"
+                                      title={qt.title}
+                                    >
+                                      {qt.title}
+                                    </button>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      {extendedFeedbackMap[fbKey] ? (
+                                        <span className="text-[10px] font-bold text-emerald-600 px-1.5">
+                                          {extendedFeedbackMap[fbKey]}
+                                        </span>
+                                      ) : (
+                                        <>
+                                          <button
+                                            type="button"
+                                            onClick={() => triggerExtend(fbKey, qt.id, 15, '+15m')}
+                                            className="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 cursor-pointer"
+                                          >
+                                            +15m
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => triggerExtend(fbKey, qt.id, 60, '+1h')}
+                                            className="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 cursor-pointer"
+                                          >
+                                            +1h
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              triggerExtend(fbKey, qt.id, 24 * 60, '+1d')
+                                            }
+                                            className="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 cursor-pointer"
+                                          >
+                                            +1d
+                                          </button>
+                                        </>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                     <button
                       type="button"
