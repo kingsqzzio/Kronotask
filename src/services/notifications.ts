@@ -1,6 +1,6 @@
 import { TaskItem } from '../types';
 import { LocalNotifications } from '@capacitor/local-notifications';
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 
 export interface InAppNotification {
   id: string;
@@ -9,6 +9,48 @@ export interface InAppNotification {
   type: 'reminder' | 'warning' | 'overdue' | 'success' | 'info';
   timestamp: string;
   taskId?: string;
+}
+
+interface DeviceAudioState {
+  ringerMode: 'normal' | 'vibrate' | 'silent';
+  isInCall: boolean;
+  isDndActive: boolean;
+  notificationVolume: number;
+  shouldPlaySound: boolean;
+  shouldVibrate: boolean;
+}
+
+interface DeviceAudioPluginInterface {
+  getAudioState(): Promise<DeviceAudioState>;
+}
+
+const DeviceAudio = registerPlugin<DeviceAudioPluginInterface>('DeviceAudio');
+
+async function getNativeAudioState(): Promise<DeviceAudioState> {
+  if (!Capacitor.isNativePlatform()) {
+    return {
+      ringerMode: 'normal',
+      isInCall: false,
+      isDndActive: false,
+      notificationVolume: 1,
+      shouldPlaySound: true,
+      shouldVibrate: true,
+    };
+  }
+
+  try {
+    return await DeviceAudio.getAudioState();
+  } catch (e) {
+    console.warn('DeviceAudio state check fallback:', e);
+    return {
+      ringerMode: 'normal',
+      isInCall: false,
+      isDndActive: false,
+      notificationVolume: 0,
+      shouldPlaySound: false,
+      shouldVibrate: false,
+    };
+  }
 }
 
 class SoundService {
@@ -23,12 +65,19 @@ class SoundService {
     }
   }
 
-  playChime(type: 'reminder' | 'overdue' | 'complete' | 'click') {
+  async playChime(type: 'reminder' | 'overdue' | 'complete' | 'click') {
     try {
+      if (Capacitor.isNativePlatform()) {
+        const audioState = await getNativeAudioState();
+        if (!audioState.shouldPlaySound) {
+          return;
+        }
+      }
+
       this.initCtx();
       if (!this.ctx) return;
       if (this.ctx.state === 'suspended') {
-        this.ctx.resume();
+        await this.ctx.resume();
       }
 
       const now = this.ctx.currentTime;
@@ -84,16 +133,28 @@ export const soundService = new SoundService();
 
 let isChannelCreated = false;
 
+const ALERT_CHANNEL_ID = 'kronotask_alerts_v2';
+const SILENT_CHANNEL_ID = 'kronotask_alerts_silent';
+
 async function setupAndroidNotificationChannel() {
   if (Capacitor.isNativePlatform() && !isChannelCreated) {
     try {
+      await LocalNotifications.deleteChannel({ id: 'kronotask_alerts' }).catch(() => {});
       await LocalNotifications.createChannel({
-        id: 'kronotask_alerts',
+        id: ALERT_CHANNEL_ID,
         name: 'Recordatorios KronoTask',
         description: 'Alertas de vencimiento y avisos de entrega',
-        importance: 5,
+        importance: 4,
         visibility: 1,
         vibration: true,
+      });
+      await LocalNotifications.createChannel({
+        id: SILENT_CHANNEL_ID,
+        name: 'Recordatorios Silenciosos KronoTask',
+        description: 'Avisos discretos sin sonido durante llamadas o modo silencio',
+        importance: 2,
+        visibility: 1,
+        vibration: false,
       });
       isChannelCreated = true;
     } catch (e) {
@@ -129,6 +190,10 @@ export async function sendPushNotification(title: string, options?: Notification
   if (Capacitor.isNativePlatform()) {
     try {
       await setupAndroidNotificationChannel();
+      const audioState = await getNativeAudioState();
+      const useSilentChannel =
+        audioState.isInCall || audioState.ringerMode === 'silent' || audioState.isDndActive;
+
       notificationIdTracker = (notificationIdTracker + 1) % 999999;
       await LocalNotifications.schedule({
         notifications: [
@@ -136,7 +201,7 @@ export async function sendPushNotification(title: string, options?: Notification
             id: Math.floor(Date.now() % 100000) + notificationIdTracker,
             title,
             body: options?.body || '',
-            channelId: 'kronotask_alerts',
+            channelId: useSilentChannel ? SILENT_CHANNEL_ID : ALERT_CHANNEL_ID,
             smallIcon: 'ic_launcher',
             largeIcon: 'ic_launcher',
             iconColor: '#2563eb',
@@ -217,7 +282,9 @@ export function checkTaskRemindersAndSchedules(
       const waitingElapsed = now - waitingStartTime;
 
       if (waitingElapsed >= FOUR_DAYS_MS) {
-        soundService.playChime('reminder');
+        if (!Capacitor.isNativePlatform()) {
+          soundService.playChime('reminder');
+        }
         const bodyText = buildTaskBody(task, `Estuvo en espera durante 4 días. Cambiada a 'En Progreso'.`);
         sendPushNotification(`⚡ Reactivación Automática: ${task.title}`, {
           body: bodyText,
@@ -319,7 +386,9 @@ export function checkTaskRemindersAndSchedules(
         if (!notifiedEventsCache.has(startRemKey)) {
           if (startDiffMinutes <= rem.offsetMinutes && startDiffMinutes >= rem.offsetMinutes - 2) {
             notifiedEventsCache.add(startRemKey);
-            soundService.playChime('reminder');
+            if (!Capacitor.isNativePlatform()) {
+              soundService.playChime('reminder');
+            }
             const body = buildTaskBody(task, `Inicia en ${rem.offsetMinutes} minutos.`);
             sendPushNotification(`🚀 Inicia Pronto: ${task.title}`, { body });
             onInAppNotification({
@@ -339,7 +408,9 @@ export function checkTaskRemindersAndSchedules(
     const startExactKey = `start-exact-${task.id}`;
     if (startDiffMinutes <= 0 && startDiffMinutes >= -3 && !notifiedEventsCache.has(startExactKey)) {
       notifiedEventsCache.add(startExactKey);
-      soundService.playChime('reminder');
+      if (!Capacitor.isNativePlatform()) {
+        soundService.playChime('reminder');
+      }
       const body = buildTaskBody(task, `Llegó la hora de inicio programada.`);
       sendPushNotification(`▶️ ¡Hora de Iniciar!: ${task.title}`, { body });
       onInAppNotification({
@@ -356,7 +427,9 @@ export function checkTaskRemindersAndSchedules(
     const unstartedPendingKey = `unstarted-${task.id}-${todayDateStr}`;
     if (now > start && task.status === 'todo' && !notifiedEventsCache.has(unstartedPendingKey)) {
       notifiedEventsCache.add(unstartedPendingKey);
-      soundService.playChime('reminder');
+      if (!Capacitor.isNativePlatform()) {
+        soundService.playChime('reminder');
+      }
       const body = buildTaskBody(task, `Hora de inicio transcurrida; sigue en 'Por Hacer'.`);
       sendPushNotification(`⚠️ Inicio Pendiente: ${task.title}`, { body });
       onInAppNotification({
@@ -376,7 +449,9 @@ export function checkTaskRemindersAndSchedules(
         if (!notifiedEventsCache.has(endRemKey)) {
           if (endDiffMinutes <= rem.offsetMinutes && endDiffMinutes >= rem.offsetMinutes - 2) {
             notifiedEventsCache.add(endRemKey);
-            soundService.playChime('reminder');
+            if (!Capacitor.isNativePlatform()) {
+              soundService.playChime('reminder');
+            }
             const body = buildTaskBody(task, `Faltan ${rem.offsetMinutes} minutos para la fecha límite.`);
             sendPushNotification(`⏰ Recordatorio Vencimiento: ${task.title}`, { body });
             onInAppNotification({
@@ -396,7 +471,9 @@ export function checkTaskRemindersAndSchedules(
     const imminentKey = `imminent-${task.id}`;
     if (endDiffMinutes <= 15 && endDiffMinutes > 0 && !notifiedEventsCache.has(imminentKey)) {
       notifiedEventsCache.add(imminentKey);
-      soundService.playChime('reminder');
+      if (!Capacitor.isNativePlatform()) {
+        soundService.playChime('reminder');
+      }
       const body = buildTaskBody(task, `Quedan ${endDiffMinutes} minutos para el plazo límite.`);
       sendPushNotification(`⚠️ Vencimiento Próximo: ${task.title}`, { body });
       onInAppNotification({
@@ -413,7 +490,9 @@ export function checkTaskRemindersAndSchedules(
     const overdueKey = `overdue-${task.id}`;
     if (now >= end && !notifiedEventsCache.has(overdueKey)) {
       notifiedEventsCache.add(overdueKey);
-      soundService.playChime('overdue');
+      if (!Capacitor.isNativePlatform()) {
+        soundService.playChime('overdue');
+      }
       const body = buildTaskBody(task, `Fecha límite superada.`);
       sendPushNotification(`🚨 Tarea Vencida: ${task.title}`, { body });
       onInAppNotification({
@@ -460,7 +539,7 @@ export async function scheduleTaskOSNotifications(tasks: TaskItem[]) {
           id: idCounter++,
           title: `▶️ ¡Hora de Iniciar!: ${task.title}`,
           body,
-          channelId: 'kronotask_alerts',
+          channelId: ALERT_CHANNEL_ID,
           smallIcon: 'ic_launcher',
           largeIcon: 'ic_launcher',
           iconColor: '#2563eb',
@@ -477,7 +556,7 @@ export async function scheduleTaskOSNotifications(tasks: TaskItem[]) {
               id: idCounter++,
               title: `🚀 Recordatorio (Faltan ${rem.offsetMinutes}m): ${task.title}`,
               body,
-              channelId: 'kronotask_alerts',
+              channelId: ALERT_CHANNEL_ID,
               smallIcon: 'ic_launcher',
               largeIcon: 'ic_launcher',
               iconColor: '#2563eb',
@@ -493,7 +572,7 @@ export async function scheduleTaskOSNotifications(tasks: TaskItem[]) {
           id: idCounter++,
           title: `⚠️ Fecha Límite: ${task.title}`,
           body,
-          channelId: 'kronotask_alerts',
+          channelId: ALERT_CHANNEL_ID,
           smallIcon: 'ic_launcher',
           largeIcon: 'ic_launcher',
           iconColor: '#2563eb',
@@ -510,7 +589,7 @@ export async function scheduleTaskOSNotifications(tasks: TaskItem[]) {
               id: idCounter++,
               title: `⏰ Recordatorio Entrega (${rem.offsetMinutes}m): ${task.title}`,
               body,
-              channelId: 'kronotask_alerts',
+              channelId: ALERT_CHANNEL_ID,
               smallIcon: 'ic_launcher',
               largeIcon: 'ic_launcher',
               iconColor: '#2563eb',
