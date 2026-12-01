@@ -16,10 +16,10 @@ import {
   History,
   Zap,
 } from 'lucide-react';
-import { Capacitor } from '@capacitor/core';
 
 interface HeaderProps {
   currentUser: UserProfile | null;
+  isKingsHubDelegated?: boolean;
   onGoogleSignIn: () => void;
   onLogout: () => void;
   isLoggingIn: boolean;
@@ -46,6 +46,7 @@ interface HeaderProps {
 
 export const Header: React.FC<HeaderProps> = ({
   currentUser,
+  isKingsHubDelegated = false,
   onGoogleSignIn,
   onLogout,
   isLoggingIn,
@@ -170,7 +171,7 @@ export const Header: React.FC<HeaderProps> = ({
                         <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
                           <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-600">
                             <Check className="w-3 h-3" />{' '}
-                            {Capacitor.isNativePlatform() ? 'Conectado con Google' : 'Sesión Kings Hub'}
+                            {currentUser.authProvider === 'kings' ? 'Sesión Kings Hub' : 'Conectado con Google'}
                           </span>
                           {currentUser.role && (
                             <span className="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-indigo-100 text-indigo-700">
@@ -184,16 +185,16 @@ export const Header: React.FC<HeaderProps> = ({
                     <div className="text-center py-1">
                       <p className="text-xs font-bold text-slate-800">Modo Local</p>
                       <p className="text-[11px] text-slate-500 mt-0.5">
-                        {Capacitor.isNativePlatform()
-                          ? 'Inicia sesión con Google para sincronizar tus tareas en la nube.'
-                          : 'Autenticación delegada por Kings Hub. Tus datos locales siguen activos.'}
+                        {isKingsHubDelegated
+                          ? 'Autenticación delegada por Kings Hub. Tus datos locales siguen activos.'
+                          : 'Inicia sesión con Google para sincronizar tus tareas en la nube.'}
                       </p>
                     </div>
                   )}
                 </div>
 
-                {/* Google Sign In / Sign Out Button (solo en APK nativo Android) */}
-                {Capacitor.isNativePlatform() && (
+                {/* Google Sign In / Sign Out Button (cuando no está delegada a Kings Hub) */}
+                {!isKingsHubDelegated && (
                   <div className="mb-2">
                     {currentUser ? (
                       <button

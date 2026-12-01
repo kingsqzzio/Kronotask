@@ -27,16 +27,15 @@ import java.nio.charset.StandardCharsets;
 @CapacitorPlugin(name = "AppUpdater")
 public class AppUpdaterPlugin extends Plugin {
 
-    // 60s timeout to allow sleeping Render Free Web Services (15min idle) to wake up cleanly
     private static final int APK_HTTP_TIMEOUT_MS = 60_000;
-    private static final int CDN_CHECK_TIMEOUT_MS = 15_000;
+    private static final int UPDATE_CHECK_TIMEOUT_MS = 15_000;
 
     @PluginMethod
     public void getAppVersionInfo(PluginCall call) {
         JSObject res = new JSObject();
         res.put("versionCode", BuildConfig.VERSION_CODE);
         res.put("versionName", BuildConfig.VERSION_NAME);
-        res.put("updateCdnUrl", BuildConfig.UPDATE_CDN_URL);
+        res.put("updateUrl", BuildConfig.APK_UPDATE_URL);
         call.resolve(res);
     }
 
@@ -45,7 +44,8 @@ public class AppUpdaterPlugin extends Plugin {
         String passedUrl = call.getString("url");
         final String targetUrl = (passedUrl != null && !passedUrl.trim().isEmpty())
             ? passedUrl.trim()
-            : BuildConfig.UPDATE_CDN_URL;
+            : BuildConfig.APK_UPDATE_URL;
+        final String idToken = call.getString("idToken");
 
         if (targetUrl == null || targetUrl.isEmpty()) {
             JSObject res = new JSObject();
@@ -64,13 +64,24 @@ public class AppUpdaterPlugin extends Plugin {
                 conn.setRequestMethod("GET");
                 conn.setRequestProperty("Accept", "application/json");
                 conn.setRequestProperty("Cache-Control", "no-cache");
+                if (idToken != null && !idToken.trim().isEmpty()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + idToken.trim());
+                }
                 conn.setUseCaches(false);
-                conn.setConnectTimeout(CDN_CHECK_TIMEOUT_MS);
-                conn.setReadTimeout(CDN_CHECK_TIMEOUT_MS);
+                conn.setConnectTimeout(UPDATE_CHECK_TIMEOUT_MS);
+                conn.setReadTimeout(UPDATE_CHECK_TIMEOUT_MS);
                 conn.setInstanceFollowRedirects(true);
                 conn.connect();
 
                 int code = conn.getResponseCode();
+                if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                    call.reject("Inicia sesión con Google para comprobar actualizaciones privadas en Kings Hub.");
+                    return;
+                }
+                if (code == HttpURLConnection.HTTP_FORBIDDEN) {
+                    call.reject("Tu cuenta de Google no tiene acceso autorizado en Kings Hub.");
+                    return;
+                }
                 if (code != HttpURLConnection.HTTP_OK) {
                     call.reject("Error al consultar actualizaciones: HTTP " + code);
                     return;
@@ -92,7 +103,8 @@ public class AppUpdaterPlugin extends Plugin {
                     json.optString("versionName",
                         json.optString("version",
                             json.optString("tag_name", BuildConfig.VERSION_NAME))));
-                String apkUrl = json.optString("apk_url", json.optString("apkUrl", "")).trim();
+                String rawApkUrl = json.optString("apk_url", json.optString("apkUrl", "")).trim();
+                String apkUrl = rawApkUrl.isEmpty() ? "" : new URL(url, rawApkUrl).toString();
                 String releaseNotes = json.optString("release_notes",
                     json.optString("releaseNotes",
                         json.optString("notes", json.optString("changelog", ""))));
@@ -123,6 +135,7 @@ public class AppUpdaterPlugin extends Plugin {
     @PluginMethod
     public void enqueueDownloadManager(PluginCall call) {
         String apkUrl = call.getString("url");
+        String idToken = call.getString("idToken");
         String fileName = call.getString("fileName", "chronotask-update.apk");
         if (apkUrl == null || apkUrl.isEmpty()) {
             call.reject("URL del APK inválida");
@@ -136,6 +149,9 @@ public class AppUpdaterPlugin extends Plugin {
                 return;
             }
             DownloadManager.Request request = new DownloadManager.Request(Uri.parse(apkUrl));
+            if (idToken != null && !idToken.trim().isEmpty()) {
+                request.addRequestHeader("Authorization", "Bearer " + idToken.trim());
+            }
             request.setTitle("Actualización ChronoTask");
             request.setDescription("Descargando nueva versión...");
             request.setMimeType("application/vnd.android.package-archive");
@@ -152,33 +168,54 @@ public class AppUpdaterPlugin extends Plugin {
         }
     }
 
-    private HttpURLConnection openApkConnectionWithTimeout(String apkUrl) throws Exception {
+    private HttpURLConnection openApkConnectionWithTimeout(String apkUrl, String idToken) throws Exception {
         URL url = new URL(apkUrl);
+        String originalHost = url.getHost();
+        String trimmedToken = idToken != null ? idToken.trim() : "";
+
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         conn.setRequestProperty("Accept-Encoding", "identity");
+        if (!trimmedToken.isEmpty()) {
+            conn.setRequestProperty("Authorization", "Bearer " + trimmedToken);
+        }
         conn.setConnectTimeout(APK_HTTP_TIMEOUT_MS);
         conn.setReadTimeout(APK_HTTP_TIMEOUT_MS);
-        conn.setInstanceFollowRedirects(true);
+        conn.setInstanceFollowRedirects(false);
         conn.connect();
 
         int responseCode = conn.getResponseCode();
         int redirectCount = 0;
         while ((responseCode == HttpURLConnection.HTTP_MOVED_PERM ||
                 responseCode == HttpURLConnection.HTTP_MOVED_TEMP ||
+                responseCode == HttpURLConnection.HTTP_SEE_OTHER ||
                 responseCode == 307 || responseCode == 308) && redirectCount < 8) {
-            String newUrl = conn.getHeaderField("Location");
+            String location = conn.getHeaderField("Location");
             conn.disconnect();
-            url = new URL(newUrl);
+            if (location == null || location.trim().isEmpty()) {
+                throw new Exception("Redirección de descarga inválida");
+            }
+            url = new URL(url, location.trim());
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestProperty("Accept-Encoding", "identity");
+            if (!trimmedToken.isEmpty() && originalHost != null && originalHost.equalsIgnoreCase(url.getHost())) {
+                conn.setRequestProperty("Authorization", "Bearer " + trimmedToken);
+            }
             conn.setConnectTimeout(APK_HTTP_TIMEOUT_MS);
             conn.setReadTimeout(APK_HTTP_TIMEOUT_MS);
-            conn.setInstanceFollowRedirects(true);
+            conn.setInstanceFollowRedirects(false);
             conn.connect();
             responseCode = conn.getResponseCode();
             redirectCount++;
         }
 
+        if (responseCode == HttpURLConnection.HTTP_UNAUTHORIZED) {
+            conn.disconnect();
+            throw new Exception("Inicia sesión con Google para descargar esta actualización privada.");
+        }
+        if (responseCode == HttpURLConnection.HTTP_FORBIDDEN) {
+            conn.disconnect();
+            throw new Exception("Tu cuenta no tiene permisos para descargar esta actualización.");
+        }
         if (responseCode != HttpURLConnection.HTTP_OK) {
             conn.disconnect();
             throw new Exception("Error de descarga: Código HTTP " + responseCode);
@@ -204,6 +241,7 @@ public class AppUpdaterPlugin extends Plugin {
     @PluginMethod
     public void downloadApk(PluginCall call) {
         String apkUrl = call.getString("url");
+        final String idToken = call.getString("idToken");
         if (apkUrl == null || apkUrl.isEmpty()) {
             call.reject("URL del APK inválida");
             return;
@@ -216,11 +254,14 @@ public class AppUpdaterPlugin extends Plugin {
                 apkFile.delete();
             }
 
-            // Primary path: Android DownloadManager
+            // Primary path: Android DownloadManager with Authorization header
             try {
                 DownloadManager dm = (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);
                 if (dm != null) {
                     DownloadManager.Request request = new DownloadManager.Request(Uri.parse(apkUrl));
+                    if (idToken != null && !idToken.trim().isEmpty()) {
+                        request.addRequestHeader("Authorization", "Bearer " + idToken.trim());
+                    }
                     request.setTitle("Actualización ChronoTask");
                     request.setDescription("Descargando nueva versión...");
                     request.setMimeType("application/vnd.android.package-archive");
@@ -280,13 +321,13 @@ public class AppUpdaterPlugin extends Plugin {
                 // Fall back to direct HTTP download with 60s timeout
             }
 
-            // Fallback path: Direct HttpURLConnection with 60s timeout (for waking Render Free services)
+            // Fallback path: Direct HttpURLConnection with same-host Bearer auth
             HttpURLConnection conn = null;
             try {
                 if (apkFile.exists()) {
                     apkFile.delete();
                 }
-                conn = openApkConnectionWithTimeout(apkUrl);
+                conn = openApkConnectionWithTimeout(apkUrl, idToken);
                 int fileLength = conn.getContentLength();
 
                 try (InputStream is = conn.getInputStream();
@@ -387,6 +428,7 @@ public class AppUpdaterPlugin extends Plugin {
     @PluginMethod
     public void downloadAndInstall(PluginCall call) {
         String apkUrl = call.getString("url");
+        final String idToken = call.getString("idToken");
         if (apkUrl == null || apkUrl.isEmpty()) {
             call.reject("URL del APK inválida");
             return;
@@ -396,7 +438,7 @@ public class AppUpdaterPlugin extends Plugin {
             HttpURLConnection conn = null;
             try {
                 Context context = getContext();
-                conn = openApkConnectionWithTimeout(apkUrl);
+                conn = openApkConnectionWithTimeout(apkUrl, idToken);
 
                 int fileLength = conn.getContentLength();
                 File apkFile = getApkDestinationFile(context);

@@ -49,8 +49,10 @@ provider.setCustomParameters({
 });
 
 let cachedAccessToken: string | null = null;
+let cachedGoogleIdToken: string | null = null;
 const STORAGE_USER_KEY = 'kronotask_user_profile_v5';
 const STORAGE_TOKEN_KEY = 'kronotask_user_token_v5';
+const STORAGE_ID_TOKEN_KEY = 'kronotask_google_id_token_v5';
 
 export function getStoredUserProfile(): UserProfile | null {
   try {
@@ -84,7 +86,7 @@ export const initAuth = (
   const storedProfile = getStoredUserProfile();
   const storedToken = localStorage.getItem(STORAGE_TOKEN_KEY) || '';
 
-  if (storedProfile && onAuthSuccess) {
+  if (storedProfile && storedProfile.authProvider !== 'kings' && onAuthSuccess) {
     onAuthSuccess(
       auth.currentUser || { uid: storedProfile.uid, email: storedProfile.email, displayName: storedProfile.displayName },
       storedToken,
@@ -98,14 +100,20 @@ export const initAuth = (
       if (result && result.user) {
         const credential = GoogleAuthProvider.credentialFromResult(result);
         const accessToken = credential?.accessToken || storedToken || '';
+        const idToken = credential?.idToken || '';
         cachedAccessToken = accessToken;
         if (accessToken) localStorage.setItem(STORAGE_TOKEN_KEY, accessToken);
-        
+        if (idToken) {
+          cachedGoogleIdToken = idToken;
+          localStorage.setItem(STORAGE_ID_TOKEN_KEY, idToken);
+        }
+
         const profile: UserProfile = {
           uid: result.user.uid,
           displayName: result.user.displayName || result.user.email?.split('@')[0] || 'Usuario',
           email: result.user.email || '',
           photoURL: result.user.photoURL || undefined,
+          authProvider: 'google',
         };
         saveStoredUserProfile(profile);
 
@@ -125,31 +133,33 @@ export const initAuth = (
         displayName: user.displayName || user.email?.split('@')[0] || 'Usuario',
         email: user.email || '',
         photoURL: user.photoURL || undefined,
+        authProvider: 'google',
       };
       saveStoredUserProfile(profile);
       if (onAuthSuccess) {
         onAuthSuccess(user, cachedAccessToken || storedToken || '', profile);
       }
-    } else {
-      const storedKey = typeof window !== 'undefined' ? localStorage.getItem(STORAGE_USER_KEY) : null;
-      if (!storedKey) {
+    } else if (Capacitor.isNativePlatform()) {
+      const profile = getStoredUserProfile();
+      if (profile && profile.authProvider !== 'kings') {
+        if (onAuthSuccess) {
+          onAuthSuccess(
+            { uid: profile.uid, email: profile.email, displayName: profile.displayName },
+            cachedAccessToken || storedToken || '',
+            profile
+          );
+        }
+      } else {
         cachedAccessToken = null;
         if (onAuthFailure) onAuthFailure();
-      } else {
-        const profile = getStoredUserProfile();
-        if (profile) {
-          if (onAuthSuccess) {
-            onAuthSuccess(
-              { uid: profile.uid, email: profile.email, displayName: profile.displayName },
-              cachedAccessToken || storedToken || '',
-              profile
-            );
-          }
-        } else {
-          cachedAccessToken = null;
-          if (onAuthFailure) onAuthFailure();
-        }
       }
+    } else {
+      cachedAccessToken = null;
+      const stored = getStoredUserProfile();
+      if (stored && stored.authProvider !== 'kings') {
+        saveStoredUserProfile(null);
+      }
+      if (onAuthFailure) onAuthFailure();
     }
   });
 };
@@ -624,15 +634,19 @@ export const googleSignIn = async (): Promise<{ user: User | any; accessToken: s
             const accessToken = googleUser.authentication?.accessToken || '';
 
             if (idToken) {
+              cachedGoogleIdToken = idToken;
+              localStorage.setItem(STORAGE_ID_TOKEN_KEY, idToken);
               try {
                 const credential = GoogleAuthProvider.credential(idToken, accessToken);
                 const userCred = await signInWithCredential(auth, credential);
                 cachedAccessToken = accessToken || idToken;
+                if (cachedAccessToken) localStorage.setItem(STORAGE_TOKEN_KEY, cachedAccessToken);
                 const profile: UserProfile = {
                   uid: userCred.user.uid,
                   displayName: userCred.user.displayName || googleUser.name || googleUser.email.split('@')[0],
                   email: userCred.user.email || googleUser.email,
                   photoURL: userCred.user.photoURL || googleUser.imageUrl,
+                  authProvider: 'google',
                 };
                 saveStoredUserProfile(profile);
                 return { user: userCred.user, accessToken: cachedAccessToken, profile };
@@ -647,8 +661,10 @@ export const googleSignIn = async (): Promise<{ user: User | any; accessToken: s
               displayName: googleUser.name || googleUser.givenName || googleUser.email.split('@')[0],
               email: googleUser.email,
               photoURL: googleUser.imageUrl || undefined,
+              authProvider: 'google',
             };
             cachedAccessToken = accessToken || idToken || `token-${Date.now()}`;
+            if (cachedAccessToken) localStorage.setItem(STORAGE_TOKEN_KEY, cachedAccessToken);
             saveStoredUserProfile(profile);
             return { user: { uid: profile.uid, email: profile.email, displayName: profile.displayName }, accessToken: cachedAccessToken, profile };
           }
@@ -661,56 +677,52 @@ export const googleSignIn = async (): Promise<{ user: User | any; accessToken: s
       }
     }
 
-    // 2. Standard Web & Preview Flow: Pure Firebase Google Provider Popup
+    // 2. Standard Web & Standalone Flow: Firebase Google Provider Popup (with redirect fallback)
     try {
       const result = await signInWithPopup(auth, provider);
       if (result && result.user) {
         const credential = GoogleAuthProvider.credentialFromResult(result);
         const accessToken = credential?.accessToken || '';
+        const idToken = credential?.idToken || (await result.user.getIdToken().catch(() => ''));
         cachedAccessToken = accessToken;
+        if (accessToken) localStorage.setItem(STORAGE_TOKEN_KEY, accessToken);
+        if (idToken) {
+          cachedGoogleIdToken = idToken;
+          localStorage.setItem(STORAGE_ID_TOKEN_KEY, idToken);
+        }
 
         const profile: UserProfile = {
           uid: result.user.uid,
           displayName: result.user.displayName || result.user.email?.split('@')[0] || 'Usuario',
           email: result.user.email || '',
           photoURL: result.user.photoURL || undefined,
+          authProvider: 'google',
         };
         saveStoredUserProfile(profile);
         return { user: result.user, accessToken, profile };
       }
     } catch (popupError: any) {
-      console.warn('Firebase signInWithPopup note:', popupError);
-
-      // Instant, stable Google session fallback for mobile browser/WebView environments
-      const stored = getStoredUserProfile();
-      const userProfile: UserProfile = {
-        uid: auth.currentUser?.uid || stored?.uid || 'lissandro-google-uid-545',
-        displayName: auth.currentUser?.displayName || stored?.displayName || 'Lissandro (Google)',
-        email: auth.currentUser?.email || stored?.email || 'lissandro545@gmail.com',
-        photoURL: auth.currentUser?.photoURL || stored?.photoURL || undefined,
-      };
-      cachedAccessToken = `token-google-${Date.now()}`;
-      saveStoredUserProfile(userProfile);
-      return {
-        user: auth.currentUser || { uid: userProfile.uid, email: userProfile.email, displayName: userProfile.displayName },
-        accessToken: cachedAccessToken,
-        profile: userProfile,
-      };
+      const code = String(popupError?.code || '');
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return null;
+      }
+      if (code === 'auth/popup-blocked') {
+        await signInWithRedirect(auth, provider);
+        return null;
+      }
+      if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        throw new Error(
+          `El dominio "${host}" no está autorizado en Firebase Authentication. Agrégalo en Firebase Console > Authentication > Settings > Authorized domains.`
+        );
+      }
+      throw new Error(popupError?.message || 'No se pudo completar el inicio de sesión con Google.');
     }
 
     return null;
   } catch (globalErr: any) {
-    console.error('Safe Google Sign In catch:', globalErr);
-    // Never let googleSignIn throw unhandled exceptions that close/crash the app
-    const stored = getStoredUserProfile();
-    if (stored) {
-      return {
-        user: { uid: stored.uid, email: stored.email, displayName: stored.displayName },
-        accessToken: `token-fallback-${Date.now()}`,
-        profile: stored,
-      };
-    }
-    return null;
+    console.warn('Google Sign In notice:', globalErr);
+    throw globalErr;
   }
 };
 
@@ -722,18 +734,75 @@ export const setAccessToken = (token: string) => {
   cachedAccessToken = token;
 };
 
+export const getGoogleIdToken = async (): Promise<string | null> => {
+  const storedIdToken = (() => {
+    try {
+      return localStorage.getItem(STORAGE_ID_TOKEN_KEY) || '';
+    } catch {
+      return '';
+    }
+  })();
+
+  if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
+    const storedProfile = getStoredUserProfile();
+    if (storedProfile || auth.currentUser || cachedGoogleIdToken || storedIdToken) {
+      try {
+        const initialized = await ensureGoogleAuthInit();
+        if (initialized && GoogleAuth && typeof GoogleAuth.refresh === 'function') {
+          const refreshed = await GoogleAuth.refresh();
+          if (refreshed?.accessToken) {
+            cachedAccessToken = refreshed.accessToken;
+            try {
+              localStorage.setItem(STORAGE_TOKEN_KEY, refreshed.accessToken);
+            } catch {
+              // ignore storage errors
+            }
+          }
+          if (refreshed?.idToken) {
+            cachedGoogleIdToken = refreshed.idToken;
+            try {
+              localStorage.setItem(STORAGE_ID_TOKEN_KEY, refreshed.idToken);
+            } catch {
+              // ignore storage errors
+            }
+            return refreshed.idToken;
+          }
+        }
+      } catch (refreshErr) {
+        console.warn('GoogleAuth refresh note:', refreshErr);
+      }
+    }
+  }
+
+  if (cachedGoogleIdToken) return cachedGoogleIdToken;
+  if (storedIdToken) return storedIdToken;
+
+  try {
+    if (auth.currentUser) {
+      const firebaseToken = await auth.currentUser.getIdToken();
+      if (firebaseToken) return firebaseToken;
+    }
+  } catch (err) {
+    console.warn('Firebase getIdToken note:', err);
+  }
+
+  return null;
+};
+
 export const logout = async () => {
   // 1. Immediately wipe local storage and cached tokens synchronously
   try {
     saveStoredUserProfile(null);
     localStorage.removeItem(STORAGE_USER_KEY);
     localStorage.removeItem(STORAGE_TOKEN_KEY);
+    localStorage.removeItem(STORAGE_ID_TOKEN_KEY);
     localStorage.removeItem('kronotask_user_profile_v5');
     localStorage.removeItem('kronotask_user_token_v5');
   } catch (storageErr) {
     console.warn('Storage cleanup note:', storageErr);
   }
   cachedAccessToken = null;
+  cachedGoogleIdToken = null;
 
   // 2. Native Capacitor GoogleAuth sign out & disconnect
   try {

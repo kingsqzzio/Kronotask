@@ -4,8 +4,15 @@ import { getStoredUserProfile, saveStoredUserProfile } from './firebase';
 
 export interface KingsVerifyResult {
   authenticated: boolean;
+  kingsDelegated: boolean;
   standalone?: boolean;
   user: UserProfile | null;
+}
+
+function isKingsHubOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  return host === 'kings.qzz.io' || host.endsWith('.kings.qzz.io');
 }
 
 function parseUserFromPayload(payload: any): UserProfile | null {
@@ -51,11 +58,13 @@ export async function verifyKingsHubSession(): Promise<KingsVerifyResult> {
   if (Capacitor.isNativePlatform()) {
     return {
       authenticated: false,
+      kingsDelegated: false,
       standalone: true,
       user: getStoredUserProfile(),
     };
   }
 
+  const fromKingsDomain = isKingsHubOrigin();
   const endpoints = ['/api/auth/verify'];
   const prefixedUrl = buildPrefixedVerifyUrl();
   if (prefixedUrl !== '/api/auth/verify') {
@@ -75,7 +84,12 @@ export async function verifyKingsHubSession(): Promise<KingsVerifyResult> {
 
       if (response.status === 401 || response.status === 403) {
         saveStoredUserProfile(null);
-        return { authenticated: false, user: null };
+        return {
+          authenticated: false,
+          kingsDelegated: true,
+          standalone: false,
+          user: null,
+        };
       }
 
       if (!response.ok) {
@@ -94,6 +108,8 @@ export async function verifyKingsHubSession(): Promise<KingsVerifyResult> {
         saveStoredUserProfile(parsedUser);
         return {
           authenticated: true,
+          kingsDelegated: true,
+          standalone: false,
           user: parsedUser,
         };
       }
@@ -101,18 +117,20 @@ export async function verifyKingsHubSession(): Promise<KingsVerifyResult> {
       if (data?.standalone) {
         return {
           authenticated: false,
-          standalone: true,
-          user: getStoredUserProfile(),
+          kingsDelegated: fromKingsDomain,
+          standalone: !fromKingsDomain,
+          user: null,
         };
       }
     } catch {
-      // Try next endpoint or fall back cleanly if offline/native
+      // Try next endpoint or fall back cleanly if offline
     }
   }
 
   return {
     authenticated: false,
-    standalone: true,
-    user: getStoredUserProfile(),
+    kingsDelegated: fromKingsDomain,
+    standalone: !fromKingsDomain,
+    user: null,
   };
 }

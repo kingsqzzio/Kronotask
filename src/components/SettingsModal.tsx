@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react';
-import { Capacitor } from '@capacitor/core';
 import {
   Board,
   CustomPriorityDefinition,
@@ -90,6 +89,7 @@ interface SettingsModalProps {
   currentTheme: LightThemeConfig;
   onThemeChange: (theme: LightThemeConfig) => void;
   currentUser: UserProfile | null;
+  isKingsHubDelegated?: boolean;
   biometricRecord: BiometricRecord;
   onBiometricStatusChange: () => void;
   allTasks: TaskItem[];
@@ -127,6 +127,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   currentTheme,
   onThemeChange,
   currentUser,
+  isKingsHubDelegated = false,
   biometricRecord,
   onBiometricStatusChange,
   allTasks,
@@ -831,9 +832,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 ) : (
                   <div className="p-3 bg-white/90 rounded-2xl border border-indigo-100 text-xs text-slate-600 flex items-center justify-between">
                     <span>
-                      {Capacitor.isNativePlatform()
-                        ? 'Inicia sesión con Google desde tu perfil para acceder al historial de respaldos en la nube.'
-                        : 'Accede mediante Kings Hub para consultar y restaurar respaldos en la nube.'}
+                      {isKingsHubDelegated
+                        ? 'Accede mediante Kings Hub para consultar y restaurar respaldos en la nube.'
+                        : 'Inicia sesión con Google desde tu perfil para acceder al historial de respaldos en la nube.'}
                     </span>
                   </div>
                 )}

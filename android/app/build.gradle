@@ -12,8 +12,8 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode (project.hasProperty('versionCode') ? project.property('versionCode').toInteger() : 1)
         versionName (project.hasProperty('versionName') ? project.property('versionName') : "1.0")
-        def updateCdnUrl = (project.findProperty('UPDATE_CDN_URL') ?: System.getenv('UPDATE_CDN_URL') ?: '').toString().replace('"', '\\"')
-        buildConfigField "String", "UPDATE_CDN_URL", "\"${updateCdnUrl}\""
+        def apkUpdateUrl = (project.findProperty('APK_UPDATE_URL') ?: System.getenv('APK_UPDATE_URL') ?: 'https://kings.qzz.io/api/apk/chronotask/latest').toString().replace('"', '\\"')
+        buildConfigField "String", "APK_UPDATE_URL", "\"${apkUpdateUrl}\""
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

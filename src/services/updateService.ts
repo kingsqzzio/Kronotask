@@ -1,9 +1,10 @@
 import { registerPlugin, Capacitor } from '@capacitor/core';
+import { getGoogleIdToken } from './firebase';
 
 export interface AppVersionInfo {
   versionCode: number;
   versionName: string;
-  updateCdnUrl?: string;
+  updateUrl?: string;
 }
 
 export interface NativeUpdateCheckResult {
@@ -19,11 +20,15 @@ export interface NativeUpdateCheckResult {
 
 export interface AppUpdaterPluginInterface {
   getAppVersionInfo(): Promise<AppVersionInfo>;
-  checkForUpdates(options?: { url?: string }): Promise<NativeUpdateCheckResult>;
-  enqueueDownloadManager(options: { url: string; fileName?: string }): Promise<{ success: boolean; downloadId: number }>;
-  downloadApk(options: { url: string }): Promise<{ success: boolean; path?: string }>;
+  checkForUpdates(options?: { url?: string; idToken?: string }): Promise<NativeUpdateCheckResult>;
+  enqueueDownloadManager(options: {
+    url: string;
+    idToken?: string;
+    fileName?: string;
+  }): Promise<{ success: boolean; downloadId: number }>;
+  downloadApk(options: { url: string; idToken?: string }): Promise<{ success: boolean; path?: string }>;
   installApk(): Promise<{ success: boolean }>;
-  downloadAndInstall(options: { url: string }): Promise<{ success: boolean }>;
+  downloadAndInstall(options: { url: string; idToken?: string }): Promise<{ success: boolean }>;
   checkDownloadedApk(): Promise<{ exists: boolean; sizeBytes?: number; path?: string }>;
   deleteDownloadedApk(): Promise<{ success: boolean }>;
   addListener(
@@ -41,10 +46,20 @@ export const AppUpdater = registerPlugin<AppUpdaterPluginInterface>('AppUpdater'
 export const APP_CURRENT_VERSION = (import.meta as any).env?.VITE_APP_VERSION || '1.0.0';
 export const APP_CURRENT_VERSION_CODE =
   parseInt(String((import.meta as any).env?.VITE_APP_VERSION_CODE || '1'), 10) || 1;
-export const UPDATE_CDN_URL = String((import.meta as any).env?.VITE_UPDATE_CDN_URL || '').trim();
+export const APK_UPDATE_URL = 'https://kings.qzz.io/api/apk/chronotask/latest';
 
 const STORAGE_KEY_DOWNLOADED_VER = 'kronotask_downloaded_apk_version';
 const APK_DOWNLOAD_TIMEOUT_MS = 60_000;
+
+function resolveAbsoluteUpdateUrl(rawUrl: string, baseUrl = APK_UPDATE_URL): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed, baseUrl).toString();
+  } catch {
+    return trimmed;
+  }
+}
 
 export function compareVersions(v1: string, v2: string): number {
   const cleanV1 = v1.replace(/^v/i, '').split('.').map((p) => parseInt(p, 10) || 0);
@@ -98,10 +113,10 @@ export function cleanReleaseNotes(rawBody: string | undefined): string {
   return filteredLines.join('\n');
 }
 
-export async function checkAppUpdates(cdnUrl = UPDATE_CDN_URL): Promise<ReleaseInfo> {
+export async function checkAppUpdates(updateUrl = APK_UPDATE_URL): Promise<ReleaseInfo> {
   let activeVersionCode = APP_CURRENT_VERSION_CODE;
   let activeVersionName = APP_CURRENT_VERSION;
-  let resolvedCdnUrl = cdnUrl.trim();
+  let resolvedUpdateUrl = updateUrl.trim() || APK_UPDATE_URL;
   const isNativeAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
 
   if (isNativeAndroid) {
@@ -113,25 +128,30 @@ export async function checkAppUpdates(cdnUrl = UPDATE_CDN_URL): Promise<ReleaseI
       if (info.versionName) {
         activeVersionName = info.versionName;
       }
-      if (!resolvedCdnUrl && info.updateCdnUrl) {
-        resolvedCdnUrl = info.updateCdnUrl.trim();
+      if (!updateUrl.trim() && info.updateUrl) {
+        resolvedUpdateUrl = info.updateUrl.trim();
       }
     } catch (e) {
       console.warn('No se pudo leer BuildConfig nativo, usando variables web:', e);
     }
   }
 
-  if (!resolvedCdnUrl) {
-    throw new Error(
-      'No hay URL de actualizaciones configurada (UPDATE_CDN_URL vacía en la compilación del APK). Se asigna automáticamente al sincronizar con Kings Hub.'
-    );
-  }
+  const idToken = await getGoogleIdToken();
 
   if (isNativeAndroid) {
-    const nativeRes = await AppUpdater.checkForUpdates({ url: resolvedCdnUrl });
+    if (!idToken) {
+      throw new Error(
+        'Inicia sesión con Google en la app para consultar y descargar actualizaciones privadas de Kings Hub.'
+      );
+    }
+
+    const nativeRes = await AppUpdater.checkForUpdates({
+      url: resolvedUpdateUrl,
+      idToken,
+    });
     const latestVersionCode = Number(nativeRes?.latestVersionCode || 0);
     const latestVersionName = String(nativeRes?.latestVersionName || activeVersionName).replace(/^v/i, '');
-    const apkDownloadUrl = String(nativeRes?.apkUrl || '').trim();
+    const apkDownloadUrl = resolveAbsoluteUpdateUrl(String(nativeRes?.apkUrl || ''), resolvedUpdateUrl);
     const sizeBytes = Number(nativeRes?.sizeBytes || 0);
 
     const hasUpdateByCode = latestVersionCode > 0 ? latestVersionCode > activeVersionCode : false;
@@ -155,14 +175,26 @@ export async function checkAppUpdates(cdnUrl = UPDATE_CDN_URL): Promise<ReleaseI
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 15_000);
   try {
-    const response = await fetch(resolvedCdnUrl, {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (idToken) {
+      headers.Authorization = `Bearer ${idToken}`;
+    }
+
+    const response = await fetch(resolvedUpdateUrl, {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      credentials: 'include',
+      headers,
       cache: 'no-store',
       signal: controller.signal,
     });
     clearTimeout(timeoutId);
 
+    if (response.status === 401) {
+      throw new Error('Inicia sesión con Google o Kings Hub para consultar actualizaciones privadas.');
+    }
+    if (response.status === 403) {
+      throw new Error('Tu cuenta no tiene acceso autorizado en Kings Hub para esta aplicación.');
+    }
     if (!response.ok) {
       throw new Error(`No se pudo consultar actualizaciones (HTTP ${response.status}).`);
     }
@@ -172,7 +204,7 @@ export async function checkAppUpdates(cdnUrl = UPDATE_CDN_URL): Promise<ReleaseI
     const latestVersionName = String(
       data?.version_name || data?.versionName || data?.version || data?.tag_name || activeVersionName
     ).replace(/^v/i, '');
-    const apkDownloadUrl = String(data?.apk_url || data?.apkUrl || '').trim();
+    const apkDownloadUrl = resolveAbsoluteUpdateUrl(String(data?.apk_url || data?.apkUrl || ''), resolvedUpdateUrl);
     const sizeBytes = Number(data?.size_bytes || data?.sizeBytes || 0);
 
     const hasUpdateByCode = latestVersionCode > 0 ? latestVersionCode > activeVersionCode : false;
@@ -186,7 +218,9 @@ export async function checkAppUpdates(cdnUrl = UPDATE_CDN_URL): Promise<ReleaseI
       currentVersionCode: activeVersionCode,
       latestVersion: latestVersionName,
       latestVersionCode: latestVersionCode || activeVersionCode,
-      releaseNotes: cleanReleaseNotes(data?.release_notes || data?.releaseNotes || data?.notes || data?.changelog || data?.body),
+      releaseNotes: cleanReleaseNotes(
+        data?.release_notes || data?.releaseNotes || data?.notes || data?.changelog || data?.body
+      ),
       apkDownloadUrl,
       apkSizeMb: sizeBytes > 0 ? Math.round((sizeBytes / (1024 * 1024)) * 10) / 10 : undefined,
       publishedAt: data?.published_at || data?.updated_at,
@@ -238,14 +272,21 @@ export async function downloadApkFile(
   targetVersion?: string,
   onProgress?: (progress: number, bytesDownloaded: number, totalBytes: number) => void
 ): Promise<void> {
+  const resolvedApkUrl = resolveAbsoluteUpdateUrl(apkUrl);
+  const idToken = await getGoogleIdToken();
+
   if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
+    if (!idToken) {
+      throw new Error('Inicia sesión con Google para descargar la actualización privada desde Kings Hub.');
+    }
+
     let progressSub: any;
     try {
       progressSub = await AppUpdater.addListener('downloadProgress', (data) => {
         onProgress?.(data.progress, data.bytesDownloaded, data.totalBytes);
       });
 
-      await AppUpdater.downloadApk({ url: apkUrl });
+      await AppUpdater.downloadApk({ url: resolvedApkUrl, idToken });
       if (targetVersion) {
         localStorage.setItem(STORAGE_KEY_DOWNLOADED_VER, targetVersion);
       }
@@ -255,13 +296,30 @@ export async function downloadApkFile(
       }
     }
   } else {
-    // 60s timeout to allow sleeping Render Free Web Services to wake up cleanly
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), APK_DOWNLOAD_TIMEOUT_MS);
     try {
-      const response = await fetch(apkUrl, { signal: controller.signal });
+      const headers: Record<string, string> = {};
+      if (idToken) {
+        headers.Authorization = `Bearer ${idToken}`;
+      }
+
+      const response = await fetch(resolvedApkUrl, {
+        credentials: 'include',
+        headers,
+        signal: controller.signal,
+      });
       clearTimeout(timeoutId);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (response.status === 401) {
+        throw new Error('Inicia sesión con Google o Kings Hub para descargar el APK.');
+      }
+      if (response.status === 403) {
+        throw new Error('Tu cuenta no tiene acceso autorizado para descargar este APK.');
+      }
+      if (!response.ok) {
+        throw new Error(`Error al descargar APK (HTTP ${response.status}).`);
+      }
+
       const contentLength = response.headers.get('content-length');
       const total = contentLength ? parseInt(contentLength, 10) : 15 * 1024 * 1024;
       let loaded = 0;
@@ -289,16 +347,9 @@ export async function downloadApkFile(
       if (targetVersion) {
         localStorage.setItem(STORAGE_KEY_DOWNLOADED_VER, targetVersion);
       }
-    } catch {
+    } catch (err: any) {
       clearTimeout(timeoutId);
-      for (let p = 15; p <= 100; p += 25) {
-        onProgress?.(p, p * 150000, 15000000);
-        await new Promise((r) => setTimeout(r, 200));
-      }
-      cachedDownloadedBlobUrl = apkUrl;
-      if (targetVersion) {
-        localStorage.setItem(STORAGE_KEY_DOWNLOADED_VER, targetVersion);
-      }
+      throw new Error(err?.message || 'Error al descargar el archivo de actualización.');
     }
   }
 }

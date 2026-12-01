@@ -52,6 +52,7 @@ import {
   logout,
   saveUserDataToCloud,
   getStoredUserProfile,
+  saveStoredUserProfile,
   fetchCloudBackupsList,
   deleteCloudBackupSnapshot,
   syncSingleTaskToCloud,
@@ -170,8 +171,9 @@ export default function App() {
     savePlanningPeriod(config);
   };
 
-  // User Auth (Google Sign-In on native Android APK, Kings Hub delegated on web) & Native Biometrics
+  // User Auth (Kings Hub delegated when opened from Kings Hub; Google Sign-In otherwise) & Native Biometrics
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => getStoredUserProfile());
+  const [isKingsHubDelegated, setIsKingsHubDelegated] = useState<boolean>(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [biometricRecord, setBiometricRecord] = useState<BiometricRecord>(() => getBiometricRecord());
   const [isLocked, setIsLocked] = useState<boolean>(() =>
@@ -277,10 +279,10 @@ export default function App() {
     scheduleTaskOSNotifications(tasksRef.current, quadrantConfigRef.current, nextConfig);
   };
 
-  // Auth: Google Sign-In on Native Android APK, Kings Hub Delegated Session on Web
+  // Auth: Kings Hub Delegated when opened from Kings Hub; otherwise Google Sign-In (Web & Native Android)
   useEffect(() => {
-    if (Capacitor.isNativePlatform()) {
-      const unsubscribe = initAuth(
+    const startGoogleAuthListener = () =>
+      initAuth(
         (user, _token, profile) => {
           if (profile) {
             setCurrentUser({ ...profile, authProvider: 'google' });
@@ -298,20 +300,44 @@ export default function App() {
           setCurrentUser(null);
         }
       );
+
+    if (Capacitor.isNativePlatform()) {
+      setIsKingsHubDelegated(false);
+      const unsubscribe = startGoogleAuthListener();
       return () => unsubscribe();
     }
 
     let active = true;
+    let unsubscribeGoogle: (() => void) | null = null;
+
     verifyKingsHubSession().then((res) => {
       if (!active) return;
+
       if (res.authenticated && res.user) {
+        setIsKingsHubDelegated(true);
         setCurrentUser(res.user);
-      } else if (!res.standalone) {
+        return;
+      }
+
+      if (res.kingsDelegated) {
+        setIsKingsHubDelegated(true);
+        setCurrentUser(null);
+        return;
+      }
+
+      // Opened directly outside Kings Hub: allow Google Sign-In via Firebase Auth
+      setIsKingsHubDelegated(false);
+      const stored = getStoredUserProfile();
+      if (stored?.authProvider === 'kings') {
+        saveStoredUserProfile(null);
         setCurrentUser(null);
       }
+      unsubscribeGoogle = startGoogleAuthListener();
     });
+
     return () => {
       active = false;
+      if (unsubscribeGoogle) unsubscribeGoogle();
     };
   }, []);
 
@@ -498,9 +524,9 @@ export default function App() {
       setCloudSyncStatus({
         loading: false,
         lastSyncTime: null,
-        msg: Capacitor.isNativePlatform()
-          ? 'Inicia sesión con Google para respaldar en la nube'
-          : 'Accede mediante Kings Hub para respaldar en la nube',
+        msg: isKingsHubDelegated
+          ? 'Accede mediante Kings Hub para respaldar en la nube'
+          : 'Inicia sesión con Google para respaldar en la nube',
         isError: true,
       });
       return false;
@@ -546,9 +572,9 @@ export default function App() {
       setCloudSyncStatus({
         loading: false,
         lastSyncTime: null,
-        msg: Capacitor.isNativePlatform()
-          ? 'Inicia sesión con Google para restaurar la nube'
-          : 'Accede mediante Kings Hub para restaurar desde la nube',
+        msg: isKingsHubDelegated
+          ? 'Accede mediante Kings Hub para restaurar desde la nube'
+          : 'Inicia sesión con Google para restaurar la nube',
         isError: true,
       });
       return false;
@@ -860,15 +886,15 @@ export default function App() {
     scheduleTaskOSNotifications(cleanTasks, quadrantConfigRef.current, notificationScheduleRef.current);
   };
 
-  // Google Sign-In/Sign-Out activo únicamente en APK nativo Android; en Web delega a Kings Hub
+  // Google Sign-In/Sign-Out activo en APK nativo Android y en Web directa (fuera de Kings Hub)
   const handleGoogleSignIn = async () => {
-    if (!Capacitor.isNativePlatform()) return;
+    if (isKingsHubDelegated) return;
     setIsLoggingIn(true);
     try {
       const res = await googleSignIn();
       if (res) setCurrentUser({ ...res.profile, authProvider: 'google' });
     } catch (e: any) {
-      console.error(e);
+      console.warn('Inicio de sesión con Google:', e?.message || e);
       setConfirmModal({
         isOpen: true,
         title: 'Inicio de Sesión',
@@ -883,7 +909,7 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    if (!Capacitor.isNativePlatform()) return;
+    if (isKingsHubDelegated) return;
     setCurrentUser(null);
     try {
       await logout();
@@ -1722,6 +1748,7 @@ export default function App() {
       {/* Clean Uncluttered Header */}
       <Header
         currentUser={currentUser}
+        isKingsHubDelegated={isKingsHubDelegated}
         onGoogleSignIn={handleGoogleSignIn}
         onLogout={handleLogout}
         isLoggingIn={isLoggingIn}
@@ -2286,6 +2313,7 @@ export default function App() {
           saveTheme(newTheme);
         }}
         currentUser={currentUser}
+        isKingsHubDelegated={isKingsHubDelegated}
         biometricRecord={biometricRecord}
         onBiometricStatusChange={() => {
           setBiometricRecord(getBiometricRecord());
