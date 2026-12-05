@@ -5,7 +5,7 @@ import {
   NotificationScheduleConfig,
   DEFAULT_NOTIFICATION_SCHEDULE,
 } from '../types';
-import { getQuadrantForTask } from '../utils/prioritySort';
+import { getQuadrantForTask, getDistinctTasksCount } from '../utils/prioritySort';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
@@ -360,28 +360,10 @@ function formatTime(isoString: string): string {
   }
 }
 
-function getStatusLabel(status: string): string {
-  switch (status) {
-    case 'todo':
-      return 'Por Hacer';
-    case 'in_progress':
-      return 'En Progreso';
-    case 'waiting':
-      return 'En Espera';
-    case 'in_review':
-      return 'En Revisión';
-    case 'done':
-      return 'Completada';
-    default:
-      return status;
-  }
-}
-
 function buildTaskBody(task: TaskItem, extraInfo?: string): string {
   const sTime = formatTime(task.startDate);
   const eTime = formatTime(task.endDate);
-  const stLabel = getStatusLabel(task.status);
-  const base = `⏰ Inicio: ${sTime} - Fin: ${eTime} | Estado: ${stLabel}`;
+  const base = `⏰ Inicio: ${sTime} - Fin: ${eTime}`;
   return extraInfo ? `${base}\n${extraInfo}` : base;
 }
 
@@ -449,13 +431,16 @@ export function buildQuadrantBriefing(
 ): QuadrantBriefing {
   const activeTasks = tasks.filter((t) => t && t.status !== 'done');
 
-  const q1Tasks = activeTasks
+  const q1RawTasks = activeTasks
     .filter((t) => getQuadrantForTask(t, referenceMs, quadrantConfig) === 1)
     .sort((a, b) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime());
 
-  const q2Tasks = activeTasks
+  const q2RawTasks = activeTasks
     .filter((t) => getQuadrantForTask(t, referenceMs, quadrantConfig) === 2)
     .sort((a, b) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime());
+
+  const q1Tasks = getDistinctTasksCount(q1RawTasks).distinctTasks;
+  const q2Tasks = getDistinctTasksCount(q2RawTasks).distinctTasks;
 
   const title =
     q1Tasks.length > 0 && q2Tasks.length > 0
@@ -475,7 +460,7 @@ export function buildQuadrantBriefing(
       const endMs = new Date(t.endDate).getTime();
       const dueStr = formatDueCompact(t.endDate, referenceMs);
       const overdueTag = !isNaN(endMs) && referenceMs >= endMs ? 'VENCIDA · ' : '';
-      return `• [${overdueTag}${dueStr}] ${t.title} (${getStatusLabel(t.status)})`;
+      return `• [${overdueTag}${dueStr}] ${t.title}`;
     });
     sections.push(`🔥 Q1 — Atender ahora (${q1Tasks.length}):\n${q1Lines.join('\n')}`);
   }
@@ -610,7 +595,7 @@ export function checkTaskRemindersAndSchedules(
         if (!Capacitor.isNativePlatform()) {
           soundService.playChime('reminder');
         }
-        const bodyText = buildTaskBody(task, `Estuvo en espera durante 4 días. Cambiada a 'En Progreso'.`);
+        const bodyText = buildTaskBody(task, `Estuvo pausada durante 4 días. Reactivada como 'Activa'.`);
         sendPushNotification(`⚡ Reactivación Automática: ${task.title}`, {
           body: bodyText,
           taskId: task.id,
@@ -731,25 +716,6 @@ export function checkTaskRemindersAndSchedules(
         title: `▶️ ¡Hora de Iniciar!: ${task.title}`,
         body,
         type: 'info',
-        timestamp: new Date().toISOString(),
-        taskId: task.id,
-      });
-    }
-
-    // Task Start Passed but Still in "Por Hacer"
-    const unstartedPendingKey = `unstarted-${task.id}-${todayDateStr}`;
-    if (now > start && task.status === 'todo' && !notifiedEventsCache.has(unstartedPendingKey)) {
-      notifiedEventsCache.add(unstartedPendingKey);
-      if (!Capacitor.isNativePlatform()) {
-        soundService.playChime('reminder');
-      }
-      const body = buildTaskBody(task, `Hora de inicio transcurrida; sigue en 'Por Hacer'.`);
-      sendPushNotification(`⚠️ Inicio Pendiente: ${task.title}`, { body, taskId: task.id });
-      onInAppNotification({
-        id: `notif-unstarted-${Date.now()}-${Math.random()}`,
-        title: `⚠️ Tarea por Iniciar: ${task.title}`,
-        body,
-        type: 'warning',
         timestamp: new Date().toISOString(),
         taskId: task.id,
       });

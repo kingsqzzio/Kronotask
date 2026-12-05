@@ -520,7 +520,6 @@ export function consolidateSeriesToSingleTask(
   }, referenceTask.endDate);
 
   const allDone = seriesTasks.length > 0 && seriesTasks.every((t) => t.status === 'done');
-  const someDone = seriesTasks.some((t) => t.status === 'done');
   const keepId = firstCycle.id || referenceTask.id;
   const removedTaskIds = seriesTasks.filter((t) => t.id !== keepId).map((t) => t.id);
   const nowIso = new Date().toISOString();
@@ -530,7 +529,7 @@ export function consolidateSeriesToSingleTask(
     id: keepId,
     startDate: earliestStart,
     endDate: latestEnd,
-    status: allDone ? 'done' : someDone && referenceTask.status === 'todo' ? 'in_progress' : referenceTask.status,
+    status: allDone ? 'done' : 'todo',
     completedAt: allDone ? referenceTask.completedAt || nowIso : null,
     createdAt: firstCycle.createdAt || referenceTask.createdAt,
     updatedAt: nowIso,

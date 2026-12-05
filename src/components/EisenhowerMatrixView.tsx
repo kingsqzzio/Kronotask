@@ -2,7 +2,12 @@ import React from 'react';
 import { TaskItem, CustomTag, Board, TaskStatus, CustomPriorityDefinition, QuadrantConfig, DEFAULT_QUADRANT_CONFIG, BackgroundTone } from '../types';
 import { TaskCard } from './TaskCard';
 import { calculateTimeLevel } from '../utils/timeColor';
-import { getTaskPriorityScore, sortTasksByPriorityAndUrgency, calculateTaskUrgencyInfo } from '../utils/prioritySort';
+import {
+  getTaskPriorityScore,
+  sortTasksByPriorityAndUrgency,
+  calculateTaskUrgencyInfo,
+  getDistinctTasksCount,
+} from '../utils/prioritySort';
 import {
   Flame,
   Zap,
@@ -356,6 +361,7 @@ export const EisenhowerMatrixView: React.FC<EisenhowerMatrixViewProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
           {quadrants.map((q) => {
             const cellTasks = getTasksForQuadrant(q.quadrantNumber);
+            const { distinctCount, totalCount } = getDistinctTasksCount(cellTasks);
             const IconComp = q.icon;
 
             return (
@@ -375,8 +381,15 @@ export const EisenhowerMatrixView: React.FC<EisenhowerMatrixViewProps> = ({
                       <h3 className="text-xs sm:text-sm font-black text-slate-900 truncate">
                         {q.title}
                       </h3>
-                      <span className={`text-[11px] font-black px-2 py-0.5 rounded-full ${q.badgeBg} ${q.badgeText} shadow-2xs shrink-0`}>
-                        {cellTasks.length}
+                      <span
+                        className={`inline-flex items-center text-[11px] font-black px-2 py-0.5 rounded-full ${q.badgeBg} ${q.badgeText} shadow-2xs shrink-0`}
+                        title={
+                          totalCount > distinctCount
+                            ? `${distinctCount} tarea${distinctCount === 1 ? '' : 's'} distinta${distinctCount === 1 ? '' : 's'} (${totalCount} repeticiones en este cuadrante)`
+                            : `${distinctCount} tarea${distinctCount === 1 ? '' : 's'} distinta${distinctCount === 1 ? '' : 's'}`
+                        }
+                      >
+                        {distinctCount}
                       </span>
                     </div>
                   </div>

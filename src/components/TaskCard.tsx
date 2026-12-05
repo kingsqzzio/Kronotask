@@ -1,18 +1,13 @@
 import React from 'react';
 import { TaskItem, CustomTag, Board, BackgroundTone, CustomPriorityDefinition } from '../types';
 import { calculateTimeLevel } from '../utils/timeColor';
-import { detectTaskStatusMismatch, calculateTaskUrgencyInfo, getQuadrantStyle } from '../utils/prioritySort';
+import { calculateTaskUrgencyInfo, getQuadrantStyle } from '../utils/prioritySort';
 import { formatRecurrenceLabel } from '../utils/recurrence';
 import { PriorityIcon } from './PriorityIcon';
 import { formatShortDateWithDayInitial } from '../utils/dateFormat';
 import {
   CheckCircle2,
-  Hourglass,
-  ArrowRight,
-  ArrowLeft,
   Paperclip,
-  MessageSquare,
-  Zap,
   Repeat,
   XCircle,
 } from 'lucide-react';
@@ -81,7 +76,6 @@ export const TaskCard: React.FC<TaskCardProps> = ({
   const isMissed = isDone && task.completionOutcome === 'missed';
   const isWaiting = task.status === 'waiting';
   const timeCalc = calculateTimeLevel(task.startDate, task.endDate, Date.now(), isDone, task.completionOutcome);
-  const mismatch = detectTaskStatusMismatch(task, Date.now());
   const urgencyInfo = calculateTaskUrgencyInfo(task, undefined, Date.now());
   const isBlack = !isDone && timeCalc.level === 'black';
 
@@ -108,27 +102,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
       });
       onStatusChange(task.id, 'done');
     } else {
-      onStatusChange(task.id, 'in_progress');
-    }
-  };
-
-  const handleMoveLeft = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    const order: TaskItem['status'][] = ['todo', 'in_progress', 'waiting', 'in_review'];
-    const currIdx = order.indexOf(task.status);
-    if (currIdx > 0) {
-      onStatusChange(task.id, order[currIdx - 1]);
-    }
-  };
-
-  const handleMoveRight = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    const order: TaskItem['status'][] = ['todo', 'in_progress', 'waiting', 'in_review'];
-    const currIdx = order.indexOf(task.status);
-    if (currIdx < order.length - 1) {
-      onStatusChange(task.id, order[currIdx + 1]);
-    } else {
-      handleComplete(e);
+      onStatusChange(task.id, 'todo');
     }
   };
 
@@ -310,27 +284,6 @@ export const TaskCard: React.FC<TaskCardProps> = ({
           >
             <PriorityIcon priorityId={task.priority} priorities={allPriorities} className="w-3 h-3 shrink-0" />
           </span>
-
-          {showStatusArrows && (
-            <div className="flex items-center shrink-0 opacity-60 group-hover:opacity-100 transition-opacity">
-              <button
-                type="button"
-                onClick={handleMoveLeft}
-                className={`p-0.5 rounded transition-colors cursor-pointer ${arrowBtnHover}`}
-                title="Mover a estado anterior"
-              >
-                <ArrowLeft className="w-3 h-3" />
-              </button>
-              <button
-                type="button"
-                onClick={handleMoveRight}
-                className={`p-0.5 rounded transition-colors cursor-pointer ${arrowBtnHover}`}
-                title="Mover a siguiente estado"
-              >
-                <ArrowRight className="w-3 h-3" />
-              </button>
-            </div>
-          )}
         </div>
       </div>
     </div>

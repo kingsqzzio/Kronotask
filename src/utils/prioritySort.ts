@@ -12,89 +12,55 @@ export interface TaskStatusMismatch {
 }
 
 /**
- * Calculates whether a task's current status is inconsistent with its start date,
- * end date, and current time.
+ * Distinct task grouping interface and helpers for counting unique tasks in quadrants
+ * rather than counting recurring repetitions multiple times.
  */
-export function detectTaskStatusMismatch(
-  task: TaskItem,
-  now: number = Date.now()
-): TaskStatusMismatch {
-  if (task.status === 'done') {
-    return {
-      isMismatched: false,
-      suggestedStatus: 'done',
-      suggestedStatusLabel: 'Completada',
-      badgeLabel: '',
-      badgeColor: '',
-      reason: '',
-      urgencyLevel: 'medium',
-    };
+export function getDistinctTaskKey(task: TaskItem): string {
+  if (task.recurrenceSeriesId) {
+    return `series:${task.recurrenceSeriesId}`;
   }
+  const normTitle = (task.title || '').trim().toLowerCase();
+  return normTitle ? `title:${normTitle}` : `id:${task.id}`;
+}
 
-  const startMs = new Date(task.startDate).getTime();
-  const endMs = new Date(task.endDate).getTime();
-  const totalDuration = Math.max(60000, endMs - startMs);
-  const remainingMs = endMs - now;
+export interface DistinctTaskStats {
+  distinctCount: number;
+  totalCount: number;
+  distinctTasks: TaskItem[];
+}
 
-  // 1. Deadline Exceeded (Overdue)
-  if (now >= endMs) {
-    return {
-      isMismatched: true,
-      suggestedStatus: 'in_progress',
-      suggestedStatusLabel: 'En Progreso (Atención Inmediata)',
-      badgeLabel: '🚨 Vencida: Mover a En Progreso',
-      badgeColor: 'bg-stone-900 text-amber-300 border-stone-800 hover:bg-stone-800 dark:bg-stone-900 dark:text-amber-200',
-      reason: 'La fecha y hora de entrega ha transcurrido. Requiere acción inmediata.',
-      urgencyLevel: 'critical',
-    };
-  }
+export function getDistinctTasksCount(tasks: TaskItem[]): DistinctTaskStats {
+  const seen = new Set<string>();
+  const distinctTasks: TaskItem[] = [];
 
-  // 2. Scheduled Execution Window Active (Start Date passed) but task still in 'todo'
-  if (now >= startMs && task.status === 'todo') {
-    return {
-      isMismatched: true,
-      suggestedStatus: 'in_progress',
-      suggestedStatusLabel: 'En Progreso',
-      badgeLabel: '⚡ Plazo Activo (Debería estar En Progreso)',
-      badgeColor: 'bg-amber-500/15 text-amber-900 border-amber-300/80 hover:bg-amber-500/25 dark:bg-amber-500/20 dark:text-amber-200',
-      reason: 'La fecha de inicio de esta tarea ya transcurrió; el plazo de ejecución está activo.',
-      urgencyLevel: 'high',
-    };
-  }
-
-  // 3. Imminent Delivery (less than half duration remains or under 4 hours) but task still in 'todo'
-  if (task.status === 'todo') {
-    const isImminent = remainingMs <= Math.max(totalDuration * 0.5, 4 * 3600 * 1000);
-    if (isImminent) {
-      return {
-        isMismatched: true,
-        suggestedStatus: 'in_progress',
-        suggestedStatusLabel: 'En Progreso',
-        badgeLabel: '⏰ Entrega Cercana (Iniciar Ya)',
-        badgeColor: 'bg-orange-500/15 text-orange-900 border-orange-300/80 hover:bg-orange-500/25 dark:bg-orange-500/20 dark:text-orange-200',
-        reason: 'Falta poco tiempo para la fecha de entrega. El sistema recomienda iniciarla.',
-        urgencyLevel: 'high',
-      };
+  for (const t of tasks) {
+    if (!t) continue;
+    const key = getDistinctTaskKey(t);
+    if (!seen.has(key)) {
+      seen.add(key);
+      distinctTasks.push(t);
     }
   }
 
-  // 4. In 'waiting' status but overdue
-  if (task.status === 'waiting' && now >= endMs) {
-    return {
-      isMismatched: true,
-      suggestedStatus: 'in_progress',
-      suggestedStatusLabel: 'En Progreso',
-      badgeLabel: '⚡ Vencida en Espera (Reanudar)',
-      badgeColor: 'bg-purple-500/15 text-purple-900 border-purple-300/80 hover:bg-purple-500/25 dark:bg-purple-500/20 dark:text-purple-200',
-      reason: 'La tarea estaba en espera pero el plazo de entrega ya caducó.',
-      urgencyLevel: 'critical',
-    };
-  }
+  return {
+    distinctCount: distinctTasks.length,
+    totalCount: tasks.length,
+    distinctTasks,
+  };
+}
 
+/**
+ * Task status is now purely date-driven (active vs completed).
+ * detectTaskStatusMismatch is kept for backward compatibility and always returns false.
+ */
+export function detectTaskStatusMismatch(
+  task: TaskItem,
+  _now: number = Date.now()
+): TaskStatusMismatch {
   return {
     isMismatched: false,
     suggestedStatus: task.status,
-    suggestedStatusLabel: task.status,
+    suggestedStatusLabel: task.status === 'done' ? 'Completada' : 'Activa',
     badgeLabel: '',
     badgeColor: '',
     reason: '',
@@ -139,7 +105,8 @@ export function getNextSundayEnd(nowMs: number = Date.now()): number {
 }
 
 /**
- * Direct Quadrant calculation (1 to 9) using customizable thresholds in QuadrantConfig
+ * Direct Quadrant calculation (1 to 9) using customizable thresholds in QuadrantConfig.
+ * Purely driven by start date, end date, and current time.
  */
 export function getQuadrantForTask(
   task: TaskItem,
@@ -152,12 +119,8 @@ export function getQuadrantForTask(
   const endMs = new Date(task.endDate).getTime();
   const nextSundayEnd = getNextSundayEnd(nowMs);
 
-  const isStarted =
-    !isNaN(startMs) &&
-    (nowMs >= startMs ||
-      task.status === 'in_progress' ||
-      task.status === 'in_review' ||
-      task.status === 'waiting');
+  // Started status is strictly determined by start date vs now (no artificial states)
+  const isStarted = !isNaN(startMs) && nowMs >= startMs;
 
   const msInQ7 = (config.q7DaysPostSunday || 15) * 24 * 60 * 60 * 1000;
   const msInQ8 = (config.q8DaysPostSunday || 30) * 24 * 60 * 60 * 1000;
@@ -329,13 +292,7 @@ export function calculateTaskUrgencyInfo(
   const endMs = new Date(task.endDate).getTime();
   const nextSundayEnd = getNextSundayEnd(now);
 
-  const isStarted =
-    !isDone &&
-    !isNaN(startMs) &&
-    (now >= startMs ||
-      task.status === 'in_progress' ||
-      task.status === 'in_review' ||
-      task.status === 'waiting');
+  const isStarted = !isDone && !isNaN(startMs) && now >= startMs;
 
   const mismatch = detectTaskStatusMismatch(task, now);
 

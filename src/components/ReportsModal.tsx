@@ -394,26 +394,14 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
                                     ? 'bg-rose-100 text-rose-900 border border-rose-200'
                                     : task.status === 'done'
                                     ? 'bg-emerald-100 text-emerald-800'
-                                    : task.status === 'in_progress'
-                                    ? 'bg-blue-100 text-blue-800'
-                                    : task.status === 'waiting'
-                                    ? 'bg-purple-100 text-purple-800'
-                                    : task.status === 'in_review'
-                                    ? 'bg-indigo-100 text-indigo-800'
-                                    : 'bg-slate-100 text-slate-700'
+                                    : 'bg-blue-100 text-blue-800'
                                 }`}
                               >
                                 {isMissed
                                   ? 'No Cumplida'
                                   : task.status === 'done'
                                   ? 'Completada'
-                                  : task.status === 'in_progress'
-                                  ? 'En Progreso'
-                                  : task.status === 'waiting'
-                                  ? 'En Espera'
-                                  : task.status === 'in_review'
-                                  ? 'En Revisión'
-                                  : 'Por Hacer'}
+                                  : 'Activa'}
                               </span>
 
                               {isMissed && (

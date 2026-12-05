@@ -2,7 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { TaskItem, CustomTag, TaskStatus, Board, CustomPriorityDefinition, BackgroundTone } from '../types';
 import { calculateTimeLevel } from '../utils/timeColor';
 import { formatRecurrenceLabel } from '../utils/recurrence';
-import { sortTasksByPriorityAndUrgency, detectTaskStatusMismatch } from '../utils/prioritySort';
+import { sortTasksByPriorityAndUrgency } from '../utils/prioritySort';
 import { OptionPickerModal, PickerOption } from './OptionPickerModal';
 import { PriorityIcon } from './PriorityIcon';
 import { formatShortDateWithDayInitial } from '../utils/dateFormat';
@@ -49,7 +49,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
   bgTone = 'cream',
 }) => {
   const [deliveryFilter, setDeliveryFilter] = useState<DeliveryFilterType>('all');
-  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [completionFilter, setCompletionFilter] = useState<'all' | 'pending' | 'done'>('all');
   const [semaforoFilter, setSemaforoFilter] = useState<string>('all');
   const [groupSeries, setGroupSeries] = useState<boolean>(true);
   const [expandedSeriesIds, setExpandedSeriesIds] = useState<Record<string, boolean>>({});
@@ -154,11 +154,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
       const allDone = pendingCycles.length === 0;
       const representative = pendingCycles[0] || sortedCycles[sortedCycles.length - 1];
 
-      const derivedStatus: TaskStatus = allDone
-        ? 'done'
-        : doneCount > 0 || sortedCycles.some((c) => c.status === 'in_progress')
-        ? 'in_progress'
-        : representative.status;
+      const derivedStatus: TaskStatus = allDone ? 'done' : 'todo';
 
       const displayTask: TaskItem = {
         ...representative,
@@ -211,8 +207,11 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
         if (endMs < startOfThisMonth || endMs > endOfThisMonth) return false;
       }
 
-      // 2. Status filter
-      if (statusFilter !== 'all' && task.status !== statusFilter) {
+      // 2. Resolution filter (all, pending, done)
+      if (completionFilter === 'pending' && isDone) {
+        return false;
+      }
+      if (completionFilter === 'done' && !isDone) {
         return false;
       }
 
@@ -227,7 +226,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
   }, [
     baseTasks,
     deliveryFilter,
-    statusFilter,
+    completionFilter,
     semaforoFilter,
     startOfThisWeek,
     endOfThisWeek,
@@ -268,9 +267,9 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
     }).length;
   }, [baseTasks, startOfThisMonth, endOfThisMonth]);
 
-  const [activePickerModal, setActivePickerModal] = useState<'delivery' | 'status' | 'semaforo' | null>(null);
+  const [activePickerModal, setActivePickerModal] = useState<'delivery' | 'completion' | 'semaforo' | null>(null);
 
-  const hasActiveFilters = deliveryFilter !== 'all' || statusFilter !== 'all' || semaforoFilter !== 'all';
+  const hasActiveFilters = deliveryFilter !== 'all' || completionFilter !== 'all' || semaforoFilter !== 'all';
 
   const deliveryOptions: PickerOption[] = [
     { id: 'all', label: `Todas las Entregas (${baseTasks.length})`, description: 'Mostrar todas las tareas sin restricciones' },
@@ -280,13 +279,13 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
     { id: 'this_month', label: `📆 Este Mes (${thisMonthCount})`, description: 'Entregas programadas para este mes' },
   ];
 
-  const statusOptions: PickerOption[] = [
-    { id: 'all', label: 'Todos los Estados', description: 'Por Hacer, En Progreso, En Espera, En Revisión y Completadas' },
-    { id: 'todo', label: 'Por Hacer', description: 'Tareas pendientes por iniciar' },
-    { id: 'in_progress', label: 'En Progreso', description: 'Tareas activas en desarrollo' },
-    { id: 'waiting', label: 'En Espera (4d)', description: 'Pausadas o esperando insumos' },
-    { id: 'in_review', label: 'En Revisión', description: 'Pendientes de aprobación' },
-    { id: 'done', label: 'Completadas', description: 'Tareas finalizadas' },
+  const pendingCount = useMemo(() => baseTasks.filter((t) => t.status !== 'done').length, [baseTasks]);
+  const completedCount = useMemo(() => baseTasks.filter((t) => t.status === 'done').length, [baseTasks]);
+
+  const completionOptions: PickerOption[] = [
+    { id: 'all', label: `Todas las Tareas (${baseTasks.length})`, description: 'Mostrar tareas activas y completadas' },
+    { id: 'pending', label: `Tareas Activas (${pendingCount})`, description: 'Tareas pendientes por ejecutar' },
+    { id: 'done', label: `Completadas (${completedCount})`, description: 'Tareas finalizadas' },
   ];
 
   const semaforoOptions: PickerOption[] = [
@@ -326,26 +325,20 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
           <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
         </button>
 
-        {/* 2. Estado Modal Trigger */}
+        {/* 2. Filtro de Tareas Activas / Completadas */}
         <button
           type="button"
-          onClick={() => setActivePickerModal('status')}
+          onClick={() => setActivePickerModal('completion')}
           className="flex-1 min-w-0 flex items-center justify-between gap-1 px-2 sm:px-3 py-1.5 bg-slate-50 hover:bg-slate-100/90 border border-slate-200 rounded-xl transition-all cursor-pointer text-left"
         >
           <div className="flex items-center gap-1.5 truncate">
             <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
             <span className="text-[11px] sm:text-xs font-bold text-slate-800 truncate">
-              {statusFilter === 'all'
-                ? 'Estado: Todos'
-                : statusFilter === 'todo'
-                ? 'Por Hacer'
-                : statusFilter === 'in_progress'
-                ? 'En Progreso'
-                : statusFilter === 'waiting'
-                ? 'En Espera'
-                : statusFilter === 'in_review'
-                ? 'En Revisión'
-                : 'Completada'}
+              {completionFilter === 'all'
+                ? `Todas (${baseTasks.length})`
+                : completionFilter === 'pending'
+                ? `Activas (${pendingCount})`
+                : `Completadas (${completedCount})`}
             </span>
           </div>
           <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
@@ -399,7 +392,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
             type="button"
             onClick={() => {
               setDeliveryFilter('all');
-              setStatusFilter('all');
+              setCompletionFilter('all');
               setSemaforoFilter('all');
             }}
             className="shrink-0 p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 cursor-pointer transition-colors"
@@ -432,10 +425,10 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                 <th className="py-3 px-4 whitespace-nowrap">Semáforo de Tiempo</th>
                 <th className="py-3 px-4 min-w-[300px] sm:min-w-[360px]">Nombre Completo de la Tarea</th>
                 {isMasterView && <th className="py-3 px-4 whitespace-nowrap">Tablero</th>}
-                <th className="py-3 px-4 whitespace-nowrap">Estado</th>
+                <th className="py-3 px-4 whitespace-nowrap">Fecha Inicio</th>
+                <th className="py-3 px-4 whitespace-nowrap">Fecha Fin (Límite)</th>
                 <th className="py-3 px-4 whitespace-nowrap">Prioridad</th>
                 <th className="py-3 px-4 whitespace-nowrap">Tipo</th>
-                <th className="py-3 px-4 whitespace-nowrap">Fecha Fin (Límite)</th>
                 <th className="py-3 px-4 whitespace-nowrap">Periodicidad</th>
                 <th className="py-3 px-4">Etiquetas</th>
               </tr>
@@ -467,7 +460,6 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                   const isDone = task.status === 'done';
                   const isMissed = isDone && task.completionOutcome === 'missed';
                   const timeCalc = calculateTimeLevel(task.startDate, task.endDate, Date.now(), isDone, task.completionOutcome);
-                  const mismatch = detectTaskStatusMismatch(task, Date.now());
                   const taskBoard = allBoards?.find((b) => b.id === task.boardId);
 
                   return (
@@ -487,7 +479,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                         <td className="py-3 px-4" onClick={(e) => e.stopPropagation()}>
                           <button
                             type="button"
-                            onClick={() => onStatusChange(actionTask.id, actionTask.status === 'done' ? 'in_progress' : 'done')}
+                            onClick={() => onStatusChange(actionTask.id, actionTask.status === 'done' ? 'todo' : 'done')}
                             className={`p-1 rounded-md cursor-pointer ${
                               isMissed
                                 ? 'text-rose-600 hover:text-rose-700'
@@ -599,27 +591,14 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                           </td>
                         )}
 
-                        {/* Status Column with Detector */}
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          <div className="flex flex-col gap-1 items-start">
-                            <span className="px-2 py-0.5 rounded-md font-medium capitalize bg-slate-100 text-slate-700">
-                              {task.status.replace('_', ' ')}
-                            </span>
-                            {!isGroupedSeries && mismatch.isMismatched && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onStatusChange(task.id, mismatch.suggestedStatus);
-                                }}
-                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[10px] font-bold transition-all cursor-pointer shadow-2xs active:scale-[0.98] ${mismatch.badgeColor}`}
-                                title={`${mismatch.reason} Click para mover a ${mismatch.suggestedStatusLabel}.`}
-                              >
-                                <Zap className="w-3 h-3 text-amber-500 shrink-0 animate-pulse" />
-                                <span>Sugerido: En Progreso</span>
-                              </button>
-                            )}
-                          </div>
+                        {/* Fecha Inicio */}
+                        <td className="py-3 px-4 whitespace-nowrap text-slate-700 font-medium tabular-nums">
+                          {formatShortDateWithDayInitial(task.startDate, { includeTime: true })}
+                        </td>
+
+                        {/* Fecha Fin (Límite) */}
+                        <td className="py-3 px-4 whitespace-nowrap text-slate-700 font-semibold tabular-nums">
+                          {formatShortDateWithDayInitial(task.endDate, { includeTime: true })}
                         </td>
 
                         <td className="py-3 px-4 whitespace-nowrap">
@@ -633,10 +612,6 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                         </td>
 
                         <td className="py-3 px-4 whitespace-nowrap capitalize text-slate-600">{task.type}</td>
-
-                        <td className="py-3 px-4 whitespace-nowrap text-slate-600 tabular-nums">
-                          {formatShortDateWithDayInitial(task.endDate, { includeTime: true })}
-                        </td>
 
                         <td className="py-3 px-4 whitespace-nowrap text-slate-500">
                           {task.recurrence?.enabled || task.recurrenceSeriesId ? (
@@ -732,7 +707,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                               <td className="py-2 px-4 pl-6" onClick={(e) => e.stopPropagation()}>
                                 <button
                                   type="button"
-                                  onClick={() => onStatusChange(cycle.id, cycleDone ? 'in_progress' : 'done')}
+                                  onClick={() => onStatusChange(cycle.id, cycleDone ? 'todo' : 'done')}
                                   className={`p-0.5 rounded cursor-pointer ${
                                     cycleMissed
                                       ? 'text-rose-600'
@@ -759,8 +734,13 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                                 </span>
                               </td>
                               {isMasterView && <td className="py-2 px-4 text-slate-400">—</td>}
-                              <td className="py-2 px-4 whitespace-nowrap capitalize text-slate-600">
-                                {cycle.status.replace('_', ' ')}
+                              {/* Fecha Inicio */}
+                              <td className="py-2 px-4 whitespace-nowrap text-slate-500 tabular-nums">
+                                {formatShortDateWithDayInitial(cycle.startDate, { includeTime: true })}
+                              </td>
+                              {/* Fecha Fin (Límite) */}
+                              <td className="py-2 px-4 whitespace-nowrap text-slate-500 tabular-nums font-medium">
+                                {formatShortDateWithDayInitial(cycle.endDate, { includeTime: true })}
                               </td>
                               <td className="py-2 px-4">
                                 <span
@@ -772,9 +752,6 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                                 </span>
                               </td>
                               <td className="py-2 px-4 text-slate-400 capitalize">{cycle.type}</td>
-                              <td className="py-2 px-4 whitespace-nowrap text-slate-500 tabular-nums">
-                                {formatShortDateWithDayInitial(cycle.endDate, { includeTime: true })}
-                              </td>
                               <td className="py-2 px-4 text-indigo-500 font-semibold tabular-nums">
                                 Ciclo {cycle.recurrenceIndex || 1} de {cycle.recurrenceTotal || cycles.length}
                               </td>
@@ -804,13 +781,13 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
       />
 
       <OptionPickerModal
-        isOpen={activePickerModal === 'status'}
-        title="Filtrar por Estado"
-        subtitle="Muestra tareas según la etapa de avance actual"
+        isOpen={activePickerModal === 'completion'}
+        title="Filtrar por Tareas"
+        subtitle="Muestra tareas según estén activas o completadas"
         icon={CheckCircle2}
-        options={statusOptions}
-        selectedValue={statusFilter}
-        onSelect={(id: any) => setStatusFilter(String(id))}
+        options={completionOptions}
+        selectedValue={completionFilter}
+        onSelect={(id: any) => setCompletionFilter(id as any)}
         onClose={() => setActivePickerModal(null)}
       />
 

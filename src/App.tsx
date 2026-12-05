@@ -730,7 +730,7 @@ export default function App() {
           setTasks((prev) => {
             const updated = prev.map((t) =>
               t.id === autoTaskId
-                ? { ...t, status: 'in_progress' as TaskStatus, waitingSince: null, updatedAt: new Date().toISOString() }
+                ? { ...t, status: 'todo' as TaskStatus, waitingSince: null, updatedAt: new Date().toISOString() }
                 : t
             );
             saveTasks(updated);
@@ -2023,7 +2023,6 @@ export default function App() {
               const updated = tasks.map((t) => {
                 if (t.id !== taskId) return t;
                 let newPriority = t.priority;
-                let newStatus: TaskStatus = t.status;
                 let start = new Date(t.startDate).getTime();
                 let end = new Date(t.endDate).getTime();
                 let totalDuration = Math.max(1000 * 60 * 30, end - start);
@@ -2055,53 +2054,43 @@ export default function App() {
                     newPriority = 'critica';
                     start = now - msDay;
                     end = now + msDay * 2; // < 4 días
-                    if (newStatus === 'todo') newStatus = 'in_progress';
                   } else if (qNum === 2) {
                     newPriority = 'alta';
                     start = now - msDay;
                     end = nextSunEnd - 1000 * 60 * 60 * 12; // Termina antes del siguiente domingo -> Q2
-                    if (newStatus === 'todo') newStatus = 'in_progress';
                   } else if (qNum === 3) {
                     newPriority = 'alta';
                     start = now - msDay;
                     end = nextSunEnd + msDay * 7; // Termina en 15 días post-domingo -> Q3
-                    if (newStatus === 'todo') newStatus = 'in_progress';
                   } else if (qNum === 4) {
                     newPriority = 'media';
                     start = now - msDay;
                     end = nextSunEnd + msDay * 20; // Termina en 15-30d post-domingo -> Q4
-                    if (newStatus === 'todo') newStatus = 'in_progress';
                   } else if (qNum === 5) {
                     newPriority = 'media';
                     start = now - msDay;
                     end = nextSunEnd + msDay * 40; // Termina +30d post-domingo -> Q5
-                    if (newStatus === 'todo') newStatus = 'in_progress';
                   } else if (qNum === 6) {
                     newPriority = 'baja';
                     start = nextSunEnd - msDay * 2; // Inicia antes del siguiente domingo -> Q6
                     end = nextSunEnd + msDay * 10;
-                    newStatus = 'todo';
                   } else if (qNum === 7) {
                     newPriority = 'media';
                     start = nextSunEnd + msDay * 5; // Inicia hasta 15d post-domingo -> Q7
                     end = nextSunEnd + msDay * 25;
-                    newStatus = 'todo';
                   } else if (qNum === 8) {
                     newPriority = 'media';
                     start = nextSunEnd + msDay * 20; // Inicia en 15 a 30d post-domingo -> Q8
                     end = nextSunEnd + msDay * 50;
-                    newStatus = 'todo';
                   } else if (qNum === 9) {
                     newPriority = 'baja';
                     start = nextSunEnd + msDay * 40; // Inicia +30d post-domingo -> Q9
                     end = nextSunEnd + msDay * 80;
-                    newStatus = 'todo';
                   }
                 }
 
                 return {
                   ...t,
-                  status: newStatus,
                   priority: newPriority,
                   startDate: new Date(start).toISOString(),
                   endDate: new Date(end).toISOString(),
@@ -2123,7 +2112,7 @@ export default function App() {
               setSelectedTask(task);
               setIsTaskModalOpen(true);
             }}
-            onReopenTask={(taskId) => handleTaskStatusChange(taskId, 'in_progress')}
+            onReopenTask={(taskId) => handleTaskStatusChange(taskId, 'todo')}
           />
         )}
 
