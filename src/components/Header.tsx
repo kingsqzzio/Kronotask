@@ -246,12 +246,22 @@ export const Header: React.FC<HeaderProps> = ({
                           <span className={`inline-flex items-center gap-1 text-[9px] font-bold px-2 py-0.5 rounded-full ${
                             realtimeStatus === 'connected'
                               ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                              : realtimeStatus === 'syncing'
+                              ? 'bg-blue-100 text-blue-800 border border-blue-300'
                               : 'bg-amber-100 text-amber-800 border border-amber-300'
                           }`}>
                             <span className={`w-1.5 h-1.5 rounded-full ${
-                              realtimeStatus === 'connected' ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
+                              realtimeStatus === 'connected'
+                                ? 'bg-emerald-500 animate-pulse'
+                                : realtimeStatus === 'syncing'
+                                ? 'bg-blue-500 animate-pulse'
+                                : 'bg-amber-500'
                             }`} />
-                            {realtimeStatus === 'connected' ? 'En Vivo' : 'Pausada'}
+                            {realtimeStatus === 'connected'
+                              ? 'En Vivo'
+                              : realtimeStatus === 'syncing'
+                              ? 'Sincronizando'
+                              : 'Pausada'}
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 text-[9px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
@@ -362,8 +372,8 @@ export const Header: React.FC<HeaderProps> = ({
                       </p>
                       <p className="text-[10px] text-slate-500 truncate">
                         {calendarSyncMasterEnabled
-                          ? 'Activa · Google / Teams · 08:30 AM'
-                          : 'Apagada · Activar Google o Teams'}
+                          ? 'Activa · Google / Outlook / ICS · 08:30 AM'
+                          : 'Apagada · Activar Google u Outlook'}
                       </p>
                     </div>
                   </div>

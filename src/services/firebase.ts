@@ -19,6 +19,7 @@ import {
   collection,
   onSnapshot,
   query,
+  limit,
   getDocs,
   writeBatch,
 } from 'firebase/firestore';
@@ -578,7 +579,7 @@ export async function seedInitialCloudTasksIfEmpty(
     const tasksCol = collection(db, 'user_data', userDocKey, 'tasks');
     const [metaSnap, snap] = await Promise.all([
       getDoc(metaRef),
-      getDocs(query(tasksCol)),
+      getDocs(query(tasksCol, limit(1))),
     ]);
 
     // Never re-seed local tasks if this account already has cloud metadata

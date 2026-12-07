@@ -469,12 +469,17 @@ export default function App() {
     return saved !== null ? saved === 'true' : true;
   });
   realtimeSyncEnabledRef.current = realtimeSyncEnabled;
-  const [realtimeStatus, setRealtimeStatus] = useState<'connected' | 'syncing' | 'idle' | 'paused'>('idle');
+  const [realtimeStatus, setRealtimeStatus] = useState<'connected' | 'syncing' | 'idle' | 'paused'>(() => {
+    const saved = localStorage.getItem('kronotask_realtime_sync_enabled');
+    const enabled = saved !== null ? saved === 'true' : true;
+    return enabled ? 'connected' : 'paused';
+  });
 
   const handleToggleRealtimeSync = () => {
     setRealtimeSyncEnabled((prev) => {
       const next = !prev;
       localStorage.setItem('kronotask_realtime_sync_enabled', String(next));
+      setRealtimeStatus(next ? 'connected' : 'paused');
       return next;
     });
   };
@@ -497,10 +502,15 @@ export default function App() {
           currentUser,
           (changedTasks, removedIds, isAuthoritativeSnapshot) => {
             if (isAuthoritativeSnapshot) {
-              const clean = deduplicateTasks(changedTasks);
-              tasksRef.current = clean;
-              saveTasks(clean);
-              setTasks(clean);
+              if (changedTasks.length > 0) {
+                const clean = deduplicateTasks(changedTasks);
+                tasksRef.current = clean;
+                saveTasks(clean);
+                setTasks(clean);
+              } else if (tasksRef.current.length > 0) {
+                // Initial cloud tasks collection empty, seed local tasks in background
+                seedInitialCloudTasksIfEmpty(currentUser, tasksRef.current).catch(console.warn);
+              }
               return;
             }
 
@@ -521,6 +531,9 @@ export default function App() {
               saveTasks(next);
               return next;
             });
+          },
+          (err) => {
+            console.warn('[Realtime Sync] Tasks listener notice:', err);
           }
         );
       }
@@ -591,41 +604,62 @@ export default function App() {
       }
     };
 
+    // 1. Start listening immediately on mount / login
+    startListening();
+
+    // 2. Background seed initial local tasks & missing settings (never blocks connection)
+    (async () => {
+      try {
+        await seedInitialCloudTasksIfEmpty(currentUser, tasksRef.current);
+        if (cancelled) return;
+        await seedInitialCloudSettingsIfMissing(currentUser, {
+          boards: boardsRef.current,
+          customTypes: types,
+          customPriorities: priorities,
+          tags,
+          quadrantConfig: quadrantConfigRef.current,
+          theme,
+          bgTone,
+          acceptedCollisions,
+          planningPeriod,
+          notificationSchedule: notificationScheduleRef.current,
+          calendarSyncSettings: calendarSyncSettingsRef.current,
+        });
+      } catch (e) {
+        console.warn('[Realtime Sync] Background seed error:', e);
+      }
+    })();
+
+    // 3. Multi-platform pause/resume listeners
+    const isNativeAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+
     const handleVisibilityChange = () => {
-      if (document.hidden) {
+      if (isNativeAndroid && document.hidden) {
+        // Only pause on native Android background to save battery
         stopListening();
       } else {
+        // On web / desktop or when returning to foreground, ensure connected
         startListening();
       }
     };
 
-    (async () => {
-      // Seed existing local tasks first (checks !metaSnap.exists()), then missing settings
-      await seedInitialCloudTasksIfEmpty(currentUser, tasksRef.current);
-      if (cancelled) return;
-      await seedInitialCloudSettingsIfMissing(currentUser, {
-        boards: boardsRef.current,
-        customTypes: types,
-        customPriorities: priorities,
-        tags,
-        quadrantConfig: quadrantConfigRef.current,
-        theme,
-        bgTone,
-        acceptedCollisions,
-        planningPeriod,
-        notificationSchedule: notificationScheduleRef.current,
-        calendarSyncSettings: calendarSyncSettingsRef.current,
-      });
-      if (cancelled) return;
-      document.addEventListener('visibilitychange', handleVisibilityChange);
-      if (!document.hidden) {
+    const handleWakeup = () => {
+      if (!cancelled) {
         startListening();
       }
-    })();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleWakeup);
+    window.addEventListener('pageshow', handleWakeup);
+    window.addEventListener('online', handleWakeup);
 
     return () => {
       cancelled = true;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleWakeup);
+      window.removeEventListener('pageshow', handleWakeup);
+      window.removeEventListener('online', handleWakeup);
       stopListening();
     };
   }, [currentUser, realtimeSyncEnabled]);
