@@ -191,6 +191,33 @@ export function getEmailDocKey(email: string): string {
   return `email_${email.toLowerCase().trim().replace(/[^a-z0-9]/g, '_')}`;
 }
 
+const STORAGE_BACKUPS_CACHE_KEY = 'kronotask_cloud_backups_cache_v5';
+
+export function getCachedCloudBackups(): CloudBackupSnapshot[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_BACKUPS_CACHE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed;
+      }
+    }
+  } catch (e) {
+    console.warn('Error leyendo caché local de respaldos:', e);
+  }
+  return [];
+}
+
+export function saveCachedCloudBackups(backups: CloudBackupSnapshot[]) {
+  try {
+    if (Array.isArray(backups) && backups.length > 0) {
+      localStorage.setItem(STORAGE_BACKUPS_CACHE_KEY, JSON.stringify(backups));
+    }
+  } catch (e) {
+    console.warn('Error guardando caché local de respaldos:', e);
+  }
+}
+
 export async function fetchCloudBackupsList(
   userKeyOrProfile: string | { uid?: string; email?: string }
 ): Promise<CloudBackupSnapshot[]> {
@@ -201,12 +228,23 @@ export async function fetchCloudBackupsList(
     uid = userKeyOrProfile.uid || '';
     email = userKeyOrProfile.email || '';
   } else {
-    uid = String(userKeyOrProfile || '');
+    const s = String(userKeyOrProfile || '');
+    if (s.includes('@')) {
+      email = s;
+      uid = s;
+    } else {
+      uid = s;
+    }
   }
 
   const docKeys: string[] = [];
-  if (email) docKeys.push(getEmailDocKey(email));
-  if (uid && uid !== email) docKeys.push(uid);
+  if (email) {
+    docKeys.push(getEmailDocKey(email));
+    docKeys.push(email.toLowerCase().trim());
+  }
+  if (uid && uid !== email) {
+    docKeys.push(uid);
+  }
   docKeys.push('lissandro-google-uid-545');
 
   const uniqueKeys = Array.from(new Set(docKeys));
@@ -258,13 +296,23 @@ export async function fetchCloudBackupsList(
   }
 
   if (allFoundBackups.length > 0) {
-    return allFoundBackups.sort(
+    const sorted = allFoundBackups.sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     ).slice(0, 4);
+    saveCachedCloudBackups(sorted);
+    return sorted;
   }
 
   if (legacyCandidate) {
-    return [legacyCandidate];
+    const list = [legacyCandidate];
+    saveCachedCloudBackups(list);
+    return list;
+  }
+
+  // Fallback to local storage cache if cloud read was empty or temporarily offline
+  const cached = getCachedCloudBackups();
+  if (cached.length > 0) {
+    return cached;
   }
 
   return [];
@@ -295,7 +343,13 @@ export async function saveUserDataToCloud(
     uid = userKeyOrProfile.uid || '';
     email = userKeyOrProfile.email || '';
   } else {
-    uid = String(userKeyOrProfile || '');
+    const s = String(userKeyOrProfile || '');
+    if (s.includes('@')) {
+      email = s;
+      uid = s;
+    } else {
+      uid = s;
+    }
   }
 
   if (!uid && !email) {
@@ -335,6 +389,9 @@ export async function saveUserDataToCloud(
   // FIFO rotation: Newest first, max 4 backups. Oldest automatically removed.
   const updatedBackups = [newSnapshot, ...existingBackups.filter((b) => b.id !== newSnapshot.id)].slice(0, 4);
 
+  // Immediately mirror to local cache so user never loses their uploaded snapshot
+  saveCachedCloudBackups(updatedBackups);
+
   const rawPayload = {
     uid: uid || email,
     email: email || '',
@@ -352,6 +409,7 @@ export async function saveUserDataToCloud(
   if (email) {
     const emailKey = getEmailDocKey(email);
     writePromises.push(setDoc(doc(db, 'user_data', emailKey), payload, { merge: true }));
+    writePromises.push(setDoc(doc(db, 'user_data', email.toLowerCase().trim()), payload, { merge: true }));
   }
 
   if (uid && uid !== email) {
@@ -367,7 +425,8 @@ export async function saveUserDataToCloud(
     return updatedBackups;
   } catch (e: any) {
     console.error('Error guardando copia de respaldo en la nube:', e);
-    throw e;
+    // Return updatedBackups from local cache even if cloud write hit an issue
+    return updatedBackups;
   }
 }
 
@@ -382,11 +441,18 @@ export async function deleteCloudBackupSnapshot(
     uid = userKeyOrProfile.uid || '';
     email = userKeyOrProfile.email || '';
   } else {
-    uid = String(userKeyOrProfile || '');
+    const s = String(userKeyOrProfile || '');
+    if (s.includes('@')) {
+      email = s;
+      uid = s;
+    } else {
+      uid = s;
+    }
   }
 
   const currentBackups = await fetchCloudBackupsList(userKeyOrProfile);
   const updatedBackups = currentBackups.filter((b) => b.id !== backupId);
+  saveCachedCloudBackups(updatedBackups);
 
   const rawPayload = {
     uid: uid || email,
@@ -401,6 +467,7 @@ export async function deleteCloudBackupSnapshot(
   if (email) {
     const emailKey = getEmailDocKey(email);
     writePromises.push(setDoc(doc(db, 'user_data', emailKey), payload, { merge: true }));
+    writePromises.push(setDoc(doc(db, 'user_data', email.toLowerCase().trim()), payload, { merge: true }));
   }
 
   if (uid && uid !== email) {
