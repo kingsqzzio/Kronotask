@@ -148,14 +148,32 @@ export interface ComplianceMetrics {
   averageCompletionHours: number;
 }
 
-export type ImportResolutionMode = 'overwrite' | 'merge' | 'new_board';
+export type ImportResolutionMode =
+  | 'overwrite'
+  | 'merge'
+  | 'new_board'
+  | 'multi_merge'
+  | 'multi_overwrite';
 
 export interface ImportBoardAction {
   mode: ImportResolutionMode;
   targetBoardId?: string;
   newBoardName?: string;
   board: Board;
+  boards?: Board[];
   tasks: TaskItem[];
+  tags?: CustomTag[];
+  types?: CustomTypeDefinition[];
+  priorities?: CustomPriorityDefinition[];
+  extraConfig?: {
+    quadrantConfig?: QuadrantConfig;
+    theme?: LightThemeConfig;
+    bgTone?: BackgroundTone;
+    acceptedCollisions?: string[];
+    planningPeriod?: PlanningPeriodConfig;
+    notificationSchedule?: NotificationScheduleConfig;
+    calendarSyncSettings?: CalendarSyncSettings;
+  };
   suffix?: string;
 }
 

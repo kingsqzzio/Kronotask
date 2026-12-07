@@ -71,6 +71,7 @@ import {
   syncSingleTaskToCloud,
   deleteSingleTaskFromCloud,
   seedInitialCloudTasksIfEmpty,
+  seedInitialCloudSettingsIfMissing,
   subscribeToCloudTasks,
   syncSettingsToCloud,
   subscribeToCloudSettings,
@@ -486,28 +487,42 @@ export default function App() {
 
     let unsubscribeTasks: (() => void) | null = null;
     let unsubscribeSettings: (() => void) | null = null;
+    let cancelled = false;
 
     const startListening = () => {
+      if (cancelled) return;
       setRealtimeStatus('connected');
       if (!unsubscribeTasks) {
-        unsubscribeTasks = subscribeToCloudTasks(currentUser, (changedTasks, removedIds) => {
-          setTasks((prev) => {
-            let next = [...prev];
-            if (removedIds.length > 0) {
-              next = next.filter((t) => !removedIds.includes(t.id));
+        unsubscribeTasks = subscribeToCloudTasks(
+          currentUser,
+          (changedTasks, removedIds, isAuthoritativeSnapshot) => {
+            if (isAuthoritativeSnapshot) {
+              const clean = deduplicateTasks(changedTasks);
+              tasksRef.current = clean;
+              saveTasks(clean);
+              setTasks(clean);
+              return;
             }
-            changedTasks.forEach((incoming) => {
-              const idx = next.findIndex((t) => t.id === incoming.id);
-              if (idx >= 0) {
-                next[idx] = incoming;
-              } else {
-                next.unshift(incoming);
+
+            setTasks((prev) => {
+              let next = [...prev];
+              if (removedIds.length > 0) {
+                next = next.filter((t) => !removedIds.includes(t.id));
               }
+              changedTasks.forEach((incoming) => {
+                const idx = next.findIndex((t) => t.id === incoming.id);
+                if (idx >= 0) {
+                  next[idx] = incoming;
+                } else {
+                  next.unshift(incoming);
+                }
+              });
+              tasksRef.current = next;
+              saveTasks(next);
+              return next;
             });
-            saveTasks(next);
-            return next;
-          });
-        });
+          }
+        );
       }
 
       if (!unsubscribeSettings) {
@@ -576,12 +591,6 @@ export default function App() {
       }
     };
 
-    // Seed existing local tasks to the cloud subcollection if currently empty
-    seedInitialCloudTasksIfEmpty(currentUser, tasksRef.current);
-
-    // ANDROID / MOBILE BATTERY SAVER:
-    // When screen turns off or app is minimized to background, disconnect listener.
-    // When app returns to foreground, reconnect and catch up immediately.
     const handleVisibilityChange = () => {
       if (document.hidden) {
         stopListening();
@@ -590,10 +599,32 @@ export default function App() {
       }
     };
 
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    startListening();
+    (async () => {
+      // Seed existing local tasks first (checks !metaSnap.exists()), then missing settings
+      await seedInitialCloudTasksIfEmpty(currentUser, tasksRef.current);
+      if (cancelled) return;
+      await seedInitialCloudSettingsIfMissing(currentUser, {
+        boards: boardsRef.current,
+        customTypes: types,
+        customPriorities: priorities,
+        tags,
+        quadrantConfig: quadrantConfigRef.current,
+        theme,
+        bgTone,
+        acceptedCollisions,
+        planningPeriod,
+        notificationSchedule: notificationScheduleRef.current,
+        calendarSyncSettings: calendarSyncSettingsRef.current,
+      });
+      if (cancelled) return;
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+      if (!document.hidden) {
+        startListening();
+      }
+    })();
 
     return () => {
+      cancelled = true;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       stopListening();
     };
@@ -1140,6 +1171,10 @@ export default function App() {
 
     handleCalendarSyncSettingsChange({
       ...currentCfg,
+      masterEnabled:
+        choice.pending.sourceType === 'url' && choice.saveRecurringFeed
+          ? true
+          : currentCfg.masterEnabled,
       lastManualSyncAt: nowIso,
       lastSyncSummary: summaryText,
       ics: nextIcsCfg,
@@ -1378,8 +1413,11 @@ export default function App() {
     scheduleTaskOSNotifications(tasks, quadrantConfig, notificationSchedule);
   }, [tasks, quadrantConfig, notificationSchedule]);
 
-  // Comprobar actualización únicamente al iniciar la app y limpiar APKs de versiones previas
+  // Comprobar actualización únicamente en la app nativa Android (APK) y limpiar APKs de versiones previas
+  const isNativeAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+
   useEffect(() => {
+    if (!isNativeAndroid) return;
     let isMounted = true;
     const initAppUpdates = async () => {
       try {
@@ -1404,7 +1442,7 @@ export default function App() {
       isMounted = false;
       clearTimeout(timer);
     };
-  }, []);
+  }, [isNativeAndroid]);
 
   const deduplicateTasks = (taskList: TaskItem[]): TaskItem[] => {
     const seen = new Set<string>();
@@ -1423,6 +1461,7 @@ export default function App() {
 
   const updateTasks = (newTasks: TaskItem[]) => {
     const cleanTasks = deduplicateTasks(newTasks);
+    tasksRef.current = cleanTasks;
     setTasks(cleanTasks);
     saveTasks(cleanTasks);
     scheduleTaskOSNotifications(cleanTasks, quadrantConfigRef.current, notificationScheduleRef.current);
@@ -1906,7 +1945,7 @@ export default function App() {
         cancelText: 'Solo esta ocurrencia',
         isDestructive: true,
         onConfirm: () => {
-          const updated = tasks.filter((t) => t.recurrenceSeriesId !== seriesId);
+          const updated = tasksRef.current.filter((t) => t.recurrenceSeriesId !== seriesId);
           updateTasks(updated);
           if (currentUser && realtimeSyncEnabled) {
             seriesTasks.forEach((st) => deleteSingleTaskFromCloud(currentUser, st.id));
@@ -1914,10 +1953,10 @@ export default function App() {
           setConfirmModal((prev) => ({ ...prev, isOpen: false }));
         },
         onCancel: () => {
-          const remainingInSeries = tasks.filter(
+          const remainingInSeries = tasksRef.current.filter(
             (t) => t.id !== taskId && t.recurrenceSeriesId === seriesId
           );
-          let updated = tasks.filter((t) => t.id !== taskId);
+          let updated = tasksRef.current.filter((t) => t.id !== taskId);
           let updatedSibling: TaskItem | null = null;
           if (remainingInSeries.length === 1) {
             const lone = { ...remainingInSeries[0] };
@@ -1948,7 +1987,7 @@ export default function App() {
       cancelText: 'Cancelar',
       isDestructive: true,
       onConfirm: () => {
-        const updated = tasks.filter((t) => t.id !== taskId);
+        const updated = tasksRef.current.filter((t) => t.id !== taskId);
         updateTasks(updated);
         if (currentUser && realtimeSyncEnabled) {
           deleteSingleTaskFromCloud(currentUser, taskId);
@@ -2023,8 +2062,174 @@ export default function App() {
     });
   };
 
-  // Base64 Import Board Action (supports overwrite, merge with suffix, or create new board)
+  // Base64 Import Board Action (supports multi-board merge/overwrite + single-board overwrite/merge/new)
   const handleImportBoardAction = (action: ImportBoardAction) => {
+    const mergeUniqueByIdOrName = <T extends { id: string; name: string }>(
+      current: T[],
+      incoming?: T[]
+    ): T[] => {
+      if (!incoming || incoming.length === 0) return current;
+      const result = [...current];
+      incoming.forEach((item) => {
+        const exists = result.some(
+          (c) =>
+            c.id === item.id ||
+            c.name.trim().toLowerCase() === item.name.trim().toLowerCase()
+        );
+        if (!exists) result.push(item);
+      });
+      return result;
+    };
+
+    if (action.mode === 'multi_overwrite') {
+      const restoredBoards =
+        action.boards && action.boards.length > 0 ? action.boards : [action.board];
+      const restoredTasks = deduplicateTasks(action.tasks || []);
+      const restoredTags = action.tags ?? tags;
+      const restoredTypes = action.types?.length ? action.types : types;
+      const restoredPriorities = action.priorities?.length ? action.priorities : priorities;
+
+      boardsRef.current = restoredBoards;
+      setBoards(restoredBoards);
+      saveBoards(restoredBoards);
+
+      tasksRef.current = restoredTasks;
+      updateTasks(restoredTasks);
+
+      setTags(restoredTags);
+      saveTags(restoredTags);
+
+      setTypes(restoredTypes);
+      saveCustomTypes(restoredTypes);
+
+      setPriorities(restoredPriorities);
+      saveCustomPriorities(restoredPriorities);
+
+      if (action.extraConfig?.theme) {
+        setTheme(action.extraConfig.theme);
+        saveTheme(action.extraConfig.theme);
+      }
+      if (action.extraConfig?.bgTone) {
+        setBgTone(action.extraConfig.bgTone);
+        saveBackgroundTone(action.extraConfig.bgTone);
+      }
+      if (action.extraConfig?.planningPeriod) {
+        setPlanningPeriod(action.extraConfig.planningPeriod);
+        savePlanningPeriod(action.extraConfig.planningPeriod);
+      }
+      if (action.extraConfig?.calendarSyncSettings) {
+        calendarSyncSettingsRef.current = action.extraConfig.calendarSyncSettings;
+        setCalendarSyncSettings(action.extraConfig.calendarSyncSettings);
+        saveCalendarSyncSettings(action.extraConfig.calendarSyncSettings);
+      }
+
+      setCurrentBoardId(restoredBoards[0]?.id || 'master');
+
+      if (currentUser && realtimeSyncEnabled) {
+        replaceCloudRealtimeStateWithSnapshot(currentUser, {
+          tasks: restoredTasks,
+          boards: restoredBoards,
+          tags: restoredTags,
+          customTypes: restoredTypes,
+          customPriorities: restoredPriorities,
+          quadrantConfig: action.extraConfig?.quadrantConfig || quadrantConfigRef.current,
+          theme: action.extraConfig?.theme || theme,
+          bgTone: action.extraConfig?.bgTone || bgTone,
+          acceptedCollisions: action.extraConfig?.acceptedCollisions || acceptedCollisions,
+          planningPeriod: action.extraConfig?.planningPeriod || planningPeriod,
+          notificationSchedule:
+            action.extraConfig?.notificationSchedule || notificationScheduleRef.current,
+          calendarSyncSettings:
+            action.extraConfig?.calendarSyncSettings || calendarSyncSettingsRef.current,
+        });
+      }
+
+      setConfirmModal({
+        isOpen: true,
+        title: 'Respaldo Base64 Restaurado',
+        message: `Se restauraron ${restoredBoards.length} tableros y ${restoredTasks.length} tareas en tu entorno.`,
+        confirmText: 'Aceptar',
+        isDestructive: false,
+        onConfirm: () => setConfirmModal((prev) => ({ ...prev, isOpen: false })),
+      });
+      return;
+    }
+
+    if (action.mode === 'multi_merge') {
+      const sourceBoards =
+        action.boards && action.boards.length > 0 ? action.boards : [action.board];
+      const baseTs = Date.now();
+      const boardIdMap = new Map<string, string>();
+      const newBoards: Board[] = sourceBoards.map((b, idx) => {
+        const newId = `board-${baseTs}-${idx}-${Math.random().toString(36).substring(2, 5)}`;
+        boardIdMap.set(b.id, newId);
+        return {
+          ...b,
+          id: newId,
+          createdAt: b.createdAt || new Date().toISOString(),
+        };
+      });
+
+      const fallbackBoardId = newBoards[0]?.id || boardsRef.current[0]?.id || 'board-work';
+      const newTasks: TaskItem[] = (action.tasks || []).map((t, idx) => ({
+        ...t,
+        id: `task-imp-${baseTs}-${idx}-${Math.random().toString(36).substring(2, 6)}`,
+        boardId:
+          boardIdMap.get(t.boardId) ||
+          (!t.boardId ? boardIdMap.get('board-work') || fallbackBoardId : fallbackBoardId),
+        updatedAt: new Date().toISOString(),
+      }));
+
+      const updatedBoards = [...boardsRef.current, ...newBoards];
+      boardsRef.current = updatedBoards;
+      setBoards(updatedBoards);
+      saveBoards(updatedBoards);
+
+      const finalTasks = [...tasksRef.current, ...newTasks];
+      tasksRef.current = finalTasks;
+      updateTasks(finalTasks);
+
+      const nextTags = mergeUniqueByIdOrName(tags, action.tags);
+      if (nextTags.length !== tags.length) {
+        setTags(nextTags);
+        saveTags(nextTags);
+      }
+      const nextTypes = mergeUniqueByIdOrName(types, action.types);
+      if (nextTypes.length !== types.length) {
+        setTypes(nextTypes);
+        saveCustomTypes(nextTypes);
+      }
+      const nextPriorities = mergeUniqueByIdOrName(priorities, action.priorities);
+      if (nextPriorities.length !== priorities.length) {
+        setPriorities(nextPriorities);
+        saveCustomPriorities(nextPriorities);
+      }
+
+      if (newBoards[0]) {
+        setCurrentBoardId(newBoards[0].id);
+      }
+
+      if (currentUser && realtimeSyncEnabled) {
+        syncSettingsToCloud(currentUser, {
+          boards: updatedBoards,
+          tags: nextTags,
+          customTypes: nextTypes,
+          customPriorities: nextPriorities,
+        });
+        newTasks.forEach((nt) => syncSingleTaskToCloud(currentUser, nt));
+      }
+
+      setConfirmModal({
+        isOpen: true,
+        title: 'Tableros Importados',
+        message: `Se agregaron ${newBoards.length} tableros y ${newTasks.length} tareas desde el código Base64.`,
+        confirmText: 'Ir al Tablero',
+        isDestructive: false,
+        onConfirm: () => setConfirmModal((prev) => ({ ...prev, isOpen: false })),
+      });
+      return;
+    }
+
     if (action.mode === 'overwrite') {
       const targetBoard =
         boards.find(
@@ -2033,6 +2238,9 @@ export default function App() {
       const targetId = targetBoard.id;
 
       // Filter out previous tasks of this board
+      const removedTasks = tasks.filter(
+        (t) => t.boardId === targetId || (!t.boardId && targetId === 'board-work')
+      );
       const remainingTasks = tasks.filter(
         (t) => t.boardId !== targetId && (t.boardId || targetId !== 'board-work')
       );
@@ -2048,6 +2256,11 @@ export default function App() {
       const finalTasks = [...remainingTasks, ...imported];
       updateTasks(finalTasks);
       setCurrentBoardId(targetId);
+
+      if (currentUser && realtimeSyncEnabled) {
+        removedTasks.forEach((rt) => deleteSingleTaskFromCloud(currentUser, rt.id));
+        imported.forEach((it) => syncSingleTaskToCloud(currentUser, it));
+      }
 
       setConfirmModal({
         isOpen: true,
@@ -2076,6 +2289,10 @@ export default function App() {
       const finalTasks = [...tasks, ...mergedTasks];
       updateTasks(finalTasks);
       setCurrentBoardId(targetId);
+
+      if (currentUser && realtimeSyncEnabled) {
+        mergedTasks.forEach((mt) => syncSingleTaskToCloud(currentUser, mt));
+      }
 
       setConfirmModal({
         isOpen: true,
@@ -2347,7 +2564,7 @@ export default function App() {
           setIsSettingsOpen(true);
         }}
         calendarSyncMasterEnabled={calendarSyncSettings.masterEnabled}
-        onOpenUpdates={() => setIsUpdateModalOpen(true)}
+        onOpenUpdates={isNativeAndroid ? () => setIsUpdateModalOpen(true) : undefined}
         onOpenGlobalDashboard={() => setViewMode('global')}
         isGlobalDashboardActive={viewMode === 'global'}
         collisionCount={collisionCount}
@@ -2832,6 +3049,10 @@ export default function App() {
                 };
               });
               updateTasks(updated);
+              if (currentUser && realtimeSyncEnabled) {
+                const movedTask = updated.find((t) => t.id === taskId);
+                if (movedTask) syncSingleTaskToCloud(currentUser, movedTask);
+              }
             }}
           />
         )}
@@ -3106,11 +3327,13 @@ export default function App() {
         tasks={boardTasks}
       />
 
-      {/* App Update & APK CI/CD Modal */}
-      <AppUpdateModal
-        isOpen={isUpdateModalOpen}
-        onClose={() => setIsUpdateModalOpen(false)}
-      />
+      {/* App Update & APK CI/CD Modal (Android APK only) */}
+      {isNativeAndroid && (
+        <AppUpdateModal
+          isOpen={isUpdateModalOpen}
+          onClose={() => setIsUpdateModalOpen(false)}
+        />
+      )}
 
       {/* Global Confirmation Modal */}
       <ConfirmationModal

@@ -1,4 +1,16 @@
-import { Board, TaskItem, CustomTag, CustomTypeDefinition, CustomPriorityDefinition } from '../types';
+import {
+  Board,
+  TaskItem,
+  CustomTag,
+  CustomTypeDefinition,
+  CustomPriorityDefinition,
+  QuadrantConfig,
+  LightThemeConfig,
+  BackgroundTone,
+  PlanningPeriodConfig,
+  NotificationScheduleConfig,
+  CalendarSyncSettings,
+} from '../types';
 
 export interface BoardExportPackage {
   format: 'kronotask-board-v1' | 'kronotask-multi-v1';
@@ -9,6 +21,15 @@ export interface BoardExportPackage {
   tags?: CustomTag[];
   types?: CustomTypeDefinition[];
   priorities?: CustomPriorityDefinition[];
+  extraConfig?: {
+    quadrantConfig?: QuadrantConfig;
+    theme?: LightThemeConfig;
+    bgTone?: BackgroundTone;
+    acceptedCollisions?: string[];
+    planningPeriod?: PlanningPeriodConfig;
+    notificationSchedule?: NotificationScheduleConfig;
+    calendarSyncSettings?: CalendarSyncSettings;
+  };
 }
 
 /**
@@ -20,7 +41,8 @@ export function exportBoardToBase64(
   allTasks: TaskItem[],
   allTags?: CustomTag[],
   allTypes?: CustomTypeDefinition[],
-  allPriorities?: CustomPriorityDefinition[]
+  allPriorities?: CustomPriorityDefinition[],
+  extraConfig?: BoardExportPackage['extraConfig']
 ): string {
   let pkg: BoardExportPackage;
 
@@ -33,6 +55,7 @@ export function exportBoardToBase64(
       tags: allTags,
       types: allTypes,
       priorities: allPriorities,
+      extraConfig,
     };
   } else {
     const boardTasks = allTasks.filter(

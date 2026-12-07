@@ -241,7 +241,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   // Transfer (Export / Import) states
   const [transferMode, setTransferMode] = useState<'export' | 'import'>('export');
-  const [selectedExportBoardId, setSelectedExportBoardId] = useState<string>(boards[0]?.id || '');
+  const [selectedExportBoardId, setSelectedExportBoardId] = useState<string>('all');
   const [isExportBoardPickerOpen, setIsExportBoardPickerOpen] = useState(false);
   const [generatedBase64, setGeneratedBase64] = useState<string>('');
   const [copiedBase64, setCopiedBase64] = useState(false);
@@ -330,7 +330,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleGenerateExport = () => {
     let base64 = '';
     if (selectedExportBoardId === 'all') {
-      base64 = exportBoardToBase64('all', boards, allTasks, tags, types, priorities);
+      base64 = exportBoardToBase64(
+        'all',
+        boards,
+        allTasks,
+        tags,
+        types,
+        priorities,
+        {
+          theme: currentTheme,
+          bgTone,
+          planningPeriod,
+          calendarSyncSettings,
+        }
+      );
     } else {
       const boardToExport = boards.find((b) => b.id === selectedExportBoardId) || boards[0];
       if (!boardToExport) return;
@@ -377,16 +390,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
       setParsedPackage(parsed);
 
-      const targetName = parsed.board?.name || 'Tablero';
-      const match = boards.find(
-        (b) => b.name.trim().toLowerCase() === targetName.trim().toLowerCase()
-      );
-      if (match) {
-        setImportResolution('merge');
+      const isMulti =
+        parsed.format === 'kronotask-multi-v1' ||
+        (Array.isArray(parsed.boards) && parsed.boards.length > 1);
+
+      if (isMulti) {
+        setImportResolution('multi_merge');
       } else {
-        setImportResolution('new_board');
+        const targetName = parsed.board?.name || 'Tablero';
+        const match = boards.find(
+          (b) => b.name.trim().toLowerCase() === targetName.trim().toLowerCase()
+        );
+        if (match) {
+          setImportResolution('merge');
+        } else {
+          setImportResolution('new_board');
+        }
+        setImportNewBoardName(`${targetName} (Importado)`);
       }
-      setImportNewBoardName(`${targetName} (Importado)`);
     } catch (e: any) {
       setImportError(e.message || 'Código Base64 no válido.');
       setParsedPackage(null);
@@ -410,17 +431,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleExecuteImport = () => {
     if (!parsedPackage) return;
 
-    if (parsedPackage.format === 'kronotask-multi-v1' && parsedPackage.boards && parsedPackage.boards.length > 0) {
-      parsedPackage.boards.forEach((b) => {
-        const bTasks = parsedPackage.tasks.filter((t) => t.boardId === b.id);
-        onImportBoard({
-          mode: 'new_board',
-          targetBoardId: b.id,
-          newBoardName: b.name,
-          board: b,
-          tasks: bTasks.length > 0 ? bTasks : parsedPackage.tasks,
-          suffix: '',
-        });
+    const isMulti =
+      parsedPackage.format === 'kronotask-multi-v1' ||
+      (Array.isArray(parsedPackage.boards) && parsedPackage.boards.length > 1);
+
+    if (isMulti && parsedPackage.boards && parsedPackage.boards.length > 0) {
+      const multiMode: ImportResolutionMode =
+        importResolution === 'multi_overwrite' ? 'multi_overwrite' : 'multi_merge';
+      onImportBoard({
+        mode: multiMode,
+        board: parsedPackage.boards[0],
+        boards: parsedPackage.boards,
+        tasks: parsedPackage.tasks,
+        tags: parsedPackage.tags,
+        types: parsedPackage.types,
+        priorities: parsedPackage.priorities,
+        extraConfig: parsedPackage.extraConfig,
+        suffix: '',
       });
       setImportSuccessMsg(
         `✓ Se importaron exitosamente ${parsedPackage.boards.length} tableros y ${parsedPackage.tasks.length} tareas.`
@@ -438,6 +465,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         newBoardName: importNewBoardName.trim() || `${targetBoard.name} (Importado)`,
         board: targetBoard,
         tasks: parsedPackage.tasks,
+        tags: parsedPackage.tags,
+        types: parsedPackage.types,
+        priorities: parsedPackage.priorities,
         suffix: importSuffix,
       });
 
@@ -1053,139 +1083,233 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   )}
 
                   {/* Preview and Resolution Options */}
-                  {parsedPackage && (
-                    <div className="p-3.5 bg-indigo-50/60 border border-indigo-200 rounded-2xl space-y-3 animate-in fade-in duration-150">
-                      <div className="flex items-center justify-between pb-2 border-b border-indigo-100">
-                        <div>
-                          <span className="text-[10px] font-black uppercase tracking-wider text-indigo-600">
-                            Tablero detectado
+                  {parsedPackage && (() => {
+                    const isMulti =
+                      parsedPackage.format === 'kronotask-multi-v1' ||
+                      (Array.isArray(parsedPackage.boards) && parsedPackage.boards.length > 1);
+                    const detectedBoards = parsedPackage.boards || (parsedPackage.board ? [parsedPackage.board] : []);
+
+                    return (
+                      <div className="p-3.5 bg-indigo-50/60 border border-indigo-200 rounded-2xl space-y-3 animate-in fade-in duration-150">
+                        <div className="flex items-center justify-between pb-2 border-b border-indigo-100">
+                          <div>
+                            <span className="text-[10px] font-black uppercase tracking-wider text-indigo-600">
+                              {isMulti ? 'Paquete completo detectado' : 'Tablero detectado'}
+                            </span>
+                            <h4 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                              {isMulti ? (
+                                <span>{detectedBoards.length} tableros en este respaldo</span>
+                              ) : (
+                                <>
+                                  <span
+                                    className="w-3 h-3 rounded-full"
+                                    style={{ backgroundColor: detectedBoards[0]?.color || '#3b82f6' }}
+                                  />
+                                  <span>{detectedBoards[0]?.name || 'Tablero'}</span>
+                                </>
+                              )}
+                            </h4>
+                          </div>
+                          <span className="px-2.5 py-1 bg-white border border-indigo-200 text-indigo-900 rounded-xl text-xs font-black shadow-2xs">
+                            {parsedPackage.tasks.length} tareas
                           </span>
-                          <h4 className="text-sm font-black text-slate-900 flex items-center gap-2">
-                            <span
-                              className="w-3 h-3 rounded-full"
-                              style={{ backgroundColor: (parsedPackage.board || parsedPackage.boards?.[0])?.color || '#3b82f6' }}
-                            />
-                            {(parsedPackage.board || parsedPackage.boards?.[0])?.name || 'Tablero'}
-                          </h4>
                         </div>
-                        <span className="px-2.5 py-1 bg-white border border-indigo-200 text-indigo-900 rounded-xl text-xs font-black shadow-2xs">
-                          {parsedPackage.tasks.length} tareas
-                        </span>
-                      </div>
 
-                      {/* Conflict / Resolution Options */}
-                      <div className="space-y-2">
-                        <label className="text-xs font-bold text-slate-800 block">
-                          ¿Cómo deseas importar las tareas?
-                        </label>
-
-                        {/* Option 1: Overwrite */}
-                        <label
-                          className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-all ${
-                            importResolution === 'overwrite'
-                              ? 'bg-white border-rose-500 shadow-xs ring-1 ring-rose-500/20'
-                              : 'bg-white/60 border-slate-200 hover:bg-white'
-                          }`}
-                        >
-                          <input
-                            type="radio"
-                            name="resolution"
-                            value="overwrite"
-                            checked={importResolution === 'overwrite'}
-                            onChange={() => setImportResolution('overwrite')}
-                            className="mt-0.5 accent-rose-600"
-                          />
-                          <div className="text-xs">
-                            <span className="font-bold text-slate-900 block">
-                              1. Sobrescribir tablero existente
-                            </span>
-                            <span className="text-[11px] text-slate-500">
-                              Reemplaza todas las tareas actuales del tablero con el mismo nombre por las importadas.
-                            </span>
+                        {isMulti && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {detectedBoards.map((b) => {
+                              const count = parsedPackage.tasks.filter(
+                                (t) => t.boardId === b.id || (!t.boardId && b.id === 'board-work')
+                              ).length;
+                              return (
+                                <span
+                                  key={b.id}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-indigo-200/80 rounded-lg text-[11px] font-bold text-slate-800"
+                                >
+                                  <span
+                                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: b.color || '#3b82f6' }}
+                                  />
+                                  <span>{b.name}</span>
+                                  <span className="text-slate-400 font-semibold">({count})</span>
+                                </span>
+                              );
+                            })}
                           </div>
-                        </label>
+                        )}
 
-                        {/* Option 2: Merge */}
-                        <label
-                          className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-all ${
-                            importResolution === 'merge'
-                              ? 'bg-white border-blue-600 shadow-xs ring-1 ring-blue-600/20'
-                              : 'bg-white/60 border-slate-200 hover:bg-white'
-                          }`}
-                        >
-                          <input
-                            type="radio"
-                            name="resolution"
-                            value="merge"
-                            checked={importResolution === 'merge'}
-                            onChange={() => setImportResolution('merge')}
-                            className="mt-0.5 accent-blue-600"
-                          />
-                          <div className="text-xs flex-1">
-                            <span className="font-bold text-slate-900 block">
-                              2. Combinar (agregando las tareas con un sufijo)
-                            </span>
-                            <span className="text-[11px] text-slate-500 block mb-1.5">
-                              Conserva tus tareas actuales y añade las importadas añadiendo un sufijo a sus títulos:
-                            </span>
-                            {importResolution === 'merge' && (
+                        {/* Conflict / Resolution Options */}
+                        {isMulti ? (
+                          <div className="space-y-2">
+                            <label className="text-xs font-bold text-slate-800 block">
+                              ¿Cómo deseas importar todos los tableros?
+                            </label>
+
+                            <label
+                              className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-all ${
+                                importResolution !== 'multi_overwrite'
+                                  ? 'bg-white border-emerald-600 shadow-xs ring-1 ring-emerald-600/20'
+                                  : 'bg-white/60 border-slate-200 hover:bg-white'
+                              }`}
+                            >
                               <input
-                                type="text"
-                                value={importSuffix}
-                                onChange={(e) => setImportSuffix(e.target.value)}
-                                placeholder="Sufijo, ej:  (Importado)"
-                                className="w-full p-1.5 bg-slate-50 border border-slate-300 rounded-lg text-xs font-semibold outline-none focus:ring-1 focus:ring-blue-500"
+                                type="radio"
+                                name="resolution"
+                                value="multi_merge"
+                                checked={importResolution !== 'multi_overwrite'}
+                                onChange={() => setImportResolution('multi_merge')}
+                                className="mt-0.5 accent-emerald-600"
                               />
-                            )}
-                          </div>
-                        </label>
+                              <div className="text-xs">
+                                <span className="font-bold text-slate-900 block">
+                                  1. Agregar todos los tableros ({detectedBoards.length})
+                                </span>
+                                <span className="text-[11px] text-slate-500">
+                                  Conserva tus tableros actuales y añade todos los tableros del código Base64 con sus tareas.
+                                </span>
+                              </div>
+                            </label>
 
-                        {/* Option 3: New Board */}
-                        <label
-                          className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-all ${
-                            importResolution === 'new_board'
-                              ? 'bg-white border-emerald-600 shadow-xs ring-1 ring-emerald-600/20'
-                              : 'bg-white/60 border-slate-200 hover:bg-white'
-                          }`}
-                        >
-                          <input
-                            type="radio"
-                            name="resolution"
-                            value="new_board"
-                            checked={importResolution === 'new_board'}
-                            onChange={() => setImportResolution('new_board')}
-                            className="mt-0.5 accent-emerald-600"
-                          />
-                          <div className="text-xs flex-1">
-                            <span className="font-bold text-slate-900 block">
-                              3. Agregar en un nuevo tablero
-                            </span>
-                            <span className="text-[11px] text-slate-500 block mb-1.5">
-                              Crea un tablero separado e independiente con este nombre:
-                            </span>
-                            {importResolution === 'new_board' && (
+                            <label
+                              className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-all ${
+                                importResolution === 'multi_overwrite'
+                                  ? 'bg-white border-rose-500 shadow-xs ring-1 ring-rose-500/20'
+                                  : 'bg-white/60 border-slate-200 hover:bg-white'
+                              }`}
+                            >
                               <input
-                                type="text"
-                                value={importNewBoardName}
-                                onChange={(e) => setImportNewBoardName(e.target.value)}
-                                placeholder="Nombre del nuevo tablero"
-                                className="w-full p-1.5 bg-slate-50 border border-slate-300 rounded-lg text-xs font-semibold outline-none focus:ring-1 focus:ring-emerald-500"
+                                type="radio"
+                                name="resolution"
+                                value="multi_overwrite"
+                                checked={importResolution === 'multi_overwrite'}
+                                onChange={() => setImportResolution('multi_overwrite')}
+                                className="mt-0.5 accent-rose-600"
                               />
-                            )}
+                              <div className="text-xs">
+                                <span className="font-bold text-slate-900 block">
+                                  2. Reemplazar todo el entorno local
+                                </span>
+                                <span className="text-[11px] text-slate-500">
+                                  Sobrescribe por completo tus tableros, tareas y configuración con el paquete importado.
+                                </span>
+                              </div>
+                            </label>
                           </div>
-                        </label>
-                      </div>
+                        ) : (
+                          <div className="space-y-2">
+                            <label className="text-xs font-bold text-slate-800 block">
+                              ¿Cómo deseas importar las tareas?
+                            </label>
 
-                      <button
-                        type="button"
-                        onClick={handleExecuteImport}
-                        className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-indigo-200 flex items-center justify-center gap-2 cursor-pointer mt-2"
-                      >
-                        <Check className="w-4 h-4" />
-                        <span>Confirmar e Importar al Sistema</span>
-                      </button>
-                    </div>
-                  )}
+                            {/* Option 1: Overwrite */}
+                            <label
+                              className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-all ${
+                                importResolution === 'overwrite'
+                                  ? 'bg-white border-rose-500 shadow-xs ring-1 ring-rose-500/20'
+                                  : 'bg-white/60 border-slate-200 hover:bg-white'
+                              }`}
+                            >
+                              <input
+                                type="radio"
+                                name="resolution"
+                                value="overwrite"
+                                checked={importResolution === 'overwrite'}
+                                onChange={() => setImportResolution('overwrite')}
+                                className="mt-0.5 accent-rose-600"
+                              />
+                              <div className="text-xs">
+                                <span className="font-bold text-slate-900 block">
+                                  1. Sobrescribir tablero existente
+                                </span>
+                                <span className="text-[11px] text-slate-500">
+                                  Reemplaza todas las tareas actuales del tablero con el mismo nombre por las importadas.
+                                </span>
+                              </div>
+                            </label>
+
+                            {/* Option 2: Merge */}
+                            <label
+                              className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-all ${
+                                importResolution === 'merge'
+                                  ? 'bg-white border-blue-600 shadow-xs ring-1 ring-blue-600/20'
+                                  : 'bg-white/60 border-slate-200 hover:bg-white'
+                              }`}
+                            >
+                              <input
+                                type="radio"
+                                name="resolution"
+                                value="merge"
+                                checked={importResolution === 'merge'}
+                                onChange={() => setImportResolution('merge')}
+                                className="mt-0.5 accent-blue-600"
+                              />
+                              <div className="text-xs flex-1">
+                                <span className="font-bold text-slate-900 block">
+                                  2. Combinar (agregando las tareas con un sufijo)
+                                </span>
+                                <span className="text-[11px] text-slate-500 block mb-1.5">
+                                  Conserva tus tareas actuales y añade las importadas añadiendo un sufijo a sus títulos:
+                                </span>
+                                {importResolution === 'merge' && (
+                                  <input
+                                    type="text"
+                                    value={importSuffix}
+                                    onChange={(e) => setImportSuffix(e.target.value)}
+                                    placeholder="Sufijo, ej:  (Importado)"
+                                    className="w-full p-1.5 bg-slate-50 border border-slate-300 rounded-lg text-xs font-semibold outline-none focus:ring-1 focus:ring-blue-500"
+                                  />
+                                )}
+                              </div>
+                            </label>
+
+                            {/* Option 3: New Board */}
+                            <label
+                              className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-all ${
+                                importResolution === 'new_board'
+                                  ? 'bg-white border-emerald-600 shadow-xs ring-1 ring-emerald-600/20'
+                                  : 'bg-white/60 border-slate-200 hover:bg-white'
+                              }`}
+                            >
+                              <input
+                                type="radio"
+                                name="resolution"
+                                value="new_board"
+                                checked={importResolution === 'new_board'}
+                                onChange={() => setImportResolution('new_board')}
+                                className="mt-0.5 accent-emerald-600"
+                              />
+                              <div className="text-xs flex-1">
+                                <span className="font-bold text-slate-900 block">
+                                  3. Agregar en un nuevo tablero
+                                </span>
+                                <span className="text-[11px] text-slate-500 block mb-1.5">
+                                  Crea un tablero separado e independiente con este nombre:
+                                </span>
+                                {importResolution === 'new_board' && (
+                                  <input
+                                    type="text"
+                                    value={importNewBoardName}
+                                    onChange={(e) => setImportNewBoardName(e.target.value)}
+                                    placeholder="Nombre del nuevo tablero"
+                                    className="w-full p-1.5 bg-slate-50 border border-slate-300 rounded-lg text-xs font-semibold outline-none focus:ring-1 focus:ring-emerald-500"
+                                  />
+                                )}
+                              </div>
+                            </label>
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={handleExecuteImport}
+                          className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-indigo-200 flex items-center justify-center gap-2 cursor-pointer mt-2"
+                        >
+                          <Check className="w-4 h-4" />
+                          <span>Confirmar e Importar al Sistema</span>
+                        </button>
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
             </div>

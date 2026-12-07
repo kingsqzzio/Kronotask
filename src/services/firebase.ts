@@ -507,9 +507,16 @@ export async function seedInitialCloudTasksIfEmpty(
   try {
     if (!localTasks || localTasks.length === 0) return;
     const userDocKey = getCanonicalUserKey(userKeyOrProfile);
+    const metaRef = doc(db, 'user_data', userDocKey, 'meta', 'config');
     const tasksCol = collection(db, 'user_data', userDocKey, 'tasks');
-    const snap = await getDocs(query(tasksCol));
-    if (snap.empty) {
+    const [metaSnap, snap] = await Promise.all([
+      getDoc(metaRef),
+      getDocs(query(tasksCol)),
+    ]);
+
+    // Never re-seed local tasks if this account already has cloud metadata
+    // (an empty tasks collection then means tasks were intentionally deleted elsewhere).
+    if (snap.empty && !metaSnap.exists()) {
       const BATCH_LIMIT = 400;
       for (let i = 0; i < localTasks.length; i += BATCH_LIMIT) {
         const chunk = localTasks.slice(i, i + BATCH_LIMIT);
@@ -529,23 +536,42 @@ export async function seedInitialCloudTasksIfEmpty(
 
 /**
  * Subscribes to real-time changes of the user's tasks.
- * Uses Firestore's native delta updates: only documents that change across the network
- * are received and billed. Local writes with pending status are ignored to avoid echo loops.
+ * On the initial snapshot of each subscription (e.g. startup or returning from background),
+ * emits the authoritative cloud task list so deletions made on other devices/tabs while
+ * detached are reconciled immediately. Subsequent updates emit incremental deltas.
  */
 export function subscribeToCloudTasks(
   userKeyOrProfile: string | { uid?: string; email?: string },
-  onTasksChange: (changedTasks: TaskItem[], removedTaskIds: string[]) => void,
+  onTasksChange: (
+    changedTasks: TaskItem[],
+    removedTaskIds: string[],
+    isAuthoritativeSnapshot?: boolean
+  ) => void,
   onError?: (error: any) => void
 ): () => void {
   const userDocKey = getCanonicalUserKey(userKeyOrProfile);
   const tasksCol = collection(db, 'user_data', userDocKey, 'tasks');
   const q = query(tasksCol);
+  let isFirstSnapshot = true;
 
   const unsubscribe = onSnapshot(
     q,
     (snapshot) => {
       // Ignore local optimistic writes to prevent re-render echo
       if (snapshot.metadata.hasPendingWrites) {
+        return;
+      }
+
+      if (isFirstSnapshot) {
+        isFirstSnapshot = false;
+        const authoritativeTasks: TaskItem[] = [];
+        snapshot.docs.forEach((d) => {
+          const data = d.data() as TaskItem;
+          if (data && data.id) {
+            authoritativeTasks.push(data);
+          }
+        });
+        onTasksChange(authoritativeTasks, [], true);
         return;
       }
 
@@ -564,7 +590,7 @@ export function subscribeToCloudTasks(
       });
 
       if (updatedOrAddedTasks.length > 0 || removedTaskIds.length > 0) {
-        onTasksChange(updatedOrAddedTasks, removedTaskIds);
+        onTasksChange(updatedOrAddedTasks, removedTaskIds, false);
       }
     },
     (err) => {
@@ -603,6 +629,77 @@ export async function syncSettingsToCloud(
     await setDoc(metaRef, cleanPayload, { merge: true });
   } catch (e) {
     console.warn('[Realtime Sync] Error syncing settings to cloud:', e);
+  }
+}
+
+/**
+ * Seeds missing meta/config fields (e.g. calendarSyncSettings or boards) once on login
+ * without overwriting fields that already exist in Firestore from another device.
+ */
+export async function seedInitialCloudSettingsIfMissing(
+  userKeyOrProfile: string | { uid?: string; email?: string },
+  localSettings: {
+    boards?: Board[];
+    customTypes?: CustomTypeDefinition[];
+    customPriorities?: CustomPriorityDefinition[];
+    tags?: CustomTag[];
+    quadrantConfig?: QuadrantConfig;
+    theme?: LightThemeConfig;
+    bgTone?: BackgroundTone;
+    acceptedCollisions?: string[];
+    planningPeriod?: PlanningPeriodConfig;
+    notificationSchedule?: NotificationScheduleConfig;
+    calendarSyncSettings?: CalendarSyncSettings;
+  }
+): Promise<void> {
+  try {
+    const userDocKey = getCanonicalUserKey(userKeyOrProfile);
+    if (!userDocKey) return;
+    const metaRef = doc(db, 'user_data', userDocKey, 'meta', 'config');
+    const snap = await getDoc(metaRef);
+
+    if (!snap.exists()) {
+      const cleanPayload = JSON.parse(JSON.stringify(localSettings));
+      await setDoc(metaRef, cleanPayload, { merge: true });
+      return;
+    }
+
+    const existing = snap.data() || {};
+    const patch: Record<string, any> = {};
+
+    if (
+      existing.calendarSyncSettings === undefined &&
+      localSettings.calendarSyncSettings &&
+      (localSettings.calendarSyncSettings.masterEnabled ||
+        localSettings.calendarSyncSettings.ics.feeds.length > 0 ||
+        localSettings.calendarSyncSettings.google.enabled)
+    ) {
+      patch.calendarSyncSettings = localSettings.calendarSyncSettings;
+    }
+    if (existing.boards === undefined && localSettings.boards?.length) {
+      patch.boards = localSettings.boards;
+    }
+    if (existing.customTypes === undefined && localSettings.customTypes?.length) {
+      patch.customTypes = localSettings.customTypes;
+    }
+    if (existing.customPriorities === undefined && localSettings.customPriorities?.length) {
+      patch.customPriorities = localSettings.customPriorities;
+    }
+    if (existing.tags === undefined && localSettings.tags) {
+      patch.tags = localSettings.tags;
+    }
+    if (existing.planningPeriod === undefined && localSettings.planningPeriod) {
+      patch.planningPeriod = localSettings.planningPeriod;
+    }
+    if (existing.notificationSchedule === undefined && localSettings.notificationSchedule) {
+      patch.notificationSchedule = localSettings.notificationSchedule;
+    }
+
+    if (Object.keys(patch).length > 0) {
+      await setDoc(metaRef, JSON.parse(JSON.stringify(patch)), { merge: true });
+    }
+  } catch (e) {
+    console.warn('[Realtime Sync] Error seeding initial settings:', e);
   }
 }
 

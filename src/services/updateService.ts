@@ -139,204 +139,73 @@ function extractVersionCodeFromNotes(body: string | undefined): number {
   return match ? parseInt(match[1], 10) || 0 : 0;
 }
 
-async function fetchGithubReleaseWeb(
-  githubRepo: string,
-  activeVersionCode: number,
-  activeVersionName: string
-): Promise<ReleaseInfo> {
-  if (!githubRepo) {
-    throw new Error('Repositorio GitHub no configurado.');
-  }
-
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 12_000);
-  try {
-    const response = await fetch(`https://api.github.com/repos/${githubRepo}/releases/latest`, {
-      method: 'GET',
-      headers: { Accept: 'application/vnd.github+json' },
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
-
-    if (response.status === 404) {
-      throw new Error('GitHub Releases no accesible públicamente (HTTP 404).');
-    }
-    if (!response.ok) {
-      throw new Error(`GitHub Releases respondió HTTP ${response.status}.`);
-    }
-
-    const data = await response.json();
-    const tagName = String(data?.tag_name || activeVersionName);
-    const latestVersionName = tagName.replace(/^v/i, '');
-    const rawBody = String(data?.body || '');
-    const latestVersionCode = extractVersionCodeFromNotes(rawBody);
-
-    const assets: any[] = Array.isArray(data?.assets) ? data.assets : [];
-    const preferredApk =
-      assets.find((a) => /app-release\.apk$/i.test(String(a?.name || ''))) ||
-      assets.find((a) => /\.apk$/i.test(String(a?.name || '')));
-    const apkDownloadUrl = String(preferredApk?.browser_download_url || '').trim();
-    const sizeBytes = Number(preferredApk?.size || 0);
-
-    if (!apkDownloadUrl) {
-      throw new Error('El último release en GitHub no contiene archivo .apk.');
-    }
-
-    const hasUpdate =
-      latestVersionCode > 0
-        ? latestVersionCode > activeVersionCode
-        : compareVersions(latestVersionName, activeVersionName) > 0;
-
-    return {
-      hasUpdate,
-      source: 'github',
-      currentVersion: activeVersionName,
-      currentVersionCode: activeVersionCode,
-      latestVersion: latestVersionName,
-      latestVersionCode: latestVersionCode || activeVersionCode,
-      releaseNotes: cleanReleaseNotes(rawBody),
-      apkDownloadUrl,
-      apkSizeMb: sizeBytes > 0 ? Math.round((sizeBytes / (1024 * 1024)) * 10) / 10 : undefined,
-      publishedAt: data?.published_at,
-      releaseName: data?.name || tagName,
-    };
-  } catch (err: any) {
-    clearTimeout(timeoutId);
-    throw new Error(err?.message || 'No se pudo consultar GitHub Releases.');
-  }
-}
-
 export async function checkAppUpdates(updateUrl = APK_UPDATE_URL): Promise<ReleaseInfo> {
+  const isNativeAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+  if (!isNativeAndroid) {
+    return {
+      hasUpdate: false,
+      source: 'github',
+      currentVersion: APP_CURRENT_VERSION,
+      currentVersionCode: APP_CURRENT_VERSION_CODE,
+      latestVersion: APP_CURRENT_VERSION,
+      latestVersionCode: APP_CURRENT_VERSION_CODE,
+      releaseNotes: '',
+      apkDownloadUrl: '',
+    };
+  }
+
   let activeVersionCode = APP_CURRENT_VERSION_CODE;
   let activeVersionName = APP_CURRENT_VERSION;
   let resolvedUpdateUrl = updateUrl.trim() || APK_UPDATE_URL;
   let resolvedGithubRepo = GITHUB_REPO;
-  const isNativeAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
 
-  if (isNativeAndroid) {
-    try {
-      const info = await AppUpdater.getAppVersionInfo();
-      if (typeof info.versionCode === 'number' && info.versionCode > 0) {
-        activeVersionCode = info.versionCode;
-      }
-      if (info.versionName) {
-        activeVersionName = info.versionName;
-      }
-      if (!updateUrl.trim() && info.updateUrl) {
-        resolvedUpdateUrl = info.updateUrl.trim();
-      }
-      if (info.githubRepo) {
-        resolvedGithubRepo = info.githubRepo.trim();
-      }
-    } catch (e) {
-      console.warn('No se pudo leer BuildConfig nativo, usando variables web:', e);
+  try {
+    const info = await AppUpdater.getAppVersionInfo();
+    if (typeof info.versionCode === 'number' && info.versionCode > 0) {
+      activeVersionCode = info.versionCode;
     }
+    if (info.versionName) {
+      activeVersionName = info.versionName;
+    }
+    if (!updateUrl.trim() && info.updateUrl) {
+      resolvedUpdateUrl = info.updateUrl.trim();
+    }
+    if (info.githubRepo) {
+      resolvedGithubRepo = info.githubRepo.trim();
+    }
+  } catch (e) {
+    console.warn('No se pudo leer BuildConfig nativo, usando variables web:', e);
   }
 
   const idToken = await getGoogleIdToken().catch(() => null);
+  const nativeRes = await AppUpdater.checkForUpdates({
+    url: resolvedUpdateUrl,
+    githubRepo: resolvedGithubRepo,
+    idToken: idToken || undefined,
+  });
+  const latestVersionCode = Number(nativeRes?.latestVersionCode || 0);
+  const latestVersionName = String(nativeRes?.latestVersionName || activeVersionName).replace(/^v/i, '');
+  const apkDownloadUrl = resolveAbsoluteUpdateUrl(String(nativeRes?.apkUrl || ''), resolvedUpdateUrl);
+  const sizeBytes = Number(nativeRes?.sizeBytes || 0);
 
-  if (isNativeAndroid) {
-    const nativeRes = await AppUpdater.checkForUpdates({
-      url: resolvedUpdateUrl,
-      githubRepo: resolvedGithubRepo,
-      idToken: idToken || undefined,
-    });
-    const latestVersionCode = Number(nativeRes?.latestVersionCode || 0);
-    const latestVersionName = String(nativeRes?.latestVersionName || activeVersionName).replace(/^v/i, '');
-    const apkDownloadUrl = resolveAbsoluteUpdateUrl(String(nativeRes?.apkUrl || ''), resolvedUpdateUrl);
-    const sizeBytes = Number(nativeRes?.sizeBytes || 0);
+  const hasUpdateByCode = latestVersionCode > 0 ? latestVersionCode > activeVersionCode : false;
+  const hasUpdateBySemver =
+    latestVersionCode <= 0 ? compareVersions(latestVersionName, activeVersionName) > 0 : false;
+  const hasUpdate = Boolean(apkDownloadUrl) && (Boolean(nativeRes?.hasUpdate) || hasUpdateByCode || hasUpdateBySemver);
 
-    const hasUpdateByCode = latestVersionCode > 0 ? latestVersionCode > activeVersionCode : false;
-    const hasUpdateBySemver =
-      latestVersionCode <= 0 ? compareVersions(latestVersionName, activeVersionName) > 0 : false;
-    const hasUpdate = Boolean(apkDownloadUrl) && (Boolean(nativeRes?.hasUpdate) || hasUpdateByCode || hasUpdateBySemver);
-
-    return {
-      hasUpdate,
-      source: nativeRes?.source === 'kingshub' ? 'kingshub' : 'github',
-      currentVersion: activeVersionName,
-      currentVersionCode: activeVersionCode,
-      latestVersion: latestVersionName,
-      latestVersionCode: latestVersionCode || activeVersionCode,
-      releaseNotes: cleanReleaseNotes(nativeRes?.releaseNotes),
-      apkDownloadUrl,
-      apkSizeMb: sizeBytes > 0 ? Math.round((sizeBytes / (1024 * 1024)) * 10) / 10 : undefined,
-      publishedAt: nativeRes?.publishedAt,
-      releaseName: nativeRes?.releaseName || `v${latestVersionName}`,
-    };
-  }
-
-  // Web / PWA: 1. Consultar GitHub Releases primero
-  let githubErrorMsg = '';
-  try {
-    return await fetchGithubReleaseWeb(resolvedGithubRepo, activeVersionCode, activeVersionName);
-  } catch (ghErr: any) {
-    githubErrorMsg = ghErr?.message || 'GitHub Releases no disponible.';
-  }
-
-  // Web / PWA: 2. Respaldo automático en Kings Hub
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 15_000);
-  try {
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    if (idToken) {
-      headers.Authorization = `Bearer ${idToken}`;
-    }
-
-    const response = await fetch(resolvedUpdateUrl, {
-      method: 'GET',
-      credentials: 'include',
-      headers,
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
-
-    if (response.status === 401) {
-      throw new Error(
-        `${githubErrorMsg} Inicia sesión con Google o Kings Hub para usar el respaldo privado.`
-      );
-    }
-    if (response.status === 403) {
-      throw new Error('Tu cuenta no tiene acceso autorizado en Kings Hub para esta aplicación.');
-    }
-    if (!response.ok) {
-      throw new Error(`Respaldo Kings Hub respondió HTTP ${response.status}.`);
-    }
-
-    const data = await response.json();
-    const latestVersionCode = Number(data?.version_code ?? data?.versionCode ?? 0);
-    const latestVersionName = String(
-      data?.version_name || data?.versionName || data?.version || data?.tag_name || activeVersionName
-    ).replace(/^v/i, '');
-    const apkDownloadUrl = resolveAbsoluteUpdateUrl(String(data?.apk_url || data?.apkUrl || ''), resolvedUpdateUrl);
-    const sizeBytes = Number(data?.size_bytes || data?.sizeBytes || 0);
-
-    const hasUpdateByCode = latestVersionCode > 0 ? latestVersionCode > activeVersionCode : false;
-    const hasUpdateBySemver =
-      latestVersionCode <= 0 ? compareVersions(latestVersionName, activeVersionName) > 0 : false;
-    const hasUpdate = Boolean(apkDownloadUrl) && (hasUpdateByCode || hasUpdateBySemver);
-
-    return {
-      hasUpdate,
-      source: 'kingshub',
-      currentVersion: activeVersionName,
-      currentVersionCode: activeVersionCode,
-      latestVersion: latestVersionName,
-      latestVersionCode: latestVersionCode || activeVersionCode,
-      releaseNotes: cleanReleaseNotes(
-        data?.release_notes || data?.releaseNotes || data?.notes || data?.changelog || data?.body
-      ),
-      apkDownloadUrl,
-      apkSizeMb: sizeBytes > 0 ? Math.round((sizeBytes / (1024 * 1024)) * 10) / 10 : undefined,
-      publishedAt: data?.published_at || data?.updated_at,
-      releaseName: data?.name || `v${latestVersionName}`,
-    };
-  } catch (err: any) {
-    clearTimeout(timeoutId);
-    throw new Error(err?.message || githubErrorMsg || 'Error al consultar el servidor de actualizaciones.');
-  }
+  return {
+    hasUpdate,
+    source: nativeRes?.source === 'kingshub' ? 'kingshub' : 'github',
+    currentVersion: activeVersionName,
+    currentVersionCode: activeVersionCode,
+    latestVersion: latestVersionName,
+    latestVersionCode: latestVersionCode || activeVersionCode,
+    releaseNotes: cleanReleaseNotes(nativeRes?.releaseNotes),
+    apkDownloadUrl,
+    apkSizeMb: sizeBytes > 0 ? Math.round((sizeBytes / (1024 * 1024)) * 10) / 10 : undefined,
+    publishedAt: nativeRes?.publishedAt,
+    releaseName: nativeRes?.releaseName || `v${latestVersionName}`,
+  };
 }
 
 let cachedDownloadedBlobUrl: string | null = null;
