@@ -37,11 +37,14 @@ import {
   CloudBackupSnapshot,
   BackgroundTone,
   PlanningPeriodConfig,
+  NotificationScheduleConfig,
+  CalendarSyncSettings,
 } from '../types';
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const firestoreDatabaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+export const db = firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
 
 const provider = new GoogleAuthProvider();
 provider.setCustomParameters({
@@ -178,6 +181,10 @@ export interface CloudUserData {
   theme?: LightThemeConfig;
   acceptedCollisions?: string[];
   bgTone?: BackgroundTone;
+  planningPeriod?: PlanningPeriodConfig;
+  notificationSchedule?: NotificationScheduleConfig;
+  calendarSyncSettings?: CalendarSyncSettings;
+  currentBoardId?: string;
 }
 
 export function getEmailDocKey(email: string): string {
@@ -236,6 +243,10 @@ export async function fetchCloudBackupsList(
                 theme: data.theme,
                 acceptedCollisions: data.acceptedCollisions || [],
                 bgTone: data.bgTone || 'cream',
+                planningPeriod: data.planningPeriod,
+                notificationSchedule: data.notificationSchedule,
+                calendarSyncSettings: data.calendarSyncSettings,
+                currentBoardId: data.currentBoardId,
               },
             };
           }
@@ -272,6 +283,9 @@ export async function saveUserDataToCloud(
     acceptedCollisions?: string[];
     bgTone?: BackgroundTone;
     planningPeriod?: PlanningPeriodConfig;
+    notificationSchedule?: NotificationScheduleConfig;
+    calendarSyncSettings?: CalendarSyncSettings;
+    currentBoardId?: string;
   }
 ): Promise<CloudBackupSnapshot[]> {
   let uid = '';
@@ -311,6 +325,10 @@ export async function saveUserDataToCloud(
       theme: data.theme,
       acceptedCollisions: data.acceptedCollisions || [],
       bgTone: data.bgTone || 'cream',
+      planningPeriod: data.planningPeriod,
+      notificationSchedule: data.notificationSchedule,
+      calendarSyncSettings: data.calendarSyncSettings,
+      currentBoardId: data.currentBoardId,
     },
   };
 
@@ -413,6 +431,10 @@ export async function fetchUserDataFromCloud(
       theme: latest.data.theme,
       acceptedCollisions: latest.data.acceptedCollisions,
       bgTone: latest.data.bgTone,
+      planningPeriod: latest.data.planningPeriod,
+      notificationSchedule: latest.data.notificationSchedule,
+      calendarSyncSettings: latest.data.calendarSyncSettings,
+      currentBoardId: latest.data.currentBoardId,
     };
   }
 
@@ -488,12 +510,16 @@ export async function seedInitialCloudTasksIfEmpty(
     const tasksCol = collection(db, 'user_data', userDocKey, 'tasks');
     const snap = await getDocs(query(tasksCol));
     if (snap.empty) {
-      const batch = writeBatch(db);
-      localTasks.forEach((t) => {
-        const ref = doc(db, 'user_data', userDocKey, 'tasks', t.id);
-        batch.set(ref, JSON.parse(JSON.stringify(t)));
-      });
-      await batch.commit();
+      const BATCH_LIMIT = 400;
+      for (let i = 0; i < localTasks.length; i += BATCH_LIMIT) {
+        const chunk = localTasks.slice(i, i + BATCH_LIMIT);
+        const batch = writeBatch(db);
+        chunk.forEach((t) => {
+          const ref = doc(db, 'user_data', userDocKey, 'tasks', t.id);
+          batch.set(ref, JSON.parse(JSON.stringify(t)));
+        });
+        await batch.commit();
+      }
       console.log(`[Realtime Sync] Seeded ${localTasks.length} initial tasks to cloud.`);
     }
   } catch (e) {
@@ -563,6 +589,10 @@ export async function syncSettingsToCloud(
     quadrantConfig?: QuadrantConfig;
     theme?: LightThemeConfig;
     bgTone?: BackgroundTone;
+    acceptedCollisions?: string[];
+    planningPeriod?: PlanningPeriodConfig;
+    notificationSchedule?: NotificationScheduleConfig;
+    calendarSyncSettings?: CalendarSyncSettings;
   }
 ): Promise<void> {
   try {
@@ -573,6 +603,83 @@ export async function syncSettingsToCloud(
     await setDoc(metaRef, cleanPayload, { merge: true });
   } catch (e) {
     console.warn('[Realtime Sync] Error syncing settings to cloud:', e);
+  }
+}
+
+/**
+ * Replaces the live Firestore realtime subcollections (tasks and meta/config)
+ * so they match a restored backup snapshot 1:1 (deletes obsolete tasks,
+ * writes restored tasks in chunked batches <= 400, and replaces meta/config).
+ */
+export async function replaceCloudRealtimeStateWithSnapshot(
+  userKeyOrProfile: string | { uid?: string; email?: string },
+  snapshotData: CloudBackupSnapshot['data']
+): Promise<void> {
+  try {
+    const userDocKey = getCanonicalUserKey(userKeyOrProfile);
+    if (!userDocKey) return;
+
+    const restoredTasks = Array.isArray(snapshotData.tasks) ? snapshotData.tasks : [];
+    const restoredTaskIds = new Set(restoredTasks.map((t) => t.id));
+
+    const tasksCol = collection(db, 'user_data', userDocKey, 'tasks');
+    const existingSnap = await getDocs(query(tasksCol));
+
+    type BatchOp =
+      | { kind: 'delete'; id: string }
+      | { kind: 'set'; id: string; payload: Record<string, any> };
+
+    const ops: BatchOp[] = [];
+
+    existingSnap.docs.forEach((docSnap) => {
+      if (!restoredTaskIds.has(docSnap.id)) {
+        ops.push({ kind: 'delete', id: docSnap.id });
+      }
+    });
+
+    restoredTasks.forEach((task) => {
+      if (!task?.id) return;
+      ops.push({
+        kind: 'set',
+        id: task.id,
+        payload: JSON.parse(JSON.stringify(task)),
+      });
+    });
+
+    const BATCH_LIMIT = 400;
+    for (let i = 0; i < ops.length; i += BATCH_LIMIT) {
+      const chunk = ops.slice(i, i + BATCH_LIMIT);
+      const batch = writeBatch(db);
+      chunk.forEach((op) => {
+        const ref = doc(db, 'user_data', userDocKey, 'tasks', op.id);
+        if (op.kind === 'delete') {
+          batch.delete(ref);
+        } else {
+          batch.set(ref, op.payload);
+        }
+      });
+      await batch.commit();
+    }
+
+    const metaRef = doc(db, 'user_data', userDocKey, 'meta', 'config');
+    const cleanMetaPayload = JSON.parse(
+      JSON.stringify({
+        boards: snapshotData.boards,
+        customTypes: snapshotData.customTypes,
+        customPriorities: snapshotData.customPriorities,
+        tags: snapshotData.tags,
+        quadrantConfig: snapshotData.quadrantConfig,
+        theme: snapshotData.theme,
+        bgTone: snapshotData.bgTone,
+        acceptedCollisions: snapshotData.acceptedCollisions,
+        planningPeriod: snapshotData.planningPeriod,
+        notificationSchedule: snapshotData.notificationSchedule,
+        calendarSyncSettings: snapshotData.calendarSyncSettings,
+      })
+    );
+    await setDoc(metaRef, cleanMetaPayload);
+  } catch (e) {
+    console.warn('[Realtime Sync] Error replacing cloud realtime state after restore:', e);
   }
 }
 
@@ -732,6 +839,60 @@ export const getAccessToken = async (): Promise<string | null> => {
 
 export const setAccessToken = (token: string) => {
   cachedAccessToken = token;
+};
+
+// In-memory only Google Workspace Calendar OAuth token (never stored in localStorage)
+let inMemoryGoogleCalendarToken: string | null = null;
+let inMemoryGoogleCalendarEmail: string | null = null;
+
+export const getGoogleCalendarAccessToken = (): string | null => {
+  return inMemoryGoogleCalendarToken;
+};
+
+export const getGoogleCalendarConnectedEmail = (): string | null => {
+  return inMemoryGoogleCalendarEmail;
+};
+
+export const clearGoogleCalendarAccessToken = (): void => {
+  inMemoryGoogleCalendarToken = null;
+  inMemoryGoogleCalendarEmail = null;
+};
+
+export const authorizeGoogleCalendarScope = async (): Promise<{
+  accessToken: string;
+  email: string;
+}> => {
+  const calProvider = new GoogleAuthProvider();
+  calProvider.addScope('https://www.googleapis.com/auth/calendar.readonly');
+  calProvider.setCustomParameters({
+    prompt: 'consent select_account',
+    include_granted_scopes: 'true',
+  });
+
+  const result = await signInWithPopup(auth, calProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  const accessToken = credential?.accessToken || '';
+  const email = result.user?.email || '';
+
+  if (!accessToken) {
+    throw new Error('Google no devolvió un token de acceso de calendario. Intenta nuevamente.');
+  }
+
+  inMemoryGoogleCalendarToken = accessToken;
+  inMemoryGoogleCalendarEmail = email;
+  return { accessToken, email };
+};
+
+export const getServerAuthToken = async (): Promise<string | null> => {
+  try {
+    if (auth.currentUser) {
+      const firebaseToken = await auth.currentUser.getIdToken();
+      if (firebaseToken) return firebaseToken;
+    }
+  } catch (err) {
+    console.warn('Firebase getIdToken note:', err);
+  }
+  return getGoogleIdToken();
 };
 
 export const getGoogleIdToken = async (): Promise<string | null> => {

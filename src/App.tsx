@@ -20,6 +20,7 @@ import {
   CloudBackupSnapshot,
   PlanningPeriodConfig,
   NotificationScheduleConfig,
+  CalendarSyncSettings,
 } from './types';
 import {
   loadTasks,
@@ -44,7 +45,19 @@ import {
   savePlanningPeriod,
   loadNotificationSchedule,
   saveNotificationSchedule,
+  loadCalendarSyncSettings,
+  saveCalendarSyncSettings,
 } from './services/storage';
+import {
+  applyCalendarImportWithMode,
+  getLocalDateKey,
+  isPastDailyScheduleTime,
+  parseLocalIcsFileToEvents,
+  previewRemoteIcsFeed,
+  resolveTeamsBoardId,
+  runCalendarSyncAllEnabled,
+  upsertCalendarEventsIntoTasks,
+} from './services/calendarSync';
 import { Capacitor } from '@capacitor/core';
 import {
   initAuth,
@@ -59,12 +72,15 @@ import {
   deleteSingleTaskFromCloud,
   seedInitialCloudTasksIfEmpty,
   subscribeToCloudTasks,
+  syncSettingsToCloud,
   subscribeToCloudSettings,
+  replaceCloudRealtimeStateWithSnapshot,
 } from './services/firebase';
 import { verifyKingsHubSession } from './services/kingsAuth';
 import { getBiometricRecord, isVaultLocked, setVaultLocked } from './services/biometrics';
 import {
   InAppNotification,
+  buildQuadrantSummaries,
   checkTaskRemindersAndSchedules,
   scheduleTaskOSNotifications,
   requestNotificationPermission,
@@ -103,6 +119,11 @@ import { AppUpdateModal } from './components/AppUpdateModal';
 import { ConfirmationModal } from './components/ConfirmationModal';
 import { WaitingDaysModal } from './components/WaitingDaysModal';
 import { CompletionDateModal } from './components/CompletionDateModal';
+import {
+  IcsImportConfirmationChoice,
+  IcsImportConfirmModal,
+  PendingIcsImport,
+} from './components/IcsImportConfirmModal';
 import { checkAppUpdates, checkAndCleanupOldApkOnStartup } from './services/updateService';
 import { ImportBoardAction } from './types';
 import {
@@ -123,6 +144,8 @@ import {
   X,
   Grid2x2,
   CalendarRange,
+  RefreshCw,
+  Upload,
 } from 'lucide-react';
 
 export default function App() {
@@ -164,11 +187,17 @@ export default function App() {
   const handleBgToneChange = (tone: BackgroundTone) => {
     setBgTone(tone);
     saveBackgroundTone(tone);
+    if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+      syncSettingsToCloud(currentUserRef.current, { bgTone: tone });
+    }
   };
 
   const handlePlanningPeriodChange = (config: PlanningPeriodConfig) => {
     setPlanningPeriod(config);
     savePlanningPeriod(config);
+    if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+      syncSettingsToCloud(currentUserRef.current, { planningPeriod: config });
+    }
   };
 
   // User Auth (Kings Hub delegated when opened from Kings Hub; Google Sign-In otherwise) & Native Biometrics
@@ -274,9 +303,13 @@ export default function App() {
   const [, setTicker] = useState(0);
 
   const handleNotificationScheduleChange = (nextConfig: NotificationScheduleConfig) => {
+    notificationScheduleRef.current = nextConfig;
     setNotificationSchedule(nextConfig);
     saveNotificationSchedule(nextConfig);
     scheduleTaskOSNotifications(tasksRef.current, quadrantConfigRef.current, nextConfig);
+    if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+      syncSettingsToCloud(currentUserRef.current, { notificationSchedule: nextConfig });
+    }
   };
 
   // Auth: Kings Hub Delegated when opened from Kings Hub; otherwise Google Sign-In (Web & Native Android)
@@ -355,8 +388,31 @@ export default function App() {
   };
 
   const [settingsInitialTab, setSettingsInitialTab] = useState<
-    'boards' | 'transfer' | 'planning' | 'types' | 'priorities' | 'tags' | 'theme'
+    'boards' | 'accounts' | 'transfer' | 'planning' | 'types' | 'priorities' | 'tags' | 'theme'
   >('boards');
+  const [calendarSyncSettings, setCalendarSyncSettings] = useState<CalendarSyncSettings>(() =>
+    loadCalendarSyncSettings()
+  );
+  const [isCalendarSyncing, setIsCalendarSyncing] = useState(false);
+  const [calendarSyncFeedback, setCalendarSyncFeedback] = useState<{
+    message: string;
+    isError?: boolean;
+  } | null>(null);
+  const [pendingIcsImport, setPendingIcsImport] = useState<PendingIcsImport | null>(null);
+  const calendarSyncSettingsRef = useRef(calendarSyncSettings);
+  calendarSyncSettingsRef.current = calendarSyncSettings;
+  const boardsRef = useRef(boards);
+  boardsRef.current = boards;
+  const isCalendarSyncingRef = useRef(false);
+
+  const handleCalendarSyncSettingsChange = (next: CalendarSyncSettings) => {
+    calendarSyncSettingsRef.current = next;
+    setCalendarSyncSettings(next);
+    saveCalendarSyncSettings(next);
+    if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+      syncSettingsToCloud(currentUserRef.current, { calendarSyncSettings: next });
+    }
+  };
   const [cloudBackups, setCloudBackups] = useState<CloudBackupSnapshot[]>([]);
   const [isLoadingBackups, setIsLoadingBackups] = useState<boolean>(false);
   const [cloudSyncStatus, setCloudSyncStatus] = useState<{
@@ -457,6 +513,7 @@ export default function App() {
       if (!unsubscribeSettings) {
         unsubscribeSettings = subscribeToCloudSettings(currentUser, (cloudSettings) => {
           if (cloudSettings.boards && Array.isArray(cloudSettings.boards) && cloudSettings.boards.length > 0) {
+            boardsRef.current = cloudSettings.boards;
             setBoards(cloudSettings.boards);
             saveBoards(cloudSettings.boards);
           }
@@ -476,9 +533,32 @@ export default function App() {
             setTheme(cloudSettings.theme);
             saveTheme(cloudSettings.theme);
           }
+          if (cloudSettings.bgTone) {
+            setBgTone(cloudSettings.bgTone);
+            saveBackgroundTone(cloudSettings.bgTone);
+          }
           if (cloudSettings.quadrantConfig) {
+            quadrantConfigRef.current = cloudSettings.quadrantConfig;
             setQuadrantConfig(cloudSettings.quadrantConfig);
             saveQuadrantConfig(cloudSettings.quadrantConfig);
+          }
+          if (Array.isArray(cloudSettings.acceptedCollisions)) {
+            setAcceptedCollisions(cloudSettings.acceptedCollisions);
+            saveAcceptedCollisions(cloudSettings.acceptedCollisions);
+          }
+          if (cloudSettings.planningPeriod) {
+            setPlanningPeriod(cloudSettings.planningPeriod);
+            savePlanningPeriod(cloudSettings.planningPeriod);
+          }
+          if (cloudSettings.notificationSchedule) {
+            notificationScheduleRef.current = cloudSettings.notificationSchedule;
+            setNotificationSchedule(cloudSettings.notificationSchedule);
+            saveNotificationSchedule(cloudSettings.notificationSchedule);
+          }
+          if (cloudSettings.calendarSyncSettings) {
+            calendarSyncSettingsRef.current = cloudSettings.calendarSyncSettings;
+            setCalendarSyncSettings(cloudSettings.calendarSyncSettings);
+            saveCalendarSyncSettings(cloudSettings.calendarSyncSettings);
           }
         });
       }
@@ -534,16 +614,19 @@ export default function App() {
     setCloudSyncStatus((prev) => ({ ...prev, loading: true, msg: null }));
     try {
       const updatedList = await saveUserDataToCloud(currentUser, {
-        tasks,
-        boards,
+        tasks: tasksRef.current,
+        boards: boardsRef.current,
         tags,
         customTypes: types,
         customPriorities: priorities,
-        quadrantConfig,
+        quadrantConfig: quadrantConfigRef.current,
         theme,
         acceptedCollisions,
         bgTone,
         planningPeriod,
+        notificationSchedule: notificationScheduleRef.current,
+        calendarSyncSettings: calendarSyncSettingsRef.current,
+        currentBoardId,
       });
       setCloudBackups(updatedList);
       const nowFormatted = formatBackupDateDisplay(new Date());
@@ -607,12 +690,15 @@ export default function App() {
       if (targetSnapshot && targetSnapshot.data) {
         const data = targetSnapshot.data;
 
-        // PURE FULL OVERWRITE - Exactly what the user requested, NO MERGING
-        const restoredTasks = Array.isArray(data.tasks) ? data.tasks : [];
+        // PURE FULL OVERWRITE - Exact 1:1 restoration locally and in realtime cloud state
+        const restoredTasks = deduplicateTasks(Array.isArray(data.tasks) ? data.tasks : []);
+        tasksRef.current = restoredTasks;
         setTasks(restoredTasks);
         saveTasks(restoredTasks);
 
-        const restoredBoards = Array.isArray(data.boards) && data.boards.length > 0 ? data.boards : boards;
+        const restoredBoards =
+          Array.isArray(data.boards) && data.boards.length > 0 ? data.boards : boardsRef.current;
+        boardsRef.current = restoredBoards;
         setBoards(restoredBoards);
         saveBoards(restoredBoards);
 
@@ -620,15 +706,21 @@ export default function App() {
         setTags(restoredTags);
         saveTags(restoredTags);
 
-        const restoredTypes = Array.isArray(data.customTypes) && data.customTypes.length > 0 ? data.customTypes : types;
+        const restoredTypes =
+          Array.isArray(data.customTypes) && data.customTypes.length > 0 ? data.customTypes : types;
         setTypes(restoredTypes);
         saveCustomTypes(restoredTypes);
 
-        const restoredPriorities = Array.isArray(data.customPriorities) && data.customPriorities.length > 0 ? data.customPriorities : priorities;
+        const restoredPriorities =
+          Array.isArray(data.customPriorities) && data.customPriorities.length > 0
+            ? data.customPriorities
+            : priorities;
         setPriorities(restoredPriorities);
         saveCustomPriorities(restoredPriorities);
 
+        const restoredQuadrantConfig = data.quadrantConfig || quadrantConfigRef.current;
         if (data.quadrantConfig) {
+          quadrantConfigRef.current = data.quadrantConfig;
           setQuadrantConfig(data.quadrantConfig);
           saveQuadrantConfig(data.quadrantConfig);
         }
@@ -653,12 +745,72 @@ export default function App() {
           savePlanningPeriod(data.planningPeriod);
         }
 
-        const nowFormatted = formatBackupDateDisplay(targetSnapshot.createdAt ? new Date(targetSnapshot.createdAt) : new Date());
+        const restoredNotificationSchedule =
+          data.notificationSchedule || notificationScheduleRef.current;
+        if (data.notificationSchedule) {
+          notificationScheduleRef.current = data.notificationSchedule;
+          setNotificationSchedule(data.notificationSchedule);
+          saveNotificationSchedule(data.notificationSchedule);
+        }
+
+        if (data.calendarSyncSettings) {
+          calendarSyncSettingsRef.current = data.calendarSyncSettings;
+          setCalendarSyncSettings(data.calendarSyncSettings);
+          saveCalendarSyncSettings(data.calendarSyncSettings);
+        }
+
+        if (
+          data.currentBoardId &&
+          (data.currentBoardId === 'master' ||
+            restoredBoards.some((b) => b.id === data.currentBoardId))
+        ) {
+          setCurrentBoardId(data.currentBoardId);
+        } else if (
+          currentBoardId !== 'master' &&
+          !restoredBoards.some((b) => b.id === currentBoardId)
+        ) {
+          setCurrentBoardId(restoredBoards[0]?.id || 'master');
+        }
+
+        if (selectedTask && !restoredTasks.some((t) => t.id === selectedTask.id)) {
+          setSelectedTask(null);
+          setIsTaskModalOpen(false);
+        }
+
+        scheduleTaskOSNotifications(
+          restoredTasks,
+          restoredQuadrantConfig,
+          restoredNotificationSchedule
+        );
+
+        if (realtimeSyncEnabledRef.current) {
+          await replaceCloudRealtimeStateWithSnapshot(currentUser, {
+            ...data,
+            tasks: restoredTasks,
+            boards: restoredBoards,
+            tags: restoredTags,
+            customTypes: restoredTypes,
+            customPriorities: restoredPriorities,
+            quadrantConfig: restoredQuadrantConfig,
+            theme: data.theme || theme,
+            acceptedCollisions: Array.isArray(data.acceptedCollisions)
+              ? data.acceptedCollisions
+              : acceptedCollisions,
+            bgTone: data.bgTone || bgTone,
+            planningPeriod: data.planningPeriod || planningPeriod,
+            notificationSchedule: restoredNotificationSchedule,
+            calendarSyncSettings: data.calendarSyncSettings || calendarSyncSettingsRef.current,
+          });
+        }
+
+        const nowFormatted = formatBackupDateDisplay(
+          targetSnapshot.createdAt ? new Date(targetSnapshot.createdAt) : new Date()
+        );
         localStorage.setItem('kronotask_last_cloud_sync', nowFormatted);
         setCloudSyncStatus({
           loading: false,
           lastSyncTime: nowFormatted,
-          msg: `✓ Copia restaurada: ${restoredTasks.length} tareas sobreescritas (${availableBackups.length} disponibles)`,
+          msg: `✓ Copia restaurada: ${restoredTasks.length} tareas y ${restoredBoards.length} tableros (${availableBackups.length} disponibles)`,
           isError: false,
         });
         return true;
@@ -751,6 +903,311 @@ export default function App() {
     return () => clearInterval(interval);
   }, []);
 
+  const handleRunCalendarSync = async (
+    mode: 'auto' | 'manual' = 'manual',
+    overrideSettings?: CalendarSyncSettings
+  ) => {
+    const activeSettings = overrideSettings || calendarSyncSettingsRef.current;
+    if (!activeSettings.masterEnabled) return;
+    if (!activeSettings.google.enabled && !activeSettings.ics.enabled) {
+      return;
+    }
+    if (isCalendarSyncingRef.current) return;
+
+    isCalendarSyncingRef.current = true;
+    setIsCalendarSyncing(true);
+    setCalendarSyncFeedback(null);
+
+    const todayKey = getLocalDateKey();
+    if (mode === 'auto') {
+      const markedSettings: CalendarSyncSettings = {
+        ...activeSettings,
+        lastAutoSyncDate: todayKey,
+      };
+      handleCalendarSyncSettingsChange(markedSettings);
+    }
+
+    try {
+      const result = await runCalendarSyncAllEnabled({
+        tasks: tasksRef.current,
+        settings: activeSettings,
+        boards: boardsRef.current,
+      });
+
+      if (result.skipped) {
+        setCalendarSyncFeedback({ message: result.reason || 'Sincronización omitida.', isError: false });
+        return;
+      }
+
+      if (result.createdCount > 0 || result.updatedCount > 0 || result.removedCount > 0) {
+        updateTasks(result.nextTasks);
+        if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+          result.removedTaskIds.forEach((id) => {
+            deleteSingleTaskFromCloud(currentUserRef.current!, id);
+          });
+          result.changedTasks.forEach((t) => {
+            syncSingleTaskToCloud(currentUserRef.current!, t);
+          });
+        }
+      }
+
+      const summaryText = `${result.createdCount} creadas · ${result.updatedCount} actualizadas`;
+      const nowIso = new Date().toISOString();
+      const updatedCfg: CalendarSyncSettings = {
+        ...calendarSyncSettingsRef.current,
+        lastAutoSyncDate: mode === 'auto' ? todayKey : calendarSyncSettingsRef.current.lastAutoSyncDate,
+        lastManualSyncAt: nowIso,
+        lastSyncSummary: summaryText,
+        google: {
+          ...calendarSyncSettingsRef.current.google,
+          lastSyncedAt: result.googleSyncedAt || calendarSyncSettingsRef.current.google.lastSyncedAt,
+        },
+        ics: {
+          ...calendarSyncSettingsRef.current.ics,
+          feeds: calendarSyncSettingsRef.current.ics.feeds.map((f) =>
+            result.syncedIcsFeedIds.includes(f.id) ? { ...f, lastSyncedAt: nowIso } : f
+          ),
+        },
+      };
+      handleCalendarSyncSettingsChange(updatedCfg);
+
+      if (result.errors.length > 0) {
+        setCalendarSyncFeedback({
+          message: `${summaryText} (${result.errors.join(' · ')})`,
+          isError: result.createdCount === 0 && result.updatedCount === 0,
+        });
+      } else {
+        setCalendarSyncFeedback({
+          message: `Sincronización completada: ${summaryText} (${result.providerMessages.join(' · ') || 'al día'}).`,
+          isError: false,
+        });
+      }
+    } catch (err: any) {
+      setCalendarSyncFeedback({
+        message: err?.message || 'Error al sincronizar calendarios.',
+        isError: true,
+      });
+    } finally {
+      isCalendarSyncingRef.current = false;
+      setIsCalendarSyncing(false);
+    }
+  };
+
+  const handleRequestIcsUrlImport = async (rawUrl: string, feedName?: string) => {
+    const cfg = calendarSyncSettingsRef.current;
+    const preview = await previewRemoteIcsFeed(
+      rawUrl,
+      feedName || 'Calendario Outlook',
+      cfg.syncDaysBehind || 1,
+      cfg.syncDaysAhead || 30
+    );
+    const defaultBoardId = resolveTeamsBoardId(boardsRef.current);
+    const feedId = `ics-${Date.now()}`;
+    const events = preview.events.map((ev) => ({
+      source: 'ics' as const,
+      externalEventId: `${feedId}::${ev.externalEventId}`,
+      externalCalendarId: feedId,
+      externalCalendarName: preview.detectedCalendarName,
+      title: ev.title,
+      description: ev.description,
+      startDate: ev.startDate,
+      endDate: ev.endDate,
+      meetingUrl: ev.meetingUrl,
+      targetBoardId: defaultBoardId,
+    }));
+
+    setPendingIcsImport({
+      sourceType: 'url',
+      calendarName: feedName || preview.detectedCalendarName || 'Calendario Outlook',
+      url: preview.normalizedUrl,
+      feedId,
+      events,
+      defaultBoardId,
+      defaultMode: 'merge',
+    });
+  };
+
+  const handleRequestIcsFileImport = (content: string, fileName: string) => {
+    const cfg = calendarSyncSettingsRef.current;
+    const defaultBoardId = resolveTeamsBoardId(boardsRef.current);
+    const feedId = `local-${fileName.toLowerCase().replace(/[^a-z0-9]/g, '-')}`;
+    const cleanName = fileName.replace(/\.ics$/i, '');
+    const events = parseLocalIcsFileToEvents(
+      content,
+      cleanName,
+      feedId,
+      defaultBoardId,
+      cfg.syncDaysBehind || 1,
+      cfg.syncDaysAhead || 30
+    );
+
+    setPendingIcsImport({
+      sourceType: 'file',
+      calendarName: events[0]?.externalCalendarName || cleanName || 'Calendario ICS',
+      fileName,
+      feedId,
+      events,
+      defaultBoardId,
+      defaultMode: 'merge',
+    });
+  };
+
+  const handleConfirmIcsImport = (choice: IcsImportConfirmationChoice) => {
+    let finalBoardId = choice.targetBoardId;
+    let finalBoardName =
+      boardsRef.current.find((b) => b.id === finalBoardId)?.name || 'Tablero';
+
+    if (choice.boardChoice === 'new') {
+      const newBoard: Board = {
+        id: `board-${Date.now()}`,
+        name: choice.newBoardName,
+        description: `Calendario importado (${choice.pending.calendarName})`,
+        color: '#0d9488',
+        includeInMaster: true,
+        createdAt: new Date().toISOString(),
+      };
+      const nextBoards = [...boardsRef.current, newBoard];
+      boardsRef.current = nextBoards;
+      setBoards(nextBoards);
+      saveBoards(nextBoards);
+      if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+        syncSettingsToCloud(currentUserRef.current, { boards: nextBoards });
+      }
+      finalBoardId = newBoard.id;
+      finalBoardName = newBoard.name;
+      setCurrentBoardId(newBoard.id);
+    }
+
+    const result = applyCalendarImportWithMode({
+      existingTasks: tasksRef.current,
+      incomingEvents: choice.pending.events,
+      targetBoardId: finalBoardId,
+      mode: choice.mode,
+      scopeCalendarId: choice.pending.feedId,
+    });
+
+    if (result.createdCount > 0 || result.updatedCount > 0 || result.removedCount > 0) {
+      updateTasks(result.nextTasks);
+      if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+        result.removedTaskIds.forEach((id) =>
+          deleteSingleTaskFromCloud(currentUserRef.current!, id)
+        );
+        result.changedTasks.forEach((t) =>
+          syncSingleTaskToCloud(currentUserRef.current!, t)
+        );
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const currentCfg = calendarSyncSettingsRef.current;
+    let nextIcsCfg = currentCfg.ics;
+
+    if (choice.pending.sourceType === 'url' && choice.pending.url && choice.saveRecurringFeed) {
+      const existingIdx = currentCfg.ics.feeds.findIndex(
+        (f) => f.url && f.url === choice.pending.url
+      );
+      const recurringMode =
+        choice.mode === 'overwrite_board' ? 'overwrite_synced' : choice.mode;
+      const feedEntry = {
+        id: choice.pending.feedId,
+        name: choice.pending.calendarName,
+        url: choice.pending.url,
+        boardId: finalBoardId,
+        enabled: true,
+        importMode: recurringMode,
+        lastSyncedAt: nowIso,
+        eventCount: choice.pending.events.length,
+      };
+      const nextFeeds =
+        existingIdx >= 0
+          ? currentCfg.ics.feeds.map((f, idx) => (idx === existingIdx ? { ...feedEntry, id: f.id } : f))
+          : [...currentCfg.ics.feeds, feedEntry];
+      nextIcsCfg = {
+        ...currentCfg.ics,
+        enabled: true,
+        feeds: nextFeeds,
+      };
+    }
+
+    const summaryParts = [
+      `${result.createdCount} creadas`,
+      `${result.updatedCount} actualizadas`,
+    ];
+    if (result.removedCount > 0) {
+      summaryParts.push(`${result.removedCount} reemplazadas`);
+    }
+    const summaryText = summaryParts.join(' · ');
+
+    handleCalendarSyncSettingsChange({
+      ...currentCfg,
+      lastManualSyncAt: nowIso,
+      lastSyncSummary: summaryText,
+      ics: nextIcsCfg,
+    });
+
+    setCalendarSyncFeedback({
+      message: `Importado en "${finalBoardName}": ${summaryText}.`,
+      isError: false,
+    });
+    setPendingIcsImport(null);
+  };
+
+  const handleImportLocalIcsFile = (content: string, fileName: string, targetBoardId: string) => {
+    const feedId = `local-${fileName.toLowerCase().replace(/[^a-z0-9]/g, '-')}`;
+    const events = parseLocalIcsFileToEvents(
+      content,
+      fileName.replace(/\.ics$/i, ''),
+      feedId,
+      targetBoardId || resolveTeamsBoardId(boardsRef.current),
+      calendarSyncSettingsRef.current.syncDaysBehind || 1,
+      calendarSyncSettingsRef.current.syncDaysAhead || 30
+    );
+    const upsert = upsertCalendarEventsIntoTasks(
+      tasksRef.current,
+      events,
+      targetBoardId || resolveTeamsBoardId(boardsRef.current)
+    );
+    if (upsert.createdCount > 0 || upsert.updatedCount > 0) {
+      updateTasks(upsert.nextTasks);
+      if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+        upsert.changedTasks.forEach((t) => syncSingleTaskToCloud(currentUserRef.current!, t));
+      }
+    }
+    const summaryText = `${upsert.createdCount} creadas · ${upsert.updatedCount} actualizadas`;
+    handleCalendarSyncSettingsChange({
+      ...calendarSyncSettingsRef.current,
+      lastManualSyncAt: new Date().toISOString(),
+      lastSyncSummary: summaryText,
+    });
+    setCalendarSyncFeedback({
+      message: `Archivo "${fileName}" procesado: ${summaryText}.`,
+      isError: false,
+    });
+  };
+
+  // Strict Opt-In Daily 08:30 AM Auto-Sync Scheduler (zero constant API polling)
+  useEffect(() => {
+    const evaluateDailyCalendarSchedule = () => {
+      const cfg = calendarSyncSettingsRef.current;
+      if (!cfg.masterEnabled) return;
+      if (!cfg.google.enabled && !cfg.ics.enabled) return;
+
+      const todayKey = getLocalDateKey();
+      if (cfg.lastAutoSyncDate === todayKey) return;
+      if (!isPastDailyScheduleTime(cfg.dailyAutoSyncTime || '08:30')) return;
+
+      handleRunCalendarSync('auto', cfg);
+    };
+
+    const startupTimer = setTimeout(evaluateDailyCalendarSchedule, 3000);
+    const interval = setInterval(evaluateDailyCalendarSchedule, 30000);
+
+    return () => {
+      clearTimeout(startupTimer);
+      clearInterval(interval);
+    };
+  }, []);
+
   const handleExtendTaskTime = (
     taskId: string,
     minutesToAdd: number,
@@ -814,7 +1271,61 @@ export default function App() {
     }
   };
 
-  // Register Android OS notification action buttons (+15m, +1h, +1d) & tap-to-open listener
+  const unwrapQuadrantSummaryInApp = (
+    notifIdToRemove: string | null,
+    quadrant: 1 | 2,
+    taskIds: string[]
+  ) => {
+    const now = Date.now();
+    const activeById = new Map(
+      tasksRef.current.filter((t) => t && t.status !== 'done').map((t) => [t.id, t])
+    );
+    let targetTasks = taskIds
+      .map((id) => activeById.get(id))
+      .filter((t): t is TaskItem => Boolean(t));
+
+    if (targetTasks.length === 0) {
+      const summaries = buildQuadrantSummaries(
+        tasksRef.current,
+        quadrantConfigRef.current,
+        now
+      );
+      targetTasks = (quadrant === 1 ? summaries.q1?.tasks : summaries.q2?.tasks) || [];
+    }
+
+    const individualNotifs: InAppNotification[] = targetTasks.map((task, idx) => {
+      const endMs = new Date(task.endDate).getTime();
+      const isOverdue = !isNaN(endMs) && now >= endMs;
+      const endDateObj = new Date(task.endDate);
+      const formattedEnd = isNaN(endMs)
+        ? task.endDate
+        : `${endDateObj.toLocaleDateString([], {
+            day: '2-digit',
+            month: 'short',
+          })} ${endDateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+      const prefix = quadrant === 1 ? '🔥 Q1' : '⚡ Q2';
+      return {
+        id: `unwrap-q${quadrant}-${task.id}-${now}-${idx}`,
+        title: `${prefix} · ${task.title}`,
+        body: isOverdue
+          ? `🚨 Vencida (${formattedEnd})`
+          : `⏰ Vence: ${formattedEnd}`,
+        type: isOverdue ? 'overdue' : quadrant === 1 ? 'warning' : 'info',
+        timestamp: new Date(now).toISOString(),
+        taskId: task.id,
+      };
+    });
+
+    setInAppNotifications((prev) => {
+      const filtered = prev.filter((n) => {
+        if (notifIdToRemove) return n.id !== notifIdToRemove;
+        return n.quadrant !== quadrant;
+      });
+      return [...individualNotifs, ...filtered];
+    });
+  };
+
+  // Register Android OS notification action buttons (+15m, +1h, +1d), summary unwrap & tap-to-open listener
   useEffect(() => {
     const cleanup = registerNotificationActionListener({
       onExtendTaskTime: (taskId, minutesToAdd) => {
@@ -826,6 +1337,37 @@ export default function App() {
           setSelectedTask(found);
           setIsTaskModalOpen(true);
         }
+      },
+      getTasks: () => tasksRef.current,
+      getQuadrantConfig: () => quadrantConfigRef.current,
+      onListQuadrantSummary: (quadrant, taskIds) => {
+        setInAppNotifications((prev) => {
+          if (prev.some((n) => n.quadrant === quadrant)) return prev;
+          const nowMs = Date.now();
+          const summaries = buildQuadrantSummaries(
+            tasksRef.current,
+            quadrantConfigRef.current,
+            nowMs
+          );
+          const target = quadrant === 1 ? summaries.q1 : summaries.q2;
+          if (!target) return prev;
+          return [
+            {
+              id: `os-briefing-q${quadrant}-${nowMs}`,
+              title: target.title,
+              body: target.largeBody,
+              type: quadrant === 1 ? 'warning' : 'info',
+              timestamp: new Date(nowMs).toISOString(),
+              quadrant,
+              taskIds: taskIds.length > 0 ? taskIds : target.taskIds,
+            },
+            ...prev,
+          ];
+        });
+        setIsNotificationsModalOpen(true);
+      },
+      onUnwrapQuadrantSummary: (quadrant, taskIds) => {
+        unwrapQuadrantSummaryInApp(null, quadrant, taskIds);
       },
     });
     return cleanup;
@@ -1427,9 +1969,13 @@ export default function App() {
       createdAt: new Date().toISOString(),
     };
     const updated = [...boards, newBoard];
+    boardsRef.current = updated;
     setBoards(updated);
     saveBoards(updated);
     setCurrentBoardId(newBoard.id);
+    if (currentUser && realtimeSyncEnabled) {
+      syncSettingsToCloud(currentUser, { boards: updated });
+    }
   };
 
   const handleUpdateBoard = (boardId: string, name: string, description: string, color: string, includeInMaster: boolean = true) => {
@@ -1438,8 +1984,12 @@ export default function App() {
     const updated = boards.map((b) =>
       b.id === boardId ? { ...b, name: trimmed, description: description.trim(), color, includeInMaster } : b
     );
+    boardsRef.current = updated;
     setBoards(updated);
     saveBoards(updated);
+    if (currentUser && realtimeSyncEnabled) {
+      syncSettingsToCloud(currentUser, { boards: updated });
+    }
   };
 
   const handleDeleteBoard = (boardId: string) => {
@@ -1451,8 +2001,20 @@ export default function App() {
       isDestructive: true,
       onConfirm: () => {
         const updated = boards.filter((b) => b.id !== boardId);
+        boardsRef.current = updated;
         setBoards(updated);
         saveBoards(updated);
+        const removedTasks = tasks.filter((t) => t.boardId === boardId);
+        if (removedTasks.length > 0) {
+          const remainingTasks = tasks.filter((t) => t.boardId !== boardId);
+          updateTasks(remainingTasks);
+          if (currentUser && realtimeSyncEnabled) {
+            removedTasks.forEach((rt) => deleteSingleTaskFromCloud(currentUser, rt.id));
+          }
+        }
+        if (currentUser && realtimeSyncEnabled) {
+          syncSettingsToCloud(currentUser, { boards: updated });
+        }
         if (currentBoardId === boardId && updated.length > 0) {
           setCurrentBoardId(updated[0].id);
         }
@@ -1542,12 +2104,18 @@ export default function App() {
       }));
 
       const updatedBoards = [...boards, newBoard];
+      boardsRef.current = updatedBoards;
       setBoards(updatedBoards);
       saveBoards(updatedBoards);
 
       const finalTasks = [...tasks, ...importedTasks];
       updateTasks(finalTasks);
       setCurrentBoardId(newBoardId);
+
+      if (currentUser && realtimeSyncEnabled) {
+        syncSettingsToCloud(currentUser, { boards: updatedBoards });
+        importedTasks.forEach((it) => syncSingleTaskToCloud(currentUser, it));
+      }
 
       setConfirmModal({
         isOpen: true,
@@ -1570,12 +2138,18 @@ export default function App() {
     const updated = [...types, newType];
     setTypes(updated);
     saveCustomTypes(updated);
+    if (currentUser && realtimeSyncEnabled) {
+      syncSettingsToCloud(currentUser, { customTypes: updated });
+    }
   };
 
   const handleDeleteType = (typeId: string) => {
     const updated = types.filter((t) => t.id !== typeId);
     setTypes(updated);
     saveCustomTypes(updated);
+    if (currentUser && realtimeSyncEnabled) {
+      syncSettingsToCloud(currentUser, { customTypes: updated });
+    }
   };
 
   // Priorities Management
@@ -1590,12 +2164,18 @@ export default function App() {
     const updated = [...priorities, newPriority];
     setPriorities(updated);
     saveCustomPriorities(updated);
+    if (currentUser && realtimeSyncEnabled) {
+      syncSettingsToCloud(currentUser, { customPriorities: updated });
+    }
   };
 
   const handleDeletePriority = (priorityId: string) => {
     const updated = priorities.filter((p) => p.id !== priorityId);
     setPriorities(updated);
     saveCustomPriorities(updated);
+    if (currentUser && realtimeSyncEnabled) {
+      syncSettingsToCloud(currentUser, { customPriorities: updated });
+    }
   };
 
   // Tags Management
@@ -1608,12 +2188,18 @@ export default function App() {
     const updated = [...tags, newTag];
     setTags(updated);
     saveTags(updated);
+    if (currentUser && realtimeSyncEnabled) {
+      syncSettingsToCloud(currentUser, { tags: updated });
+    }
   };
 
   const handleDeleteTag = (tagId: string) => {
     const updated = tags.filter((t) => t.id !== tagId);
     setTags(updated);
     saveTags(updated);
+    if (currentUser && realtimeSyncEnabled) {
+      syncSettingsToCloud(currentUser, { tags: updated });
+    }
   };
 
   const handleRequestNotifications = async () => {
@@ -1656,6 +2242,9 @@ export default function App() {
       : [...acceptedCollisions, pairKey];
     setAcceptedCollisions(updated);
     saveAcceptedCollisions(updated);
+    if (currentUser && realtimeSyncEnabled) {
+      syncSettingsToCloud(currentUser, { acceptedCollisions: updated });
+    }
   };
 
   // Biometrics Lock Screen
@@ -1757,6 +2346,7 @@ export default function App() {
           setSettingsInitialTab((tab as any) || 'boards');
           setIsSettingsOpen(true);
         }}
+        calendarSyncMasterEnabled={calendarSyncSettings.masterEnabled}
         onOpenUpdates={() => setIsUpdateModalOpen(true)}
         onOpenGlobalDashboard={() => setViewMode('global')}
         isGlobalDashboardActive={viewMode === 'global'}
@@ -1822,6 +2412,150 @@ export default function App() {
             </div>
           </div>
         )}
+
+        {/* Teams Board Calendar Sync / Settings Shortcut Bar */}
+        {(() => {
+          const isTeamsBoard =
+            !isMasterBoard &&
+            (currentBoard.id === 'board-teams' || currentBoard.name.trim().toLowerCase() === 'teams');
+          if (!isTeamsBoard) return null;
+
+          const hasActiveCalendarConnector =
+            calendarSyncSettings.masterEnabled &&
+            (calendarSyncSettings.google.enabled || calendarSyncSettings.ics.enabled);
+
+          if (!hasActiveCalendarConnector) {
+            return (
+              <div className="bg-white/90 border border-slate-200 rounded-2xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="p-2 bg-slate-100 text-slate-600 rounded-xl shrink-0">
+                    <RefreshCw className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="font-bold text-slate-900">
+                      Sincronización con otras cuentas desactivada
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Activa Google Calendar o calendarios .ics (Outlook / Teams) desde tu perfil para importar eventos.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <label className="min-h-[40px] px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Importar .ics</span>
+                    <input
+                      type="file"
+                      accept=".ics,text/calendar"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        const reader = new FileReader();
+                        reader.onload = (ev) => {
+                          const content = String(ev.target?.result || '');
+                          if (content) handleRequestIcsFileImport(content, file.name);
+                        };
+                        reader.readAsText(file);
+                        e.target.value = '';
+                      }}
+                      className="hidden"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettingsInitialTab('accounts');
+                      setIsSettingsOpen(true);
+                    }}
+                    className="min-h-[40px] px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                  >
+                    <Settings className="w-3.5 h-3.5" />
+                    <span>Ir a Ajustes</span>
+                  </button>
+                </div>
+              </div>
+            );
+          }
+
+          const enabledNames = [
+            calendarSyncSettings.ics.enabled ? 'Calendarios .ics' : null,
+            calendarSyncSettings.google.enabled ? 'Google Calendar' : null,
+          ]
+            .filter(Boolean)
+            .join(' · ');
+
+          return (
+            <div className="bg-white/95 border border-indigo-200 rounded-2xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-bold text-slate-900">
+                    Calendarios conectados: {enabledNames}
+                  </span>
+                  <span className="text-[11px] text-slate-500 tabular-nums">
+                    · Auto 08:30 AM
+                    {calendarSyncSettings.lastManualSyncAt
+                      ? ` · Última: ${new Date(calendarSyncSettings.lastManualSyncAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}`
+                      : ''}
+                  </span>
+                </div>
+                {calendarSyncFeedback?.message && (
+                  <p
+                    className={`text-[11px] font-semibold ${
+                      calendarSyncFeedback.isError ? 'text-rose-700' : 'text-emerald-700'
+                    }`}
+                  >
+                    {calendarSyncFeedback.message}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <label className="min-h-[40px] px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Importar .ics</span>
+                  <input
+                    type="file"
+                    accept=".ics,text/calendar"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      const reader = new FileReader();
+                      reader.onload = (ev) => {
+                        const content = String(ev.target?.result || '');
+                        if (content) handleRequestIcsFileImport(content, file.name);
+                      };
+                      reader.readAsText(file);
+                      e.target.value = '';
+                    }}
+                    className="hidden"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsInitialTab('accounts');
+                    setIsSettingsOpen(true);
+                  }}
+                  className="min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
+                >
+                  Configurar
+                </button>
+                <button
+                  type="button"
+                  disabled={isCalendarSyncing}
+                  onClick={() => handleRunCalendarSync('manual')}
+                  className="min-h-[40px] px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isCalendarSyncing ? 'animate-spin' : ''}`} />
+                  <span>{isCalendarSyncing ? 'Sincronizando...' : 'Sincronizar calendarios'}</span>
+                </button>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Navigation & Controls Bar */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
@@ -2300,6 +3034,9 @@ export default function App() {
         onThemeChange={(newTheme) => {
           setTheme(newTheme);
           saveTheme(newTheme);
+          if (currentUser && realtimeSyncEnabled) {
+            syncSettingsToCloud(currentUser, { theme: newTheme });
+          }
         }}
         currentUser={currentUser}
         isKingsHubDelegated={isKingsHubDelegated}
@@ -2321,6 +3058,14 @@ export default function App() {
         onBgToneChange={handleBgToneChange}
         planningPeriod={planningPeriod}
         onPlanningPeriodChange={handlePlanningPeriodChange}
+        calendarSyncSettings={calendarSyncSettings}
+        onCalendarSyncSettingsChange={handleCalendarSyncSettingsChange}
+        onRunManualCalendarSync={(override) => handleRunCalendarSync('manual', override)}
+        isCalendarSyncing={isCalendarSyncing}
+        calendarSyncFeedback={calendarSyncFeedback}
+        onImportLocalIcsFile={handleImportLocalIcsFile}
+        onRequestIcsUrlImport={handleRequestIcsUrlImport}
+        onRequestIcsFileImport={handleRequestIcsFileImport}
         initialTab={settingsInitialTab}
       />
 
@@ -2344,6 +3089,9 @@ export default function App() {
         tasks={tasks}
         quadrantConfig={quadrantConfig}
         onAddInAppNotification={(notif) => setInAppNotifications((prev) => [notif, ...prev])}
+        onUnwrapSummaryNotification={(notifId, quadrant, taskIds) =>
+          unwrapQuadrantSummaryInApp(notifId, quadrant, taskIds)
+        }
       />
 
       {/* Semáforo Filter Modal */}
@@ -2388,8 +3136,12 @@ export default function App() {
         config={quadrantConfig}
         onClose={() => setIsQuadrantSettingsModalOpen(false)}
         onSave={(newCfg) => {
+          quadrantConfigRef.current = newCfg;
           setQuadrantConfig(newCfg);
           saveQuadrantConfig(newCfg);
+          if (currentUser && realtimeSyncEnabled) {
+            syncSettingsToCloud(currentUser, { quadrantConfig: newCfg });
+          }
         }}
       />
 
@@ -2420,6 +3172,14 @@ export default function App() {
             handleTaskStatusChange(taskId, 'done', undefined, completedAtIso, outcome, recurrenceAction);
           }
         }}
+      />
+      {/* Guided ICS Import Confirmation Modal (Board + Merge vs Overwrite) */}
+      <IcsImportConfirmModal
+        pending={pendingIcsImport}
+        boards={boards}
+        allTasks={tasks}
+        onCancel={() => setPendingIcsImport(null)}
+        onConfirm={handleConfirmIcsImport}
       />
     </div>
   );

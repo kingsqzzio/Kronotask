@@ -14,6 +14,16 @@ const config: CapacitorConfig = {
       '*.googleusercontent.com',
     ],
   },
+  plugins: {
+    LocalNotifications: {
+      smallIcon: 'ic_stat_kronotask',
+      iconColor: '#2563eb',
+    },
+    GoogleAuth: {
+      scopes: ['profile', 'email'],
+      forceCodeForRefreshToken: false,
+    },
+  },
 };
 
 export default config;

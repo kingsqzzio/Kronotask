@@ -15,6 +15,7 @@ import {
   CloudDownload,
   History,
   Zap,
+  RefreshCw,
 } from 'lucide-react';
 
 interface HeaderProps {
@@ -24,7 +25,8 @@ interface HeaderProps {
   onLogout: () => void;
   isLoggingIn: boolean;
   onOpenReports: () => void;
-  onOpenSettings: (tab?: 'boards' | 'transfer' | 'semaforo' | 'biometria' | 'types' | 'priorities' | 'tags' | 'theme') => void;
+  onOpenSettings: (tab?: 'boards' | 'accounts' | 'transfer' | 'planning' | 'types' | 'priorities' | 'tags' | 'theme') => void;
+  calendarSyncMasterEnabled?: boolean;
   onOpenUpdates?: () => void;
   onOpenGlobalDashboard: () => void;
   isGlobalDashboardActive: boolean;
@@ -52,6 +54,7 @@ export const Header: React.FC<HeaderProps> = ({
   isLoggingIn,
   onOpenReports,
   onOpenSettings,
+  calendarSyncMasterEnabled = false,
   onOpenUpdates,
   onOpenGlobalDashboard,
   isGlobalDashboardActive,
@@ -339,6 +342,33 @@ export const Header: React.FC<HeaderProps> = ({
                 )}
 
                 <div className="border-t border-slate-100 my-2" />
+
+                {/* Sincronización con otras cuentas (Google, Teams/Outlook, ICS) */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsProfileMenuOpen(false);
+                    onOpenSettings('accounts');
+                  }}
+                  className="w-full flex items-center justify-between p-2.5 rounded-xl hover:bg-slate-50 transition-colors text-left cursor-pointer group mb-1"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="p-2 rounded-lg bg-indigo-50 text-indigo-600 group-hover:bg-indigo-100 shrink-0">
+                      <RefreshCw className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-slate-800 truncate">
+                        Sincronización con otras cuentas
+                      </p>
+                      <p className="text-[10px] text-slate-500 truncate">
+                        {calendarSyncMasterEnabled
+                          ? 'Activa · Google / Teams · 08:30 AM'
+                          : 'Apagada · Activar Google o Teams'}
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-400 -rotate-90 shrink-0" />
+                </button>
 
                 {/* Ajustes Button inside Profile menu */}
                 <button

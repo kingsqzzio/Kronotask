@@ -16,6 +16,8 @@ export interface InAppNotification {
   type: 'reminder' | 'warning' | 'overdue' | 'success' | 'info';
   timestamp: string;
   taskId?: string;
+  quadrant?: 1 | 2;
+  taskIds?: string[];
 }
 
 interface DeviceAudioState {
@@ -143,6 +145,7 @@ let isChannelCreated = false;
 const ALERT_CHANNEL_ID = 'kronotask_alerts_v2';
 const SILENT_CHANNEL_ID = 'kronotask_alerts_silent';
 export const TASK_TIME_ACTION_TYPE_ID = 'CHRONOTASK_TASK_TIME_ACTIONS';
+export const QUADRANT_SUMMARY_ACTION_TYPE_ID = 'CHRONOTASK_SUMMARY_ACTIONS';
 
 let areActionTypesRegistered = false;
 
@@ -157,6 +160,12 @@ async function ensureActionTypesRegistered() {
             { id: 'extend_15m', title: '+15 min', foreground: false },
             { id: 'extend_1h', title: '+1 hora', foreground: false },
             { id: 'extend_1d', title: '+1 día', foreground: false },
+          ],
+        },
+        {
+          id: QUADRANT_SUMMARY_ACTION_TYPE_ID,
+          actions: [
+            { id: 'unwrap_quadrant', title: 'Separar alertas', foreground: false },
           ],
         },
       ],
@@ -223,6 +232,10 @@ export interface PushNotificationOptions extends NotificationOptions {
   largeBody?: string;
   summaryText?: string;
   taskId?: string;
+  actionTypeId?: string;
+  extra?: Record<string, any>;
+  notificationId?: number;
+  iconColor?: string;
 }
 
 export async function sendPushNotification(title: string, options?: PushNotificationOptions) {
@@ -235,20 +248,28 @@ export async function sendPushNotification(title: string, options?: PushNotifica
         audioState.isInCall || audioState.ringerMode === 'silent' || audioState.isDndActive;
 
       notificationIdTracker = (notificationIdTracker + 1) % 999999;
+      const notifId =
+        typeof options?.notificationId === 'number'
+          ? options.notificationId
+          : Math.floor(Date.now() % 100000) + notificationIdTracker;
+      const resolvedActionType =
+        options?.actionTypeId || (options?.taskId ? TASK_TIME_ACTION_TYPE_ID : undefined);
+      const resolvedExtra =
+        options?.extra || (options?.taskId ? { taskId: options.taskId } : undefined);
+
       await LocalNotifications.schedule({
         notifications: [
           {
-            id: Math.floor(Date.now() % 100000) + notificationIdTracker,
+            id: notifId,
             title,
             body: options?.body || '',
             largeBody: options?.largeBody,
             summaryText: options?.summaryText,
             channelId: useSilentChannel ? SILENT_CHANNEL_ID : ALERT_CHANNEL_ID,
-            smallIcon: 'ic_launcher',
-            largeIcon: 'ic_launcher',
-            iconColor: '#2563eb',
-            actionTypeId: options?.taskId ? TASK_TIME_ACTION_TYPE_ID : undefined,
-            extra: options?.taskId ? { taskId: options.taskId } : undefined,
+            smallIcon: 'ic_stat_kronotask',
+            iconColor: options?.iconColor || '#2563eb',
+            actionTypeId: resolvedActionType,
+            extra: resolvedExtra,
             schedule: { at: new Date(Date.now() + 150), allowWhileIdle: true },
           },
         ],
@@ -298,6 +319,10 @@ export function clearTaskNotificationCache(taskId: string) {
 export function registerNotificationActionListener(handlers: {
   onExtendTaskTime: (taskId: string, minutesToAdd: number) => void;
   onOpenTask?: (taskId: string) => void;
+  onListQuadrantSummary?: (quadrant: 1 | 2, taskIds: string[]) => void;
+  onUnwrapQuadrantSummary?: (quadrant: 1 | 2, taskIds: string[]) => void;
+  getTasks?: () => TaskItem[];
+  getQuadrantConfig?: () => QuadrantConfig;
 }): () => void {
   if (!Capacitor.isNativePlatform()) {
     return () => {};
@@ -311,12 +336,65 @@ export function registerNotificationActionListener(handlers: {
     try {
       const handle = await LocalNotifications.addListener(
         'localNotificationActionPerformed',
-        (event) => {
-          const extra = event.notification?.extra as { taskId?: string } | undefined;
+        async (event) => {
+          const extra = event.notification?.extra as
+            | {
+                taskId?: string;
+                briefingQuadrant?: 1 | 2;
+                taskIds?: string[];
+                briefingStage?: 'compiled' | 'listed';
+              }
+            | undefined;
+          const notifId = event.notification?.id;
+
+          if (extra?.briefingQuadrant === 1 || extra?.briefingQuadrant === 2) {
+            const quadrant = extra.briefingQuadrant;
+            const taskIds = Array.isArray(extra.taskIds) ? extra.taskIds : [];
+
+            if (typeof notifId === 'number') {
+              await LocalNotifications.removeDeliveredNotificationsById({ ids: [notifId] }).catch(() => {});
+            }
+
+            if (event.actionId === 'unwrap_quadrant' || extra.briefingStage === 'listed') {
+              if (handlers.getTasks) {
+                await unwrapQuadrantToOSNotifications(
+                  quadrant,
+                  taskIds,
+                  handlers.getTasks(),
+                  handlers.getQuadrantConfig ? handlers.getQuadrantConfig() : DEFAULT_QUADRANT_CONFIG
+                );
+              }
+              handlers.onUnwrapQuadrantSummary?.(quadrant, taskIds);
+            } else {
+              // First tap on compiled summary: expand into listed state & wait for 2nd tap or "Separar alertas"
+              const currentTasks = handlers.getTasks ? handlers.getTasks() : [];
+              const qConfig = handlers.getQuadrantConfig
+                ? handlers.getQuadrantConfig()
+                : DEFAULT_QUADRANT_CONFIG;
+              const summaries = buildQuadrantSummaries(currentTasks, qConfig, Date.now());
+              const targetSummary = quadrant === 1 ? summaries.q1 : summaries.q2;
+              if (targetSummary) {
+                await sendPushNotification(targetSummary.title, {
+                  notificationId: 900 + quadrant,
+                  body: `Lista desplegada (${targetSummary.tasks.length}). Toca otra vez para separar en alertas individuales.`,
+                  largeBody: targetSummary.largeBody,
+                  summaryText: `${targetSummary.summaryText} · Listado`,
+                  actionTypeId: QUADRANT_SUMMARY_ACTION_TYPE_ID,
+                  iconColor: quadrant === 1 ? '#dc2626' : '#d97706',
+                  extra: {
+                    briefingQuadrant: quadrant,
+                    taskIds: targetSummary.taskIds,
+                    briefingStage: 'listed',
+                  },
+                });
+              }
+              handlers.onListQuadrantSummary?.(quadrant, taskIds);
+            }
+            return;
+          }
+
           const taskId = extra?.taskId;
           if (!taskId) return;
-
-          const notifId = event.notification?.id;
 
           if (event.actionId === 'extend_15m') {
             handlers.onExtendTaskTime(taskId, 15);
@@ -411,24 +489,32 @@ function formatDueCompact(isoString: string, referenceMs: number): string {
   }
 }
 
-export interface QuadrantBriefing {
-  q1Tasks: TaskItem[];
-  q2Tasks: TaskItem[];
+export interface QuadrantSummaryPayload {
+  quadrant: 1 | 2;
+  tasks: TaskItem[];
+  taskIds: string[];
   title: string;
   shortBody: string;
   largeBody: string;
   summaryText: string;
 }
 
-/**
- * Builds the notification briefing showing Q1 tasks and ONLY a compact list of Q2 tasks,
- * both strictly ordered by due date (endDate ascending).
- */
-export function buildQuadrantBriefing(
+export interface QuadrantBriefing {
+  q1Tasks: TaskItem[];
+  q2Tasks: TaskItem[];
+  q1Summary: QuadrantSummaryPayload | null;
+  q2Summary: QuadrantSummaryPayload | null;
+  title: string;
+  shortBody: string;
+  largeBody: string;
+  summaryText: string;
+}
+
+export function buildQuadrantSummaries(
   tasks: TaskItem[],
   quadrantConfig: QuadrantConfig = DEFAULT_QUADRANT_CONFIG,
   referenceMs: number = Date.now()
-): QuadrantBriefing {
+): { q1: QuadrantSummaryPayload | null; q2: QuadrantSummaryPayload | null } {
   const activeTasks = tasks.filter((t) => t && t.status !== 'done');
 
   const q1RawTasks = activeTasks
@@ -441,6 +527,130 @@ export function buildQuadrantBriefing(
 
   const q1Tasks = getDistinctTasksCount(q1RawTasks).distinctTasks;
   const q2Tasks = getDistinctTasksCount(q2RawTasks).distinctTasks;
+
+  const q1: QuadrantSummaryPayload | null =
+    q1Tasks.length > 0
+      ? (() => {
+          const lines = q1Tasks.map((t) => {
+            const endMs = new Date(t.endDate).getTime();
+            const dueStr = formatDueCompact(t.endDate, referenceMs);
+            const overdueTag = !isNaN(endMs) && referenceMs >= endMs ? 'VENCIDA · ' : '';
+            return `• [${overdueTag}${dueStr}] ${t.title}`;
+          });
+          const firstDue = formatDueCompact(q1Tasks[0].endDate, referenceMs);
+          return {
+            quadrant: 1,
+            tasks: q1Tasks,
+            taskIds: q1Tasks.map((t) => t.id),
+            title: `🔥 Q1 Urgente · ${q1Tasks.length} tarea${q1Tasks.length === 1 ? '' : 's'}`,
+            shortBody: `${q1Tasks[0].title} (${firstDue})${
+              q1Tasks.length > 1 ? ` +${q1Tasks.length - 1} más` : ''
+            }`,
+            largeBody: `${lines.join('\n')}\n\nToca otra vez o pulsa "Separar alertas" para desagruparlas.`,
+            summaryText: `Q1 · ${q1Tasks.length} distinta${q1Tasks.length === 1 ? '' : 's'}`,
+          };
+        })()
+      : null;
+
+  const q2: QuadrantSummaryPayload | null =
+    q2Tasks.length > 0
+      ? (() => {
+          const lines = q2Tasks.map(
+            (t) => `• ${formatDueCompact(t.endDate, referenceMs)} · ${t.title}`
+          );
+          const firstDue = formatDueCompact(q2Tasks[0].endDate, referenceMs);
+          return {
+            quadrant: 2,
+            tasks: q2Tasks,
+            taskIds: q2Tasks.map((t) => t.id),
+            title: `⚡ Q2 Esta Semana · ${q2Tasks.length} tarea${q2Tasks.length === 1 ? '' : 's'}`,
+            shortBody: `${q2Tasks[0].title} (${firstDue})${
+              q2Tasks.length > 1 ? ` +${q2Tasks.length - 1} más` : ''
+            }`,
+            largeBody: `${lines.join('\n')}\n\nToca otra vez o pulsa "Separar alertas" para desagruparlas.`,
+            summaryText: `Q2 · ${q2Tasks.length} distinta${q2Tasks.length === 1 ? '' : 's'}`,
+          };
+        })()
+      : null;
+
+  return { q1, q2 };
+}
+
+/**
+ * Unwraps a Q1 or Q2 summary notification into individual actionable OS notifications
+ * (each with +15m, +1h, +1d buttons so the user can dismiss unwanted ones and act on kept ones).
+ */
+export async function unwrapQuadrantToOSNotifications(
+  quadrant: 1 | 2,
+  taskIds: string[],
+  allTasks: TaskItem[],
+  quadrantConfig: QuadrantConfig = DEFAULT_QUADRANT_CONFIG
+): Promise<TaskItem[]> {
+  const now = Date.now();
+  const activeById = new Map(
+    allTasks.filter((t) => t && t.status !== 'done').map((t) => [t.id, t])
+  );
+
+  let targetTasks = taskIds
+    .map((id) => activeById.get(id))
+    .filter((t): t is TaskItem => Boolean(t));
+
+  if (targetTasks.length === 0) {
+    const summaries = buildQuadrantSummaries(allTasks, quadrantConfig, now);
+    targetTasks = (quadrant === 1 ? summaries.q1?.tasks : summaries.q2?.tasks) || [];
+  }
+
+  if (targetTasks.length === 0) return [];
+
+  if (Capacitor.isNativePlatform()) {
+    try {
+      await setupAndroidNotificationChannel();
+      const audioState = await getNativeAudioState();
+      const useSilentChannel =
+        audioState.isInCall || audioState.ringerMode === 'silent' || audioState.isDndActive;
+
+      const baseId = 50000 + quadrant * 1000 + Math.floor((now / 1000) % 500);
+      const prefix = quadrant === 1 ? '🔥 Q1' : '⚡ Q2';
+      const iconColor = quadrant === 1 ? '#dc2626' : '#d97706';
+
+      const notificationsToSchedule = targetTasks.map((task, idx) => {
+        const dueStr = formatDueCompact(task.endDate, now);
+        const endMs = new Date(task.endDate).getTime();
+        const isOverdue = !isNaN(endMs) && now >= endMs;
+        return {
+          id: baseId + idx,
+          title: `${prefix} · ${task.title}`,
+          body: `${isOverdue ? '🚨 VENCIDA · ' : '⏰ Vence: '}${dueStr}`,
+          largeBody: buildTaskBody(task, isOverdue ? 'Fecha límite superada.' : `Vence: ${dueStr}`),
+          channelId: useSilentChannel ? SILENT_CHANNEL_ID : ALERT_CHANNEL_ID,
+          smallIcon: 'ic_stat_kronotask',
+          iconColor,
+          actionTypeId: TASK_TIME_ACTION_TYPE_ID,
+          extra: { taskId: task.id },
+          schedule: { at: new Date(now + 150 + idx * 60), allowWhileIdle: true },
+        };
+      });
+
+      await LocalNotifications.schedule({ notifications: notificationsToSchedule });
+    } catch (e) {
+      console.warn('Error unwrapping quadrant notifications on Android:', e);
+    }
+  }
+
+  return targetTasks;
+}
+
+/**
+ * Builds both separate Q1 / Q2 summary payloads plus combined preview text for the UI.
+ */
+export function buildQuadrantBriefing(
+  tasks: TaskItem[],
+  quadrantConfig: QuadrantConfig = DEFAULT_QUADRANT_CONFIG,
+  referenceMs: number = Date.now()
+): QuadrantBriefing {
+  const { q1, q2 } = buildQuadrantSummaries(tasks, quadrantConfig, referenceMs);
+  const q1Tasks = q1?.tasks || [];
+  const q2Tasks = q2?.tasks || [];
 
   const title =
     q1Tasks.length > 0 && q2Tasks.length > 0
@@ -495,6 +705,8 @@ export function buildQuadrantBriefing(
   return {
     q1Tasks,
     q2Tasks,
+    q1Summary: q1,
+    q2Summary: q2,
     title,
     shortBody,
     largeBody,
@@ -639,7 +851,7 @@ export function checkTaskRemindersAndSchedules(
 
     if (shouldFireToday) {
       const briefing = buildQuadrantBriefing(tasks, quadrantConfig, now);
-      if (briefing.q1Tasks.length > 0 || briefing.q2Tasks.length > 0) {
+      if (briefing.q1Summary || briefing.q2Summary) {
         notifiedEventsCache.add(periodicKey);
         try {
           localStorage.setItem(LAST_BRIEFING_DATE_KEY, todayDateStr);
@@ -647,17 +859,33 @@ export function checkTaskRemindersAndSchedules(
           // ignore
         }
 
-        sendPushNotification(briefing.title, {
-          body: briefing.shortBody,
-          largeBody: briefing.largeBody,
-          summaryText: briefing.summaryText,
-        });
-        onInAppNotification({
-          id: `periodic-briefing-${todayDateStr}-${now}`,
-          title: briefing.title,
-          body: briefing.largeBody,
-          type: briefing.q1Tasks.length > 0 ? 'warning' : 'info',
-          timestamp: new Date().toISOString(),
+        const summariesToSend = [briefing.q1Summary, briefing.q2Summary].filter(
+          (s): s is QuadrantSummaryPayload => Boolean(s)
+        );
+
+        summariesToSend.forEach((summary, idx) => {
+          sendPushNotification(summary.title, {
+            notificationId: 800 + summary.quadrant,
+            body: summary.shortBody,
+            largeBody: summary.largeBody,
+            summaryText: summary.summaryText,
+            actionTypeId: QUADRANT_SUMMARY_ACTION_TYPE_ID,
+            iconColor: summary.quadrant === 1 ? '#dc2626' : '#d97706',
+            extra: {
+              briefingQuadrant: summary.quadrant,
+              taskIds: summary.taskIds,
+              briefingStage: 'compiled',
+            },
+          });
+          onInAppNotification({
+            id: `periodic-briefing-q${summary.quadrant}-${todayDateStr}-${now}-${idx}`,
+            title: summary.title,
+            body: summary.largeBody,
+            type: summary.quadrant === 1 ? 'warning' : 'info',
+            timestamp: new Date().toISOString(),
+            quadrant: summary.quadrant,
+            taskIds: summary.taskIds,
+          });
         });
       }
     }
@@ -810,23 +1038,35 @@ export async function scheduleTaskOSNotifications(
     const now = Date.now();
     const briefingNotifications: any[] = [];
 
-    // 1. Schedule next 14 periodic Q1 + compact Q2 briefings at configured periodicity & time
+    // 1. Schedule next 14 periodic Q1 & Q2 separate summaries at configured periodicity & time
     const nextBriefingDates = getNextScheduledBriefingDates(scheduleConfig, now, 14);
     nextBriefingDates.forEach((fireDate, idx) => {
       const briefing = buildQuadrantBriefing(tasks, quadrantConfig, fireDate.getTime());
-      if (briefing.q1Tasks.length === 0 && briefing.q2Tasks.length === 0) return;
+      const summaries = [briefing.q1Summary, briefing.q2Summary].filter(
+        (s): s is QuadrantSummaryPayload => Boolean(s)
+      );
 
-      briefingNotifications.push({
-        id: 100 + idx,
-        title: briefing.title,
-        body: briefing.shortBody,
-        largeBody: briefing.largeBody,
-        summaryText: briefing.summaryText,
-        channelId: ALERT_CHANNEL_ID,
-        smallIcon: 'ic_launcher',
-        largeIcon: 'ic_launcher',
-        iconColor: '#2563eb',
-        schedule: { at: fireDate, allowWhileIdle: true },
+      summaries.forEach((summary) => {
+        briefingNotifications.push({
+          id: 100 + idx * 2 + (summary.quadrant - 1),
+          title: summary.title,
+          body: summary.shortBody,
+          largeBody: summary.largeBody,
+          summaryText: summary.summaryText,
+          channelId: ALERT_CHANNEL_ID,
+          smallIcon: 'ic_stat_kronotask',
+          iconColor: summary.quadrant === 1 ? '#dc2626' : '#d97706',
+          actionTypeId: QUADRANT_SUMMARY_ACTION_TYPE_ID,
+          extra: {
+            briefingQuadrant: summary.quadrant,
+            taskIds: summary.taskIds,
+            briefingStage: 'compiled',
+          },
+          schedule: {
+            at: new Date(fireDate.getTime() + (summary.quadrant === 2 ? 400 : 0)),
+            allowWhileIdle: true,
+          },
+        });
       });
     });
 
@@ -848,8 +1088,7 @@ export async function scheduleTaskOSNotifications(
               title: `▶️ ¡Hora de Iniciar!: ${task.title}`,
               body,
               channelId: ALERT_CHANNEL_ID,
-              smallIcon: 'ic_launcher',
-              largeIcon: 'ic_launcher',
+              smallIcon: 'ic_stat_kronotask',
               iconColor: '#2563eb',
               actionTypeId: TASK_TIME_ACTION_TYPE_ID,
               extra: { taskId: task.id },
@@ -868,8 +1107,7 @@ export async function scheduleTaskOSNotifications(
                   title: `🚀 Recordatorio (Faltan ${rem.offsetMinutes}m): ${task.title}`,
                   body,
                   channelId: ALERT_CHANNEL_ID,
-                  smallIcon: 'ic_launcher',
-                  largeIcon: 'ic_launcher',
+                  smallIcon: 'ic_stat_kronotask',
                   iconColor: '#2563eb',
                   actionTypeId: TASK_TIME_ACTION_TYPE_ID,
                   extra: { taskId: task.id },
@@ -887,8 +1125,7 @@ export async function scheduleTaskOSNotifications(
               title: `⚠️ Fecha Límite: ${task.title}`,
               body,
               channelId: ALERT_CHANNEL_ID,
-              smallIcon: 'ic_launcher',
-              largeIcon: 'ic_launcher',
+              smallIcon: 'ic_stat_kronotask',
               iconColor: '#2563eb',
               actionTypeId: TASK_TIME_ACTION_TYPE_ID,
               extra: { taskId: task.id },
@@ -907,8 +1144,7 @@ export async function scheduleTaskOSNotifications(
                   title: `⏰ Recordatorio Entrega (${rem.offsetMinutes}m): ${task.title}`,
                   body,
                   channelId: ALERT_CHANNEL_ID,
-                  smallIcon: 'ic_launcher',
-                  largeIcon: 'ic_launcher',
+                  smallIcon: 'ic_stat_kronotask',
                   iconColor: '#2563eb',
                   actionTypeId: TASK_TIME_ACTION_TYPE_ID,
                   extra: { taskId: task.id },

@@ -36,6 +36,8 @@ import {
   PlusCircle,
   StopCircle,
   Layers,
+  ExternalLink,
+  Video,
 } from 'lucide-react';
 
 const MICROTASK_HOURS_KEY = 'chronotask_microtask_hours';
@@ -505,6 +507,12 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       reminders,
       attachments,
       comments,
+      externalSource: task?.externalSource,
+      externalEventId: task?.externalEventId,
+      externalCalendarId: task?.externalCalendarId,
+      externalCalendarName: task?.externalCalendarName,
+      meetingUrl: task?.meetingUrl,
+      lastSyncedAt: task?.lastSyncedAt,
       createdAt: task ? task.createdAt : new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -1468,6 +1476,42 @@ export const TaskModal: React.FC<TaskModalProps> = ({
           <form onSubmit={handleSubmit} className="p-5 sm:p-6 max-h-[calc(80vh-120px)] overflow-y-auto space-y-4">
             {activeTab === 'details' && (
               <>
+                {/* External Calendar Sync Banner & Meeting Link */}
+                {(task?.externalSource || task?.meetingUrl) && (
+                  <div className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-xl flex items-center justify-between gap-3 flex-wrap">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Video className="w-4 h-4 text-indigo-600 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-indigo-950 truncate">
+                          Sincronizado desde{' '}
+                          {task.externalCalendarName ||
+                            (task.externalSource === 'microsoft'
+                              ? 'Microsoft Teams / Outlook'
+                              : task.externalSource === 'google'
+                              ? 'Google Calendar'
+                              : 'Calendario ICS')}
+                        </p>
+                        {task.lastSyncedAt && (
+                          <p className="text-[10px] text-indigo-700/80 tabular-nums">
+                            Actualizado: {new Date(task.lastSyncedAt).toLocaleString('es-ES')}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    {task.meetingUrl && /^https?:\/\//i.test(task.meetingUrl) && (
+                      <a
+                        href={task.meetingUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-colors"
+                      >
+                        <span>Unirse a reunión</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    )}
+                  </div>
+                )}
+
                 {/* Board Selector with Custom Modal Trigger */}
                 <div>
                   <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">

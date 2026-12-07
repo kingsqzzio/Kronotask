@@ -226,6 +226,21 @@ export const TaskCard: React.FC<TaskCardProps> = ({
           </span>
         ) : null}
 
+        {task.externalSource && (
+          <span
+            className="text-[9px] font-bold px-1 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/80 shrink-0"
+            title={`Sincronizado desde ${task.externalCalendarName || task.externalSource}`}
+          >
+            {task.externalSource === 'microsoft'
+              ? task.externalCalendarName?.toLowerCase().includes('teams')
+                ? 'Teams'
+                : 'Outlook'
+              : task.externalSource === 'google'
+              ? 'Google'
+              : 'ICS'}
+          </span>
+        )}
+
         {task.attachments.length > 0 && (
           <span className="flex items-center gap-0.5 text-slate-400 shrink-0" title="Archivos adjuntos">
             <Paperclip className="w-3 h-3" />

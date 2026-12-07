@@ -13,7 +13,10 @@ import {
   BackgroundTone,
   CloudBackupSnapshot,
   PlanningPeriodConfig,
+  CalendarSyncSettings,
+  DEFAULT_CALENDAR_SYNC_SETTINGS,
 } from '../types';
+import { AccountSyncSettingsTab } from './AccountSyncSettingsTab';
 import { LIGHT_THEMES } from '../services/storage';
 import { TIME_COLOR_LEGEND } from '../utils/timeColor';
 import { CustomDateTimePicker } from './CustomDateTimePicker';
@@ -105,7 +108,15 @@ interface SettingsModalProps {
   onBgToneChange?: (tone: BackgroundTone) => void;
   planningPeriod?: PlanningPeriodConfig;
   onPlanningPeriodChange?: (config: PlanningPeriodConfig) => void;
-  initialTab?: 'boards' | 'transfer' | 'planning' | 'types' | 'priorities' | 'tags' | 'theme';
+  calendarSyncSettings?: CalendarSyncSettings;
+  onCalendarSyncSettingsChange?: (settings: CalendarSyncSettings) => void;
+  onRunManualCalendarSync?: (overrideSettings?: CalendarSyncSettings) => Promise<void>;
+  isCalendarSyncing?: boolean;
+  calendarSyncFeedback?: { message: string; isError?: boolean } | null;
+  onImportLocalIcsFile?: (content: string, fileName: string, targetBoardId: string) => void;
+  onRequestIcsUrlImport?: (url: string, feedName?: string) => Promise<void>;
+  onRequestIcsFileImport?: (content: string, fileName: string) => void;
+  initialTab?: 'boards' | 'accounts' | 'transfer' | 'planning' | 'types' | 'priorities' | 'tags' | 'theme';
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -143,10 +154,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onBgToneChange,
   planningPeriod = { enabled: false, startDate: '', endDate: '', name: 'Plan Actual' },
   onPlanningPeriodChange,
+  calendarSyncSettings = DEFAULT_CALENDAR_SYNC_SETTINGS,
+  onCalendarSyncSettingsChange,
+  onRunManualCalendarSync,
+  isCalendarSyncing = false,
+  calendarSyncFeedback,
+  onImportLocalIcsFile,
+  onRequestIcsUrlImport,
+  onRequestIcsFileImport,
   initialTab,
 }) => {
   const [activeTab, setActiveTab] = useState<
-    'boards' | 'transfer' | 'planning' | 'types' | 'priorities' | 'tags' | 'theme'
+    'boards' | 'accounts' | 'transfer' | 'planning' | 'types' | 'priorities' | 'tags' | 'theme'
   >(initialTab || 'boards');
   const [isSectionMenuOpen, setIsSectionMenuOpen] = useState(false);
 
@@ -441,6 +460,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       bg: 'bg-blue-50',
     },
     {
+      id: 'accounts' as const,
+      label: 'Sincronización con otras cuentas',
+      description: 'Calendarios .ics (Outlook / Teams) y Google Calendar',
+      icon: RefreshCw,
+      color: 'text-indigo-600',
+      bg: 'bg-indigo-50',
+      badge: calendarSyncSettings?.masterEnabled ? 'Activa' : undefined,
+    },
+    {
       id: 'planning' as const,
       label: 'Planificación Actual',
       description: 'Fechas de inicio y fin del plan activo y arrastre de tareas',
@@ -651,6 +679,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {/* Tab Content */}
         <div className="p-4 sm:p-6 overflow-y-auto flex-1">
+          {/* TAB: ACCOUNT SYNC (GOOGLE CALENDAR, MICROSOFT TEAMS/OUTLOOK, ICS) */}
+          {activeTab === 'accounts' && (
+            <AccountSyncSettingsTab
+              boards={boards}
+              currentUser={currentUser}
+              settings={calendarSyncSettings}
+              onChange={(next) => onCalendarSyncSettingsChange?.(next)}
+              onRunManualSync={async (override) => {
+                if (onRunManualCalendarSync) {
+                  await onRunManualCalendarSync(override);
+                }
+              }}
+              isSyncing={isCalendarSyncing}
+              syncFeedback={calendarSyncFeedback}
+              onImportLocalIcsFile={(content, fileName, targetBoardId) =>
+                onImportLocalIcsFile?.(content, fileName, targetBoardId)
+              }
+              onRequestIcsUrlImport={onRequestIcsUrlImport}
+              onRequestIcsFileImport={onRequestIcsFileImport}
+            />
+          )}
+
           {/* TAB: EXPORT / IMPORT BASE64 AND CLOUD SYNC */}
           {activeTab === 'transfer' && (
             <div className="space-y-4">

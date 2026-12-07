@@ -13,6 +13,21 @@ jobs:
     steps:
       - name: Clonar código
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Calcular versión monotónica
+        run: |
+          COMMIT_COUNT=$(git rev-list --count HEAD)
+          RUN_NUM=${{ github.run_number }}
+          if [ "$COMMIT_COUNT" -gt "$RUN_NUM" ]; then
+            VER_CODE="$COMMIT_COUNT"
+          else
+            VER_CODE="$RUN_NUM"
+          fi
+          echo "VER_CODE=${VER_CODE}" >> $GITHUB_ENV
+          echo "VER_NAME=1.0.${VER_CODE}" >> $GITHUB_ENV
+          echo "Versión calculada: 1.0.${VER_CODE} (build ${VER_CODE})"
 
       - name: Configurar Java 21
         uses: actions/setup-java@v4
@@ -28,12 +43,13 @@ jobs:
       - name: Instalar dependencias
         run: npm install --legacy-peer-deps
 
-      # Se inyecta el número de ejecución como versión de la app
+      # Se inyecta versión monotónica compartida
       - name: Compilar frontend web (Vite)
         env:
           VITE_BASE_PATH: /
-          VITE_APP_VERSION: 1.0.${{ github.run_number }}
-          VITE_APP_VERSION_CODE: ${{ github.run_number }}
+          VITE_APP_VERSION: ${{ env.VER_NAME }}
+          VITE_APP_VERSION_CODE: ${{ env.VER_CODE }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
         run: npm run build
 
       - name: Sincronizar Capacitor con Android
@@ -54,11 +70,11 @@ jobs:
       - name: Compilar APK Firmado
         run: |
           cd android
-          ./gradlew assembleRelease -PversionCode=${{ github.run_number }} -PversionName=1.0.${{ github.run_number }} -PreleaseKeyAlias=kronotask -PreleaseKeyPassword=kronotask -PreleaseStorePassword=kronotask --stacktrace
+          ./gradlew assembleRelease -PversionCode=${{ env.VER_CODE }} -PversionName=${{ env.VER_NAME }} -PGITHUB_REPO=${{ github.repository }} -PreleaseKeyAlias=kronotask -PreleaseKeyPassword=kronotask -PreleaseStorePassword=kronotask --stacktrace
 
       - name: Renombrar y preparar APK
         run: |
-          cp android/app/build/outputs/apk/release/app-release.apk android/app/build/outputs/apk/release/KronoTask-v1.0.${{ github.run_number }}.apk
+          cp android/app/build/outputs/apk/release/app-release.apk android/app/build/outputs/apk/release/KronoTask-v${{ env.VER_NAME }}.apk
 
       # Extraer las novedades y cambios reales a partir de los commits
       - name: Generar notas de novedades (Changelog)
@@ -77,16 +93,16 @@ jobs:
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: "KronoTask v1.0.${{ github.run_number }}"
+          tag_name: v${{ env.VER_NAME }}
+          name: "KronoTask v${{ env.VER_NAME }}"
           body: |
-            versionName: 1.0.${{ github.run_number }} | versionCode: ${{ github.run_number }}
+            versionName: ${{ env.VER_NAME }} | versionCode: ${{ env.VER_CODE }}
 
             ${{ steps.changelog.outputs.CHANGELOG }}
           draft: false
           prerelease: false
           files: |
             android/app/build/outputs/apk/release/app-release.apk
-            android/app/build/outputs/apk/release/KronoTask-v1.0.${{ github.run_number }}.apk
+            android/app/build/outputs/apk/release/KronoTask-v${{ env.VER_NAME }}.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

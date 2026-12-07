@@ -140,7 +140,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ isOpen, onClose 
               <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
                 Versión instalada
               </span>
-              <span className="text-sm font-black text-slate-800">
+              <span className="text-sm font-black text-slate-800 tabular-nums">
                 v{releaseInfo?.currentVersion || APP_CURRENT_VERSION}
                 {releaseInfo?.currentVersionCode ? ` (build ${releaseInfo.currentVersionCode})` : ''}
               </span>
@@ -177,14 +177,14 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ isOpen, onClose 
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-blue-600 text-white inline-block mb-1">
                         ¡Nueva versión disponible!
                       </span>
-                      <h4 className="text-base font-black text-slate-900">
+                      <h4 className="text-base font-black text-slate-900 tabular-nums">
                         KronoTask v{releaseInfo.latestVersion}
+                        {releaseInfo.latestVersionCode ? ` · build ${releaseInfo.latestVersionCode}` : ''}
                       </h4>
-                      {releaseInfo.apkSizeMb && (
-                        <p className="text-[11px] text-slate-500 font-medium">
-                          Tamaño: {releaseInfo.apkSizeMb} MB
-                        </p>
-                      )}
+                      <p className="text-[11px] text-slate-500 font-medium tabular-nums">
+                        Origen: {releaseInfo.source === 'github' ? 'GitHub Releases' : 'Kings Hub (respaldo)'}
+                        {releaseInfo.apkSizeMb ? ` · ${releaseInfo.apkSizeMb} MB` : ''}
+                      </p>
                     </div>
                     <div className="w-10 h-10 rounded-xl bg-blue-100 text-blue-600 flex items-center justify-center">
                       <ArrowUpCircle className="w-6 h-6" />
@@ -286,8 +286,9 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ isOpen, onClose 
                     <h4 className="text-sm font-black text-emerald-950">
                       Tienes instalada la versión más reciente
                     </h4>
-                    <p className="text-xs text-emerald-700 mt-1 font-medium">
-                      KronoTask v{releaseInfo.currentVersion} está completamente al día.
+                    <p className="text-xs text-emerald-700 mt-1 font-medium tabular-nums">
+                      KronoTask v{releaseInfo.currentVersion} está al día · Origen:{' '}
+                      {releaseInfo.source === 'github' ? 'GitHub Releases' : 'Kings Hub (respaldo)'}.
                     </p>
                   </div>
                 </div>

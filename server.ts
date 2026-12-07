@@ -3,6 +3,7 @@ import type { Request, Response, NextFunction } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { registerCalendarRoutes } from './server/calendarRoutes';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -45,7 +46,7 @@ function kingsAuthMiddleware(req: Request, _res: Response, next: NextFunction) {
 async function startServer() {
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json());
+  app.use(express.json({ limit: '1mb' }));
   app.use(kingsAuthMiddleware);
 
   const handleAuthVerify = (req: Request, res: Response) => {
@@ -83,6 +84,9 @@ async function startServer() {
   app.get(`${BASE_PATH}/api/me`, handleAuthVerify);
   app.get('/api/health', handleHealth);
   app.get(`${BASE_PATH}/api/health`, handleHealth);
+
+  // Calendar Integration Routes (Safe external .ics / webcal proxy)
+  registerCalendarRoutes(app);
 
   const distPath = path.resolve(__dirname, 'dist');
   const distIndexPath = path.join(distPath, 'index.html');

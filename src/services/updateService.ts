@@ -5,10 +5,12 @@ export interface AppVersionInfo {
   versionCode: number;
   versionName: string;
   updateUrl?: string;
+  githubRepo?: string;
 }
 
 export interface NativeUpdateCheckResult {
   hasUpdate: boolean;
+  source?: 'github' | 'kingshub';
   currentVersionCode: number;
   currentVersionName: string;
   latestVersionCode?: number;
@@ -16,11 +18,17 @@ export interface NativeUpdateCheckResult {
   apkUrl?: string;
   releaseNotes?: string;
   sizeBytes?: number;
+  publishedAt?: string;
+  releaseName?: string;
 }
 
 export interface AppUpdaterPluginInterface {
   getAppVersionInfo(): Promise<AppVersionInfo>;
-  checkForUpdates(options?: { url?: string; idToken?: string }): Promise<NativeUpdateCheckResult>;
+  checkForUpdates(options?: {
+    url?: string;
+    githubRepo?: string;
+    idToken?: string;
+  }): Promise<NativeUpdateCheckResult>;
   enqueueDownloadManager(options: {
     url: string;
     idToken?: string;
@@ -46,10 +54,21 @@ export const AppUpdater = registerPlugin<AppUpdaterPluginInterface>('AppUpdater'
 export const APP_CURRENT_VERSION = (import.meta as any).env?.VITE_APP_VERSION || '1.0.0';
 export const APP_CURRENT_VERSION_CODE =
   parseInt(String((import.meta as any).env?.VITE_APP_VERSION_CODE || '1'), 10) || 1;
+export const GITHUB_REPO = String((import.meta as any).env?.VITE_GITHUB_REPO || 'kingsqzzio/Kronotask').trim();
 export const APK_UPDATE_URL = 'https://kings.qzz.io/api/apk/chronotask/latest';
 
 const STORAGE_KEY_DOWNLOADED_VER = 'kronotask_downloaded_apk_version';
 const APK_DOWNLOAD_TIMEOUT_MS = 60_000;
+
+function isKingsHubUrl(targetUrl: string): boolean {
+  try {
+    const parsed = new URL(targetUrl, APK_UPDATE_URL);
+    const host = parsed.hostname.toLowerCase();
+    return host === 'kings.qzz.io' || host.endsWith('.kings.qzz.io');
+  } catch {
+    return false;
+  }
+}
 
 function resolveAbsoluteUpdateUrl(rawUrl: string, baseUrl = APK_UPDATE_URL): string {
   const trimmed = rawUrl.trim();
@@ -77,6 +96,7 @@ export function compareVersions(v1: string, v2: string): number {
 
 export interface ReleaseInfo {
   hasUpdate: boolean;
+  source: 'github' | 'kingshub';
   currentVersion: string;
   currentVersionCode?: number;
   latestVersion: string;
@@ -113,10 +133,85 @@ export function cleanReleaseNotes(rawBody: string | undefined): string {
   return filteredLines.join('\n');
 }
 
+function extractVersionCodeFromNotes(body: string | undefined): number {
+  if (!body) return 0;
+  const match = body.match(/versionCode\s*[:=]\s*(\d+)/i);
+  return match ? parseInt(match[1], 10) || 0 : 0;
+}
+
+async function fetchGithubReleaseWeb(
+  githubRepo: string,
+  activeVersionCode: number,
+  activeVersionName: string
+): Promise<ReleaseInfo> {
+  if (!githubRepo) {
+    throw new Error('Repositorio GitHub no configurado.');
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const response = await fetch(`https://api.github.com/repos/${githubRepo}/releases/latest`, {
+      method: 'GET',
+      headers: { Accept: 'application/vnd.github+json' },
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    if (response.status === 404) {
+      throw new Error('GitHub Releases no accesible públicamente (HTTP 404).');
+    }
+    if (!response.ok) {
+      throw new Error(`GitHub Releases respondió HTTP ${response.status}.`);
+    }
+
+    const data = await response.json();
+    const tagName = String(data?.tag_name || activeVersionName);
+    const latestVersionName = tagName.replace(/^v/i, '');
+    const rawBody = String(data?.body || '');
+    const latestVersionCode = extractVersionCodeFromNotes(rawBody);
+
+    const assets: any[] = Array.isArray(data?.assets) ? data.assets : [];
+    const preferredApk =
+      assets.find((a) => /app-release\.apk$/i.test(String(a?.name || ''))) ||
+      assets.find((a) => /\.apk$/i.test(String(a?.name || '')));
+    const apkDownloadUrl = String(preferredApk?.browser_download_url || '').trim();
+    const sizeBytes = Number(preferredApk?.size || 0);
+
+    if (!apkDownloadUrl) {
+      throw new Error('El último release en GitHub no contiene archivo .apk.');
+    }
+
+    const hasUpdate =
+      latestVersionCode > 0
+        ? latestVersionCode > activeVersionCode
+        : compareVersions(latestVersionName, activeVersionName) > 0;
+
+    return {
+      hasUpdate,
+      source: 'github',
+      currentVersion: activeVersionName,
+      currentVersionCode: activeVersionCode,
+      latestVersion: latestVersionName,
+      latestVersionCode: latestVersionCode || activeVersionCode,
+      releaseNotes: cleanReleaseNotes(rawBody),
+      apkDownloadUrl,
+      apkSizeMb: sizeBytes > 0 ? Math.round((sizeBytes / (1024 * 1024)) * 10) / 10 : undefined,
+      publishedAt: data?.published_at,
+      releaseName: data?.name || tagName,
+    };
+  } catch (err: any) {
+    clearTimeout(timeoutId);
+    throw new Error(err?.message || 'No se pudo consultar GitHub Releases.');
+  }
+}
+
 export async function checkAppUpdates(updateUrl = APK_UPDATE_URL): Promise<ReleaseInfo> {
   let activeVersionCode = APP_CURRENT_VERSION_CODE;
   let activeVersionName = APP_CURRENT_VERSION;
   let resolvedUpdateUrl = updateUrl.trim() || APK_UPDATE_URL;
+  let resolvedGithubRepo = GITHUB_REPO;
   const isNativeAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
 
   if (isNativeAndroid) {
@@ -131,23 +226,21 @@ export async function checkAppUpdates(updateUrl = APK_UPDATE_URL): Promise<Relea
       if (!updateUrl.trim() && info.updateUrl) {
         resolvedUpdateUrl = info.updateUrl.trim();
       }
+      if (info.githubRepo) {
+        resolvedGithubRepo = info.githubRepo.trim();
+      }
     } catch (e) {
       console.warn('No se pudo leer BuildConfig nativo, usando variables web:', e);
     }
   }
 
-  const idToken = await getGoogleIdToken();
+  const idToken = await getGoogleIdToken().catch(() => null);
 
   if (isNativeAndroid) {
-    if (!idToken) {
-      throw new Error(
-        'Inicia sesión con Google en la app para consultar y descargar actualizaciones privadas de Kings Hub.'
-      );
-    }
-
     const nativeRes = await AppUpdater.checkForUpdates({
       url: resolvedUpdateUrl,
-      idToken,
+      githubRepo: resolvedGithubRepo,
+      idToken: idToken || undefined,
     });
     const latestVersionCode = Number(nativeRes?.latestVersionCode || 0);
     const latestVersionName = String(nativeRes?.latestVersionName || activeVersionName).replace(/^v/i, '');
@@ -161,6 +254,7 @@ export async function checkAppUpdates(updateUrl = APK_UPDATE_URL): Promise<Relea
 
     return {
       hasUpdate,
+      source: nativeRes?.source === 'kingshub' ? 'kingshub' : 'github',
       currentVersion: activeVersionName,
       currentVersionCode: activeVersionCode,
       latestVersion: latestVersionName,
@@ -168,10 +262,20 @@ export async function checkAppUpdates(updateUrl = APK_UPDATE_URL): Promise<Relea
       releaseNotes: cleanReleaseNotes(nativeRes?.releaseNotes),
       apkDownloadUrl,
       apkSizeMb: sizeBytes > 0 ? Math.round((sizeBytes / (1024 * 1024)) * 10) / 10 : undefined,
-      releaseName: `v${latestVersionName}`,
+      publishedAt: nativeRes?.publishedAt,
+      releaseName: nativeRes?.releaseName || `v${latestVersionName}`,
     };
   }
 
+  // Web / PWA: 1. Consultar GitHub Releases primero
+  let githubErrorMsg = '';
+  try {
+    return await fetchGithubReleaseWeb(resolvedGithubRepo, activeVersionCode, activeVersionName);
+  } catch (ghErr: any) {
+    githubErrorMsg = ghErr?.message || 'GitHub Releases no disponible.';
+  }
+
+  // Web / PWA: 2. Respaldo automático en Kings Hub
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 15_000);
   try {
@@ -190,13 +294,15 @@ export async function checkAppUpdates(updateUrl = APK_UPDATE_URL): Promise<Relea
     clearTimeout(timeoutId);
 
     if (response.status === 401) {
-      throw new Error('Inicia sesión con Google o Kings Hub para consultar actualizaciones privadas.');
+      throw new Error(
+        `${githubErrorMsg} Inicia sesión con Google o Kings Hub para usar el respaldo privado.`
+      );
     }
     if (response.status === 403) {
       throw new Error('Tu cuenta no tiene acceso autorizado en Kings Hub para esta aplicación.');
     }
     if (!response.ok) {
-      throw new Error(`No se pudo consultar actualizaciones (HTTP ${response.status}).`);
+      throw new Error(`Respaldo Kings Hub respondió HTTP ${response.status}.`);
     }
 
     const data = await response.json();
@@ -214,6 +320,7 @@ export async function checkAppUpdates(updateUrl = APK_UPDATE_URL): Promise<Relea
 
     return {
       hasUpdate,
+      source: 'kingshub',
       currentVersion: activeVersionName,
       currentVersionCode: activeVersionCode,
       latestVersion: latestVersionName,
@@ -228,7 +335,7 @@ export async function checkAppUpdates(updateUrl = APK_UPDATE_URL): Promise<Relea
     };
   } catch (err: any) {
     clearTimeout(timeoutId);
-    throw new Error(err?.message || 'Error al consultar el servidor de actualizaciones.');
+    throw new Error(err?.message || githubErrorMsg || 'Error al consultar el servidor de actualizaciones.');
   }
 }
 
@@ -273,10 +380,11 @@ export async function downloadApkFile(
   onProgress?: (progress: number, bytesDownloaded: number, totalBytes: number) => void
 ): Promise<void> {
   const resolvedApkUrl = resolveAbsoluteUpdateUrl(apkUrl);
-  const idToken = await getGoogleIdToken();
+  const needsKingsAuth = isKingsHubUrl(resolvedApkUrl);
+  const idToken = needsKingsAuth ? await getGoogleIdToken().catch(() => null) : null;
 
   if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
-    if (!idToken) {
+    if (needsKingsAuth && !idToken) {
       throw new Error('Inicia sesión con Google para descargar la actualización privada desde Kings Hub.');
     }
 
@@ -286,7 +394,7 @@ export async function downloadApkFile(
         onProgress?.(data.progress, data.bytesDownloaded, data.totalBytes);
       });
 
-      await AppUpdater.downloadApk({ url: resolvedApkUrl, idToken });
+      await AppUpdater.downloadApk({ url: resolvedApkUrl, idToken: idToken || undefined });
       if (targetVersion) {
         localStorage.setItem(STORAGE_KEY_DOWNLOADED_VER, targetVersion);
       }
@@ -300,12 +408,12 @@ export async function downloadApkFile(
     const timeoutId = setTimeout(() => controller.abort(), APK_DOWNLOAD_TIMEOUT_MS);
     try {
       const headers: Record<string, string> = {};
-      if (idToken) {
+      if (needsKingsAuth && idToken) {
         headers.Authorization = `Bearer ${idToken}`;
       }
 
       const response = await fetch(resolvedApkUrl, {
-        credentials: 'include',
+        credentials: needsKingsAuth ? 'include' : 'omit',
         headers,
         signal: controller.signal,
       });

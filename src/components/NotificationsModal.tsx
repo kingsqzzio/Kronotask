@@ -1,9 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import {
   InAppNotification,
+  QUADRANT_SUMMARY_ACTION_TYPE_ID,
+  QuadrantSummaryPayload,
   buildQuadrantBriefing,
   getNextScheduledBriefingDates,
   sendPushNotification,
+  unwrapQuadrantToOSNotifications,
 } from '../services/notifications';
 import {
   NotificationPeriodicity,
@@ -26,6 +29,7 @@ import {
   ChevronDown,
   ChevronUp,
   Plus,
+  Layers,
 } from 'lucide-react';
 
 interface NotificationsModalProps {
@@ -41,6 +45,7 @@ interface NotificationsModalProps {
   tasks: TaskItem[];
   quadrantConfig: QuadrantConfig;
   onAddInAppNotification?: (notif: InAppNotification) => void;
+  onUnwrapSummaryNotification?: (notifId: string, quadrant: 1 | 2, taskIds: string[]) => void;
 }
 
 const WEEK_DAYS = [
@@ -66,6 +71,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
   tasks,
   quadrantConfig,
   onAddInAppNotification,
+  onUnwrapSummaryNotification,
 }) => {
   const [isConfigExpanded, setIsConfigExpanded] = useState(true);
   const [testSentFeedback, setTestSentFeedback] = useState(false);
@@ -73,7 +79,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
   const [customAmount, setCustomAmount] = useState<number>(30);
   const [customUnit, setCustomUnit] = useState<'min' | 'hours' | 'days'>('min');
   const [extendedFeedbackMap, setExtendedFeedbackMap] = useState<Record<string, string>>({});
-  const [expandedSummaryId, setExpandedSummaryId] = useState<string | null>(null);
+  const [listedSummaryMap, setListedSummaryMap] = useState<Record<string, boolean>>({});
 
   const previewBriefing = useMemo(
     () => buildQuadrantBriefing(tasks, quadrantConfig, Date.now()),
@@ -104,22 +110,70 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
   };
 
   const handleTestNow = async () => {
-    await sendPushNotification(previewBriefing.title, {
-      body: previewBriefing.shortBody,
-      largeBody: previewBriefing.largeBody,
-      summaryText: previewBriefing.summaryText,
-    });
-    if (onAddInAppNotification) {
-      onAddInAppNotification({
-        id: `test-briefing-${Date.now()}`,
+    const summaries = [previewBriefing.q1Summary, previewBriefing.q2Summary].filter(
+      (s): s is QuadrantSummaryPayload => Boolean(s)
+    );
+
+    if (summaries.length === 0) {
+      await sendPushNotification(previewBriefing.title, {
+        body: previewBriefing.shortBody,
+        largeBody: previewBriefing.largeBody,
+      });
+      onAddInAppNotification?.({
+        id: `test-briefing-empty-${Date.now()}`,
         title: previewBriefing.title,
         body: previewBriefing.largeBody,
-        type: previewBriefing.q1Tasks.length > 0 ? 'warning' : 'info',
+        type: 'info',
         timestamp: new Date().toISOString(),
       });
+    } else {
+      for (const summary of summaries) {
+        await sendPushNotification(summary.title, {
+          notificationId: 800 + summary.quadrant,
+          body: summary.shortBody,
+          largeBody: summary.largeBody,
+          summaryText: summary.summaryText,
+          actionTypeId: QUADRANT_SUMMARY_ACTION_TYPE_ID,
+          iconColor: summary.quadrant === 1 ? '#dc2626' : '#d97706',
+          extra: {
+            briefingQuadrant: summary.quadrant,
+            taskIds: summary.taskIds,
+            briefingStage: 'compiled',
+          },
+        });
+        onAddInAppNotification?.({
+          id: `test-briefing-q${summary.quadrant}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          title: summary.title,
+          body: summary.largeBody,
+          type: summary.quadrant === 1 ? 'warning' : 'info',
+          timestamp: new Date().toISOString(),
+          quadrant: summary.quadrant,
+          taskIds: summary.taskIds,
+        });
+      }
     }
     setTestSentFeedback(true);
     setTimeout(() => setTestSentFeedback(false), 2500);
+  };
+
+  const handleSummaryTwoStageTap = async (
+    notifId: string,
+    quadrant: 1 | 2,
+    resolvedTaskIds: string[]
+  ) => {
+    const isAlreadyListed = Boolean(listedSummaryMap[notifId]);
+    if (!isAlreadyListed) {
+      setListedSummaryMap((prev) => ({ ...prev, [notifId]: true }));
+      return;
+    }
+
+    setListedSummaryMap((prev) => {
+      const next = { ...prev };
+      delete next[notifId];
+      return next;
+    });
+    await unwrapQuadrantToOSNotifications(quadrant, resolvedTaskIds, tasks, quadrantConfig);
+    onUnwrapSummaryNotification?.(notifId, quadrant, resolvedTaskIds);
   };
 
   const triggerExtend = (notifKey: string, taskId: string, minutesToAdd: number, label: string) => {
@@ -198,7 +252,7 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
               <div className="flex items-center gap-2">
                 <SlidersHorizontal className="w-4 h-4 text-indigo-600" />
                 <span className="text-xs font-bold text-slate-900">
-                  Periodicidad de Resumen (Q1 + Q2 compacto)
+                  Periodicidad de Resumen (Q1 y Q2 separados)
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -402,10 +456,30 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
 
                 const linkedTask = n.taskId ? tasks.find((t) => t.id === n.taskId) : undefined;
                 const canExtendLinkedTask = Boolean(linkedTask && linkedTask.status !== 'done');
-                const isBriefingNotif = !n.taskId && n.id.includes('briefing');
-                const q1q2QuickTasks = isBriefingNotif
-                  ? [...previewBriefing.q1Tasks, ...previewBriefing.q2Tasks].slice(0, 6)
+                const detectedQuadrant: 1 | 2 | undefined =
+                  n.quadrant ||
+                  (!n.taskId && n.id.includes('briefing-q1')
+                    ? 1
+                    : !n.taskId && n.id.includes('briefing-q2')
+                    ? 2
+                    : undefined);
+                const isQuadrantSummary = detectedQuadrant === 1 || detectedQuadrant === 2;
+                const summaryTasks = isQuadrantSummary
+                  ? (() => {
+                      const ids = n.taskIds || [];
+                      const activeById = new Map(
+                        tasks.filter((t) => t && t.status !== 'done').map((t) => [t.id, t])
+                      );
+                      const matched = ids
+                        .map((id) => activeById.get(id))
+                        .filter((t): t is TaskItem => Boolean(t));
+                      if (matched.length > 0) return matched;
+                      return detectedQuadrant === 1
+                        ? previewBriefing.q1Tasks
+                        : previewBriefing.q2Tasks;
+                    })()
                   : [];
+                const isSummaryListed = Boolean(listedSummaryMap[n.id]);
 
                 return (
                   <div
@@ -415,23 +489,37 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                     <div className="shrink-0 mt-0.5">{getIcon()}</div>
                     <div className="flex-1 min-w-0">
                       <div
-                        className={n.taskId ? 'cursor-pointer' : ''}
+                        className={n.taskId || isQuadrantSummary ? 'cursor-pointer' : ''}
                         onClick={() => {
                           if (n.taskId) {
                             onSelectTask(n.taskId);
                             onClose();
+                          } else if (isQuadrantSummary && detectedQuadrant) {
+                            handleSummaryTwoStageTap(
+                              n.id,
+                              detectedQuadrant,
+                              summaryTasks.map((t) => t.id)
+                            );
                           }
                         }}
                       >
                         <h4 className="text-xs sm:text-sm font-bold text-slate-900 leading-tight">{n.title}</h4>
-                        <p className="text-xs text-slate-600 mt-1 leading-snug whitespace-pre-line">{n.body}</p>
+                        {isQuadrantSummary ? (
+                          <p className="text-xs text-slate-600 mt-1 leading-snug">
+                            {isSummaryListed
+                              ? `Lista desplegada (${summaryTasks.length} tareas). Toca de nuevo para separar en alertas individuales.`
+                              : `${summaryTasks.length} tarea${summaryTasks.length === 1 ? '' : 's'} compilada${summaryTasks.length === 1 ? '' : 's'} · Toca para listar las individuales.`}
+                          </p>
+                        ) : (
+                          <p className="text-xs text-slate-600 mt-1 leading-snug whitespace-pre-line">{n.body}</p>
+                        )}
                         <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-                          <span className="text-[10px] text-slate-400">
+                          <span className="text-[10px] text-slate-400 tabular-nums">
                             {new Date(n.timestamp).toLocaleDateString([], { month: 'short', day: 'numeric' })}{' '}
                             {new Date(n.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                           </span>
                           {linkedTask && (
-                            <span className="text-[10px] font-semibold text-slate-500">
+                            <span className="text-[10px] font-semibold text-slate-500 tabular-nums">
                               · Vence:{' '}
                               {new Date(linkedTask.endDate).toLocaleDateString([], {
                                 day: '2-digit',
@@ -465,21 +553,21 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                             <button
                               type="button"
                               onClick={() => triggerExtend(n.id, linkedTask.id, 15, '+15 min')}
-                              className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 shadow-2xs cursor-pointer transition-colors"
+                              className="px-2.5 py-1.5 min-h-[36px] rounded-lg text-[11px] font-bold bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 shadow-2xs cursor-pointer transition-colors"
                             >
                               +15 min
                             </button>
                             <button
                               type="button"
                               onClick={() => triggerExtend(n.id, linkedTask.id, 60, '+1 hora')}
-                              className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 shadow-2xs cursor-pointer transition-colors"
+                              className="px-2.5 py-1.5 min-h-[36px] rounded-lg text-[11px] font-bold bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 shadow-2xs cursor-pointer transition-colors"
                             >
                               +1 hora
                             </button>
                             <button
                               type="button"
                               onClick={() => triggerExtend(n.id, linkedTask.id, 24 * 60, '+1 día')}
-                              className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 shadow-2xs cursor-pointer transition-colors"
+                              className="px-2.5 py-1.5 min-h-[36px] rounded-lg text-[11px] font-bold bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 shadow-2xs cursor-pointer transition-colors"
                             >
                               +1 día
                             </button>
@@ -488,13 +576,13 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                               onClick={() =>
                                 setCustomExtendNotifId((curr) => (curr === n.id ? null : n.id))
                               }
-                              className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border cursor-pointer transition-colors inline-flex items-center gap-0.5 ${
+                              className={`px-2.5 py-1.5 min-h-[36px] rounded-lg text-[11px] font-bold border cursor-pointer transition-colors inline-flex items-center gap-0.5 ${
                                 customExtendNotifId === n.id
                                   ? 'bg-indigo-600 text-white border-indigo-600'
                                   : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200'
                               }`}
                             >
-                              <Plus className="w-2.5 h-2.5" />
+                              <Plus className="w-3 h-3" />
                               Otro
                             </button>
                             {extendedFeedbackMap[n.id] && (
@@ -539,85 +627,68 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                         </div>
                       )}
 
-                      {/* Quick Time Extension Drawer inside Q1+Q2 Periodic Briefing notifications */}
-                      {isBriefingNotif && q1q2QuickTasks.length > 0 && (
-                        <div className="mt-2.5 pt-2 border-t border-slate-200/70">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedSummaryId((curr) => (curr === n.id ? null : n.id))
-                            }
-                            className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-700 hover:text-indigo-900 cursor-pointer"
-                          >
-                            <Clock className="w-3 h-3" />
-                            <span>
-                              {expandedSummaryId === n.id
-                                ? 'Ocultar acciones rápidas de tiempo'
-                                : 'Agregar tiempo a una tarea de Q1/Q2'}
-                            </span>
-                            {expandedSummaryId === n.id ? (
-                              <ChevronUp className="w-3 h-3" />
-                            ) : (
-                              <ChevronDown className="w-3 h-3" />
-                            )}
-                          </button>
-
-                          {expandedSummaryId === n.id && (
-                            <div className="mt-2 space-y-1.5">
-                              {q1q2QuickTasks.map((qt) => {
-                                const fbKey = `${n.id}-${qt.id}`;
-                                return (
-                                  <div
-                                    key={qt.id}
-                                    className="flex items-center justify-between gap-2 bg-white/90 px-2.5 py-1.5 rounded-lg border border-slate-200"
-                                  >
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        onSelectTask(qt.id);
-                                        onClose();
-                                      }}
-                                      className="text-[11px] font-semibold text-slate-800 hover:text-blue-600 truncate text-left cursor-pointer flex-1"
-                                      title={qt.title}
+                      {/* Two-Stage Expand -> Unwrap Flow for Separate Q1 / Q2 Summary Notifications */}
+                      {isQuadrantSummary && detectedQuadrant && summaryTasks.length > 0 && (
+                        <div
+                          className="mt-2.5 pt-2 border-t border-slate-200/70 space-y-2"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {!isSummaryListed ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleSummaryTwoStageTap(
+                                  n.id,
+                                  detectedQuadrant,
+                                  summaryTasks.map((t) => t.id)
+                                )
+                              }
+                              className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 cursor-pointer transition-colors"
+                            >
+                              <ChevronDown className="w-3.5 h-3.5" />
+                              <span>Listar {summaryTasks.length} tareas individuales</span>
+                            </button>
+                          ) : (
+                            <div className="space-y-2">
+                              <div className="space-y-1 bg-white/90 rounded-lg border border-slate-200 p-2">
+                                {summaryTasks.map((qt) => {
+                                  const dueStr = `${new Date(qt.endDate).toLocaleDateString([], {
+                                    day: '2-digit',
+                                    month: 'short',
+                                  })} ${new Date(qt.endDate).toLocaleTimeString([], {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })}`;
+                                  return (
+                                    <div
+                                      key={qt.id}
+                                      className="flex items-center justify-between gap-2 py-1 border-b last:border-b-0 border-slate-100 text-xs"
                                     >
-                                      {qt.title}
-                                    </button>
-                                    <div className="flex items-center gap-1 shrink-0">
-                                      {extendedFeedbackMap[fbKey] ? (
-                                        <span className="text-[10px] font-bold text-emerald-600 px-1.5">
-                                          {extendedFeedbackMap[fbKey]}
-                                        </span>
-                                      ) : (
-                                        <>
-                                          <button
-                                            type="button"
-                                            onClick={() => triggerExtend(fbKey, qt.id, 15, '+15m')}
-                                            className="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 cursor-pointer"
-                                          >
-                                            +15m
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => triggerExtend(fbKey, qt.id, 60, '+1h')}
-                                            className="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 cursor-pointer"
-                                          >
-                                            +1h
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              triggerExtend(fbKey, qt.id, 24 * 60, '+1d')
-                                            }
-                                            className="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 cursor-pointer"
-                                          >
-                                            +1d
-                                          </button>
-                                        </>
-                                      )}
+                                      <span className="font-semibold text-slate-800 truncate">
+                                        {qt.title}
+                                      </span>
+                                      <span className="text-[11px] text-slate-500 tabular-nums shrink-0">
+                                        {dueStr}
+                                      </span>
                                     </div>
-                                  </div>
-                                );
-                              })}
+                                  );
+                                })}
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleSummaryTwoStageTap(
+                                    n.id,
+                                    detectedQuadrant,
+                                    summaryTasks.map((t) => t.id)
+                                  )
+                                }
+                                className="w-full inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer transition-colors"
+                              >
+                                <Layers className="w-3.5 h-3.5" />
+                                <span>Separar en notificaciones individuales ({summaryTasks.length})</span>
+                              </button>
                             </div>
                           )}
                         </div>

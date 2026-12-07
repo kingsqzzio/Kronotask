@@ -14,6 +14,8 @@ android {
         versionName (project.hasProperty('versionName') ? project.property('versionName') : "1.0")
         def apkUpdateUrl = (project.findProperty('APK_UPDATE_URL') ?: System.getenv('APK_UPDATE_URL') ?: 'https://kings.qzz.io/api/apk/chronotask/latest').toString().replace('"', '\\"')
         buildConfigField "String", "APK_UPDATE_URL", "\"${apkUpdateUrl}\""
+        def githubRepo = (project.findProperty('GITHUB_REPO') ?: System.getenv('GITHUB_REPO') ?: 'kingsqzzio/Kronotask').toString().replace('"', '\\"')
+        buildConfigField "String", "GITHUB_REPO", "\"${githubRepo}\""
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

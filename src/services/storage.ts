@@ -12,6 +12,8 @@ import {
   DEFAULT_PLANNING_PERIOD,
   NotificationScheduleConfig,
   DEFAULT_NOTIFICATION_SCHEDULE,
+  CalendarSyncSettings,
+  DEFAULT_CALENDAR_SYNC_SETTINGS,
 } from '../types';
 
 const STORAGE_BG_TONE_KEY = 'kronotask_bg_tone_v1';
@@ -51,6 +53,15 @@ export const DEFAULT_BOARDS: Board[] = [
     color: '#2563eb',
     icon: 'Briefcase',
     createdAt: new Date().toISOString(),
+  },
+  {
+    id: 'board-teams',
+    name: 'Teams',
+    description: 'Reuniones y eventos sincronizados de Teams, Outlook y Google',
+    color: '#4f46e5',
+    icon: 'Users',
+    createdAt: new Date().toISOString(),
+    includeInMaster: true,
   },
 ];
 
@@ -163,12 +174,44 @@ export function saveTasks(tasks: TaskItem[]) {
   }
 }
 
+const STORAGE_TEAMS_BOARD_SEEDED_KEY = 'kronotask_teams_board_seeded_v1';
+
+export function ensureTeamsBoardInList(boards: Board[]): Board[] {
+  const hasTeams = boards.some(
+    (b) => b.id === 'board-teams' || b.name.trim().toLowerCase() === 'teams'
+  );
+  if (hasTeams) return boards;
+  return [
+    ...boards,
+    {
+      id: 'board-teams',
+      name: 'Teams',
+      description: 'Reuniones y eventos sincronizados de Teams, Outlook y Google',
+      color: '#4f46e5',
+      icon: 'Users',
+      createdAt: new Date().toISOString(),
+      includeInMaster: true,
+    },
+  ];
+}
+
 export function loadBoards(): Board[] {
   try {
     const raw = localStorage.getItem(STORAGE_BOARDS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const seededFlag = localStorage.getItem(STORAGE_TEAMS_BOARD_SEEDED_KEY);
+        if (!seededFlag) {
+          const withTeams = ensureTeamsBoardInList(parsed);
+          localStorage.setItem(STORAGE_TEAMS_BOARD_SEEDED_KEY, '1');
+          if (withTeams.length !== parsed.length) {
+            saveBoards(withTeams);
+          }
+          return withTeams;
+        }
+        return parsed;
+      }
     }
   } catch (e) {
     console.error(e);
@@ -398,4 +441,42 @@ export function saveNotificationSchedule(config: NotificationScheduleConfig) {
   }
 }
 
+const STORAGE_CALENDAR_SYNC_KEY = 'kronotask_calendar_sync_v1';
 
+export function loadCalendarSyncSettings(): CalendarSyncSettings {
+  try {
+    const raw = localStorage.getItem(STORAGE_CALENDAR_SYNC_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        return {
+          ...DEFAULT_CALENDAR_SYNC_SETTINGS,
+          ...parsed,
+          masterEnabled: Boolean(parsed.masterEnabled),
+          google: {
+            ...DEFAULT_CALENDAR_SYNC_SETTINGS.google,
+            ...(parsed.google || {}),
+            enabled: Boolean(parsed.google?.enabled),
+          },
+          ics: {
+            ...DEFAULT_CALENDAR_SYNC_SETTINGS.ics,
+            ...(parsed.ics || {}),
+            enabled: Boolean(parsed.ics?.enabled),
+            feeds: Array.isArray(parsed.ics?.feeds) ? parsed.ics.feeds : [],
+          },
+        };
+      }
+    }
+  } catch (e) {
+    console.error('Error loading calendar sync settings:', e);
+  }
+  return DEFAULT_CALENDAR_SYNC_SETTINGS;
+}
+
+export function saveCalendarSyncSettings(settings: CalendarSyncSettings) {
+  try {
+    localStorage.setItem(STORAGE_CALENDAR_SYNC_KEY, JSON.stringify(settings));
+  } catch (e) {
+    console.error('Error saving calendar sync settings:', e);
+  }
+}

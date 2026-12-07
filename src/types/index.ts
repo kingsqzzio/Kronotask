@@ -75,6 +75,8 @@ export interface TaskReminder {
   notified?: boolean;
 }
 
+export type ExternalCalendarSource = 'google' | 'microsoft' | 'ics';
+
 export interface TaskItem {
   id: string;
   boardId: string; // e.g. 'board-work', 'board-uni', 'board-personal'
@@ -98,6 +100,12 @@ export interface TaskItem {
   attachments: TaskAttachment[];
   comments: TaskComment[];
   reminders: TaskReminder[];
+  externalSource?: ExternalCalendarSource;
+  externalEventId?: string;
+  externalCalendarId?: string;
+  externalCalendarName?: string;
+  meetingUrl?: string;
+  lastSyncedAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -209,6 +217,54 @@ export const DEFAULT_NOTIFICATION_SCHEDULE: NotificationScheduleConfig = {
   includeIndividualTaskAlerts: true,
 };
 
+export type IcsImportMode = 'merge' | 'overwrite_synced' | 'overwrite_board';
+
+export interface IcsFeedSource {
+  id: string;
+  name: string;
+  url?: string;
+  boardId: string;
+  enabled: boolean;
+  importMode?: IcsImportMode;
+  lastSyncedAt?: string;
+  eventCount?: number;
+}
+
+export interface CalendarSyncSettings {
+  masterEnabled: boolean; // Default: false — user must opt in from Settings -> Sincronización con otras cuentas
+  dailyAutoSyncTime: string; // '08:30'
+  lastAutoSyncDate?: string; // Local YYYY-MM-DD
+  lastManualSyncAt?: string; // ISO string
+  lastSyncSummary?: string;
+  syncDaysAhead: number;
+  syncDaysBehind: number;
+  google: {
+    enabled: boolean;
+    boardId: string;
+    accountEmail?: string;
+    lastSyncedAt?: string;
+  };
+  ics: {
+    enabled: boolean;
+    feeds: IcsFeedSource[];
+  };
+}
+
+export const DEFAULT_CALENDAR_SYNC_SETTINGS: CalendarSyncSettings = {
+  masterEnabled: false,
+  dailyAutoSyncTime: '08:30',
+  syncDaysAhead: 30,
+  syncDaysBehind: 1,
+  google: {
+    enabled: false,
+    boardId: 'board-teams',
+  },
+  ics: {
+    enabled: false,
+    feeds: [],
+  },
+};
+
 export interface CloudBackupSnapshot {
   id: string;
   createdAt: string;
@@ -228,9 +284,7 @@ export interface CloudBackupSnapshot {
     bgTone?: BackgroundTone;
     planningPeriod?: PlanningPeriodConfig;
     notificationSchedule?: NotificationScheduleConfig;
+    calendarSyncSettings?: CalendarSyncSettings;
+    currentBoardId?: string;
   };
 }
-
-
-
-
