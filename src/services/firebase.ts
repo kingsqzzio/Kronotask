@@ -693,8 +693,12 @@ export async function syncSettingsToCloud(
     const userDocKey = getCanonicalUserKey(userKeyOrProfile);
     if (!userDocKey) return;
     const metaRef = doc(db, 'user_data', userDocKey, 'meta', 'config');
+    const userDocRef = doc(db, 'user_data', userDocKey);
     const cleanPayload = JSON.parse(JSON.stringify(settings));
-    await setDoc(metaRef, cleanPayload, { merge: true });
+    await Promise.all([
+      setDoc(metaRef, cleanPayload, { merge: true }),
+      setDoc(userDocRef, cleanPayload, { merge: true }),
+    ]);
   } catch (e) {
     console.warn('[Realtime Sync] Error syncing settings to cloud:', e);
   }
@@ -857,15 +861,33 @@ export function subscribeToCloudSettings(
 ): () => void {
   const userDocKey = getCanonicalUserKey(userKeyOrProfile);
   const metaRef = doc(db, 'user_data', userDocKey, 'meta', 'config');
+  const userDocRef = doc(db, 'user_data', userDocKey);
 
-  return onSnapshot(
+  let metaHasData = false;
+
+  const unsubMeta = onSnapshot(
     metaRef,
     (snap) => {
       if (snap.metadata.hasPendingWrites || !snap.exists()) return;
+      metaHasData = true;
       onSettingsChange(snap.data());
     },
-    (err) => console.warn('[Realtime Sync] settings listener error:', err)
+    (err) => console.warn('[Realtime Sync] meta settings listener error:', err)
   );
+
+  const unsubUserDoc = onSnapshot(
+    userDocRef,
+    (snap) => {
+      if (snap.metadata.hasPendingWrites || !snap.exists() || metaHasData) return;
+      onSettingsChange(snap.data());
+    },
+    (err) => console.warn('[Realtime Sync] userDoc settings listener error:', err)
+  );
+
+  return () => {
+    unsubMeta();
+    unsubUserDoc();
+  };
 }
 
 let isGoogleAuthInitialized = false;
