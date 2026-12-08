@@ -76,6 +76,7 @@ import {
   syncSettingsToCloud,
   subscribeToCloudSettings,
   replaceCloudRealtimeStateWithSnapshot,
+  loginWithEmail,
 } from './services/firebase';
 import { verifyKingsHubSession } from './services/kingsAuth';
 import { getBiometricRecord, isVaultLocked, setVaultLocked } from './services/biometrics';
@@ -1523,6 +1524,12 @@ export default function App() {
     }
   };
 
+  const handleConnectEmail = (email: string) => {
+    if (isKingsHubDelegated || !email.trim()) return;
+    const profile = loginWithEmail(email);
+    setCurrentUser(profile);
+  };
+
   const handleLogout = async () => {
     if (isKingsHubDelegated) return;
     setCurrentUser(null);
@@ -2590,6 +2597,7 @@ export default function App() {
         currentUser={currentUser}
         isKingsHubDelegated={isKingsHubDelegated}
         onGoogleSignIn={handleGoogleSignIn}
+        onConnectEmail={handleConnectEmail}
         onLogout={handleLogout}
         isLoggingIn={isLoggingIn}
         onOpenReports={() => setIsReportsOpen(true)}

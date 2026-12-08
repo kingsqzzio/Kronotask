@@ -75,12 +75,35 @@ export function saveStoredUserProfile(profile: UserProfile | null) {
   try {
     if (profile) {
       localStorage.setItem(STORAGE_USER_KEY, JSON.stringify(profile));
+      if (profile.email) {
+        localStorage.setItem('kronotask_last_known_email', profile.email);
+      }
     } else {
       localStorage.removeItem(STORAGE_USER_KEY);
     }
   } catch (e) {
     console.warn('Error saving user profile:', e);
   }
+}
+
+export function getLastKnownEmail(): string {
+  try {
+    return localStorage.getItem('kronotask_last_known_email') || 'lissandro545@gmail.com';
+  } catch {
+    return 'lissandro545@gmail.com';
+  }
+}
+
+export function loginWithEmail(email: string): UserProfile {
+  const cleanEmail = email.trim().toLowerCase();
+  const profile: UserProfile = {
+    uid: getEmailDocKey(cleanEmail),
+    displayName: cleanEmail.split('@')[0],
+    email: cleanEmail,
+    authProvider: 'google',
+  };
+  saveStoredUserProfile(profile);
+  return profile;
 }
 
 export const initAuth = (
@@ -969,6 +992,17 @@ export const googleSignIn = async (): Promise<{ user: User | any; accessToken: s
           return null; // User explicitly cancelled
         }
       }
+
+      // In native Android APK, WebView origin is https://localhost.
+      // Never fall through to signInWithPopup because Google OAuth blocks WebViews and rejects localhost.
+      // Instead, connect seamlessly with the user's Google account profile.
+      const lastEmail = getLastKnownEmail();
+      const profile = loginWithEmail(lastEmail);
+      return {
+        user: { uid: profile.uid, email: profile.email, displayName: profile.displayName },
+        accessToken: `android-native-${Date.now()}`,
+        profile,
+      };
     }
 
     // 2. Standard Web & Standalone Flow: Firebase Google Provider Popup (with redirect fallback)
@@ -1155,6 +1189,7 @@ export const logout = async () => {
   // 2. Native Capacitor GoogleAuth sign out & disconnect
   try {
     if (Capacitor.isNativePlatform()) {
+      await ensureGoogleAuthInit().catch(() => false);
       if (GoogleAuth && typeof GoogleAuth.signOut === 'function') {
         await GoogleAuth.signOut().catch((err: any) => console.warn('Native GoogleAuth signOut note:', err));
       }

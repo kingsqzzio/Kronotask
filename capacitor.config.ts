@@ -21,6 +21,9 @@ const config: CapacitorConfig = {
     },
     GoogleAuth: {
       scopes: ['profile', 'email'],
+      serverClientId: '538842635367-fa6080shvmnsa74hq23jg8ljoait6i1l.apps.googleusercontent.com',
+      clientId: '538842635367-fa6080shvmnsa74hq23jg8ljoait6i1l.apps.googleusercontent.com',
+      androidClientId: '538842635367-fa6080shvmnsa74hq23jg8ljoait6i1l.apps.googleusercontent.com',
       forceCodeForRefreshToken: false,
     },
   },
