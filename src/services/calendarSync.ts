@@ -11,7 +11,9 @@ import {
   getGoogleCalendarAccessToken,
   getServerAuthToken,
 } from './firebase';
-import { parseIcsContent } from '../utils/icsParser';
+import { parseIcsContent, parseIcsContentDetailed } from '../utils/icsParser';
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import { clearTaskNotificationCache } from './notifications';
 
 export interface ExternalCalendarEvent {
   source: ExternalCalendarSource;
@@ -198,6 +200,39 @@ export function normalizeIcsUrl(rawUrl: string): string {
     .replace(/^webcal:\/\//i, 'https://');
 }
 
+async function fetchRawIcsFromUrl(normalizedUrl: string): Promise<string> {
+  if (Capacitor.isNativePlatform()) {
+    const res = await CapacitorHttp.get({
+      url: normalizedUrl,
+      headers: {
+        Accept: 'text/calendar, text/plain, */*',
+      },
+      connectTimeout: 15000,
+      readTimeout: 15000,
+    });
+    const text = typeof res.data === 'string' ? res.data : String(res.data || '');
+    if (res.status < 200 || res.status >= 300 || !text.includes('BEGIN:VCALENDAR')) {
+      throw new Error(
+        `No se pudo descargar el calendario .ics (HTTP ${res.status || 'error'}). Verifica que el enlace de Outlook sea público.`
+      );
+    }
+    return text;
+  }
+
+  const res = await authenticatedServerFetch('/api/calendar/ics/fetch', {
+    method: 'POST',
+    body: JSON.stringify({ url: normalizedUrl }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.content) {
+    throw new Error(
+      data.error ||
+        'No se pudo descargar el calendario .ics desde esa URL. Verifica que sea un enlace público de Outlook o descarga el archivo .ics e impórtalo directamente.'
+    );
+  }
+  return String(data.content);
+}
+
 export async function previewRemoteIcsFeed(
   rawUrl: string,
   fallbackName = 'Calendario Outlook',
@@ -210,29 +245,61 @@ export async function previewRemoteIcsFeed(
   events: ReturnType<typeof parseIcsContent>;
 }> {
   const normalizedUrl = normalizeIcsUrl(rawUrl);
-  const res = await authenticatedServerFetch('/api/calendar/ics/fetch', {
-    method: 'POST',
-    body: JSON.stringify({ url: normalizedUrl }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.content) {
-    throw new Error(
-      data.error ||
-        'No se pudo descargar el calendario .ics desde esa URL. Verifica que sea un enlace público de Outlook o descarga el archivo .ics e impórtalo directamente.'
-    );
-  }
+  const rawContent = await fetchRawIcsFromUrl(normalizedUrl);
 
   const now = Date.now();
   const windowStart = now - daysBehind * 24 * 60 * 60 * 1000;
   const windowEnd = now + daysAhead * 24 * 60 * 60 * 1000;
-  const events = parseIcsContent(String(data.content), fallbackName, windowStart, windowEnd);
-  const detectedCalendarName = events[0]?.calendarName || fallbackName;
+  const parsed = parseIcsContentDetailed(rawContent, fallbackName, windowStart, windowEnd);
+  const detectedCalendarName = parsed.calendarName || parsed.events[0]?.calendarName || fallbackName;
 
   return {
     normalizedUrl,
     detectedCalendarName,
-    rawContent: String(data.content),
-    events,
+    rawContent,
+    events: parsed.events,
+  };
+}
+
+export interface FetchedIcsFeedDetailed {
+  events: ExternalCalendarEvent[];
+  cancelledEventIds: string[];
+  cancelledUidPrefixes: string[];
+}
+
+export async function fetchIcsFeedDetailed(
+  feed: IcsFeedSource,
+  startIso: string,
+  endIso: string
+): Promise<FetchedIcsFeedDetailed> {
+  if (!feed.url) {
+    return { events: [], cancelledEventIds: [], cancelledUidPrefixes: [] };
+  }
+  const normalizedUrl = normalizeIcsUrl(feed.url);
+  const rawContent = await fetchRawIcsFromUrl(normalizedUrl);
+
+  const parsed = parseIcsContentDetailed(
+    rawContent,
+    feed.name || 'Calendario ICS',
+    new Date(startIso).getTime(),
+    new Date(endIso).getTime()
+  );
+
+  return {
+    events: parsed.events.map((ev) => ({
+      source: 'ics' as const,
+      externalEventId: `${feed.id}::${ev.externalEventId}`,
+      externalCalendarId: feed.id,
+      externalCalendarName: ev.calendarName || feed.name || 'ICS',
+      title: ev.title,
+      description: ev.description,
+      startDate: ev.startDate,
+      endDate: ev.endDate,
+      meetingUrl: ev.meetingUrl,
+      targetBoardId: feed.boardId,
+    })),
+    cancelledEventIds: parsed.cancelledEventIds.map((id) => `${feed.id}::${id}`),
+    cancelledUidPrefixes: parsed.cancelledUidPrefixes.map((p) => `${feed.id}::${p}`),
   };
 }
 
@@ -241,36 +308,8 @@ export async function fetchIcsFeedEvents(
   startIso: string,
   endIso: string
 ): Promise<ExternalCalendarEvent[]> {
-  if (!feed.url) return [];
-  const normalizedUrl = normalizeIcsUrl(feed.url);
-  const res = await authenticatedServerFetch('/api/calendar/ics/fetch', {
-    method: 'POST',
-    body: JSON.stringify({ url: normalizedUrl }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.content) {
-    throw new Error(data.error || `Error leyendo calendario .ics "${feed.name}".`);
-  }
-
-  const parsed = parseIcsContent(
-    data.content,
-    feed.name || 'Calendario ICS',
-    new Date(startIso).getTime(),
-    new Date(endIso).getTime()
-  );
-
-  return parsed.map((ev) => ({
-    source: 'ics' as const,
-    externalEventId: `${feed.id}::${ev.externalEventId}`,
-    externalCalendarId: feed.id,
-    externalCalendarName: ev.calendarName || feed.name || 'ICS',
-    title: ev.title,
-    description: ev.description,
-    startDate: ev.startDate,
-    endDate: ev.endDate,
-    meetingUrl: ev.meetingUrl,
-    targetBoardId: feed.boardId,
-  }));
+  const detailed = await fetchIcsFeedDetailed(feed, startIso, endIso);
+  return detailed.events;
 }
 
 export function parseLocalIcsFileToEvents(
@@ -285,7 +324,7 @@ export function parseLocalIcsFileToEvents(
   const windowStart = now - daysBehind * 24 * 60 * 60 * 1000;
   const windowEnd = now + daysAhead * 24 * 60 * 60 * 1000;
 
-  return parseIcsContent(icsContent, calendarName, windowStart, windowEnd).map((ev) => ({
+  return parseIcsContentDetailed(icsContent, calendarName, windowStart, windowEnd).events.map((ev) => ({
     source: 'ics' as const,
     externalEventId: `${feedId}::${ev.externalEventId}`,
     externalCalendarId: feedId,
@@ -400,6 +439,7 @@ export function upsertCalendarEventsIntoTasks(
         (current.externalCalendarName || '') !== ev.externalCalendarName;
 
       if (hasChanges) {
+        const datesChanged = current.startDate !== ev.startDate || current.endDate !== ev.endDate;
         const updatedTask: TaskItem = {
           ...current,
           boardId: nextBoardId,
@@ -414,6 +454,9 @@ export function upsertCalendarEventsIntoTasks(
           updatedAt: nowIso,
         };
         nextTasks[existingIdx] = updatedTask;
+        if (datesChanged) {
+          clearTaskNotificationCache(updatedTask.id);
+        }
         changedTasks.push(updatedTask);
         updatedCount++;
       } else {
@@ -523,17 +566,30 @@ export async function runCalendarSyncAllEnabled(params: {
   }
 
   const now = Date.now();
-  const startIso = new Date(now - (settings.syncDaysBehind || 1) * 24 * 60 * 60 * 1000).toISOString();
-  const endIso = new Date(now + (settings.syncDaysAhead || 30) * 24 * 60 * 60 * 1000).toISOString();
+  const windowStartMs = now - (settings.syncDaysBehind || 1) * 24 * 60 * 60 * 1000;
+  const windowEndMs = now + (settings.syncDaysAhead || 30) * 24 * 60 * 60 * 1000;
+  const startIso = new Date(windowStartMs).toISOString();
+  const endIso = new Date(windowEndMs).toISOString();
   const fallbackBoardId = resolveTeamsBoardId(boards);
 
   const collectedEvents: ExternalCalendarEvent[] = [];
-  const overwriteIcsFeedIds = new Set<string>();
   const providerMessages: string[] = [];
   const errors: string[] = [];
   let googleNeedsAuth = false;
   let googleSyncedAt: string | undefined;
+  let googleSucceeded = false;
+  const activeGoogleEventIds = new Set<string>();
   const syncedIcsFeedIds: string[] = [];
+
+  interface SucceededIcsFeedInfo {
+    activeEventIds: Set<string>;
+    cancelledEventIds: Set<string>;
+    cancelledUidPrefixes: string[];
+    importMode: IcsImportMode;
+    boardId: string;
+  }
+  const succeededIcsFeeds = new Map<string, SucceededIcsFeedInfo>();
+  const overwriteBoardIds = new Set<string>();
 
   // 1. Google Calendar (only if explicitly enabled)
   if (settings.google.enabled) {
@@ -550,6 +606,8 @@ export async function runCalendarSyncAllEnabled(params: {
           settings.google.boardId || fallbackBoardId
         );
         collectedEvents.push(...gEvents);
+        gEvents.forEach((ev) => activeGoogleEventIds.add(ev.externalEventId));
+        googleSucceeded = true;
         googleSyncedAt = new Date().toISOString();
         providerMessages.push(`Google: ${gEvents.length}`);
       } catch (err: any) {
@@ -564,34 +622,67 @@ export async function runCalendarSyncAllEnabled(params: {
     for (const feed of settings.ics.feeds) {
       if (!feed.enabled || !feed.url) continue;
       try {
-        const icsEvents = await fetchIcsFeedEvents(feed, startIso, endIso);
-        collectedEvents.push(...icsEvents);
-        if (feed.importMode === 'overwrite_synced' || feed.importMode === 'overwrite_board') {
-          overwriteIcsFeedIds.add(feed.id);
+        const detailed = await fetchIcsFeedDetailed(feed, startIso, endIso);
+        collectedEvents.push(...detailed.events);
+        succeededIcsFeeds.set(feed.id, {
+          activeEventIds: new Set(detailed.events.map((ev) => ev.externalEventId)),
+          cancelledEventIds: new Set(detailed.cancelledEventIds),
+          cancelledUidPrefixes: detailed.cancelledUidPrefixes,
+          importMode: feed.importMode || 'merge',
+          boardId: feed.boardId,
+        });
+        if (feed.importMode === 'overwrite_board') {
+          overwriteBoardIds.add(feed.boardId);
         }
         syncedIcsFeedIds.push(feed.id);
-        providerMessages.push(`${feed.name}: ${icsEvents.length}`);
+        providerMessages.push(`${feed.name}: ${detailed.events.length}`);
       } catch (err: any) {
         errors.push(err?.message || `Error en feed .ics "${feed.name}".`);
       }
     }
   }
 
+  const overlapsSyncWindow = (task: TaskItem): boolean => {
+    const s = new Date(task.startDate).getTime();
+    const e = new Date(task.endDate).getTime();
+    if (isNaN(s) && isNaN(e)) return true;
+    const effStart = isNaN(s) ? e : s;
+    const effEnd = isNaN(e) ? s : e;
+    return effEnd >= windowStartMs && effStart <= windowEndMs;
+  };
+
+  // Reconcile cancellations, deletions, and reschedules cleanly in all modes
   const removedTaskIds: string[] = [];
-  const baseTasks =
-    overwriteIcsFeedIds.size > 0
-      ? tasks.filter((t) => {
-          if (
-            t.externalSource === 'ics' &&
-            t.externalCalendarId &&
-            overwriteIcsFeedIds.has(t.externalCalendarId)
-          ) {
-            removedTaskIds.push(t.id);
-            return false;
-          }
-          return true;
-        })
-      : tasks;
+  const baseTasks = tasks.filter((t) => {
+    if (t.externalSource === 'ics' && t.externalCalendarId) {
+      const feedInfo = succeededIcsFeeds.get(t.externalCalendarId);
+      if (feedInfo) {
+        const extId = t.externalEventId || '';
+        const isExplicitlyCancelled =
+          feedInfo.cancelledEventIds.has(extId) ||
+          feedInfo.cancelledUidPrefixes.some((prefix) => extId.startsWith(prefix));
+        const isMissingInWindow = !feedInfo.activeEventIds.has(extId) && overlapsSyncWindow(t);
+
+        if (isExplicitlyCancelled || isMissingInWindow) {
+          removedTaskIds.push(t.id);
+          clearTaskNotificationCache(t.id);
+          return false;
+        }
+      }
+    } else if (t.externalSource === 'google' && googleSucceeded) {
+      const extId = t.externalEventId || '';
+      if (!activeGoogleEventIds.has(extId) && overlapsSyncWindow(t)) {
+        removedTaskIds.push(t.id);
+        clearTaskNotificationCache(t.id);
+        return false;
+      }
+    } else if (overwriteBoardIds.has(t.boardId)) {
+      removedTaskIds.push(t.id);
+      clearTaskNotificationCache(t.id);
+      return false;
+    }
+    return true;
+  });
 
   const upsert = upsertCalendarEventsIntoTasks(baseTasks, collectedEvents, fallbackBoardId);
 

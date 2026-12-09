@@ -282,22 +282,68 @@ export async function sendPushNotification(title: string, options?: PushNotifica
 
   // Web Notification fallback
   if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+    const iconPath = `${(import.meta as any).env?.BASE_URL || '/chronotask/'}icon-192.png`;
+    const notifOptions: NotificationOptions = {
+      icon: iconPath,
+      badge: iconPath,
+      body: options?.largeBody || options?.body,
+      ...options,
+    };
     try {
-      const iconPath = `${(import.meta as any).env?.BASE_URL || '/chronotask/'}icon-192.png`;
-      new Notification(title, {
-        icon: iconPath,
-        badge: iconPath,
-        body: options?.largeBody || options?.body,
-        ...options,
-      });
-    } catch (e) {
-      console.warn('Error sending native web notification:', e);
+      new Notification(title, notifOptions);
+    } catch {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker
+          .getRegistration()
+          .then((reg) => reg?.showNotification(title, notifOptions))
+          .catch((err) => console.warn('ServiceWorker notification fallback error:', err));
+      }
     }
   }
 }
 
-const notifiedEventsCache = new Set<string>();
+const NOTIFIED_CACHE_STORAGE_KEY = 'kronotask_notified_cache_v1';
+const MAX_NOTIFIED_CACHE_ENTRIES = 350;
+
+function loadNotifiedCache(): Set<string> {
+  try {
+    if (typeof localStorage === 'undefined') return new Set<string>();
+    const raw = localStorage.getItem(NOTIFIED_CACHE_STORAGE_KEY);
+    if (!raw) return new Set<string>();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set<string>(parsed.filter((k): k is string => typeof k === 'string'));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return new Set<string>();
+}
+
+const notifiedEventsCache = loadNotifiedCache();
 const FOUR_DAYS_MS = 4 * 24 * 60 * 60 * 1000;
+
+function persistNotifiedCache() {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const arr = Array.from(notifiedEventsCache);
+    const trimmed = arr.length > MAX_NOTIFIED_CACHE_ENTRIES
+      ? arr.slice(arr.length - MAX_NOTIFIED_CACHE_ENTRIES)
+      : arr;
+    if (trimmed.length !== arr.length) {
+      notifiedEventsCache.clear();
+      trimmed.forEach((k) => notifiedEventsCache.add(k));
+    }
+    localStorage.setItem(NOTIFIED_CACHE_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function markNotified(key: string) {
+  notifiedEventsCache.add(key);
+  persistNotifiedCache();
+}
 
 export function clearTaskNotificationCache(taskId: string) {
   const keysToDelete: string[] = [];
@@ -313,7 +359,10 @@ export function clearTaskNotificationCache(taskId: string) {
       keysToDelete.push(key);
     }
   });
-  keysToDelete.forEach((k) => notifiedEventsCache.delete(k));
+  if (keysToDelete.length > 0) {
+    keysToDelete.forEach((k) => notifiedEventsCache.delete(k));
+    persistNotifiedCache();
+  }
 }
 
 export function registerNotificationActionListener(handlers: {
@@ -852,7 +901,7 @@ export function checkTaskRemindersAndSchedules(
     if (shouldFireToday) {
       const briefing = buildQuadrantBriefing(tasks, quadrantConfig, now);
       if (briefing.q1Summary || briefing.q2Summary) {
-        notifiedEventsCache.add(periodicKey);
+        markNotified(periodicKey);
         try {
           localStorage.setItem(LAST_BRIEFING_DATE_KEY, todayDateStr);
         } catch {
@@ -895,72 +944,89 @@ export function checkTaskRemindersAndSchedules(
     return;
   }
 
-  // 4. Task Start Time & Deadline Reminders
+  const isNative = Capacitor.isNativePlatform();
+
+  // 4. Task Start Time & Deadline Reminders (both 15m before start and exact start time on Web & APK)
   tasks.forEach((task) => {
     if (task.status === 'done') return;
 
     const start = new Date(task.startDate).getTime();
     const end = new Date(task.endDate).getTime();
+    if (isNaN(start) && isNaN(end)) return;
 
-    const startDiffMinutes = Math.floor((start - now) / (60 * 1000));
-    const endDiffMinutes = Math.floor((end - now) / (60 * 1000));
-
-    // A) START TIME REMINDERS & NOTIFICATIONS
-    if (task.reminders && task.reminders.length > 0) {
-      task.reminders.forEach((rem) => {
-        const startRemKey = `rem-start-${task.id}-${rem.offsetMinutes}`;
-        if (!notifiedEventsCache.has(startRemKey)) {
-          if (startDiffMinutes <= rem.offsetMinutes && startDiffMinutes >= rem.offsetMinutes - 2) {
-            notifiedEventsCache.add(startRemKey);
-            if (!Capacitor.isNativePlatform()) {
-              soundService.playChime('reminder');
-            }
-            const body = buildTaskBody(task, `Inicia en ${rem.offsetMinutes} minutos.`);
-            sendPushNotification(`🚀 Inicia Pronto: ${task.title}`, { body, taskId: task.id });
-            onInAppNotification({
-              id: `notif-start-${Date.now()}-${Math.random()}`,
-              title: `🚀 Inicia Pronto: ${task.title}`,
-              body,
-              type: 'reminder',
-              timestamp: new Date().toISOString(),
-              taskId: task.id,
-            });
+    // A) START TIME REMINDERS (always includes 15 min before start + any custom reminders)
+    if (!isNaN(start)) {
+      const startOffsets = new Set<number>([15]);
+      if (task.reminders && task.reminders.length > 0) {
+        task.reminders.forEach((rem) => {
+          if (Number.isFinite(rem.offsetMinutes) && rem.offsetMinutes > 0) {
+            startOffsets.add(rem.offsetMinutes);
           }
+        });
+      }
+
+      startOffsets.forEach((offsetMinutes) => {
+        const startRemKey = `rem-start-${task.id}-${offsetMinutes}`;
+        if (notifiedEventsCache.has(startRemKey)) return;
+
+        const targetMs = start - offsetMinutes * 60 * 1000;
+        const msSinceTarget = now - targetMs;
+        if (msSinceTarget >= 0 && msSinceTarget <= 3 * 60 * 1000 && now < start) {
+          markNotified(startRemKey);
+          const remainingMins = Math.max(1, Math.ceil((start - now) / 60000));
+          const body = buildTaskBody(task, `Inicia en ${remainingMins} minuto${remainingMins === 1 ? '' : 's'}.`);
+          if (!isNative) {
+            soundService.playChime('reminder');
+            sendPushNotification(`🚀 Inicia Pronto: ${task.title}`, { body, taskId: task.id });
+          }
+          onInAppNotification({
+            id: `notif-start-${Date.now()}-${Math.random()}`,
+            title: `🚀 Inicia Pronto: ${task.title}`,
+            body,
+            type: 'reminder',
+            timestamp: new Date().toISOString(),
+            taskId: task.id,
+          });
         }
       });
-    }
 
-    // Task Start Time Exact Alert
-    const startExactKey = `start-exact-${task.id}`;
-    if (startDiffMinutes <= 0 && startDiffMinutes >= -3 && !notifiedEventsCache.has(startExactKey)) {
-      notifiedEventsCache.add(startExactKey);
-      if (!Capacitor.isNativePlatform()) {
-        soundService.playChime('reminder');
+      // Exact Start Time Alert (fires at >= startDate within 3 min window, never early)
+      const msSinceStart = now - start;
+      const startExactKey = `start-exact-${task.id}`;
+      if (msSinceStart >= 0 && msSinceStart <= 3 * 60 * 1000 && !notifiedEventsCache.has(startExactKey)) {
+        markNotified(startExactKey);
+        const body = buildTaskBody(task, `Llegó la hora de inicio programada.`);
+        if (!isNative) {
+          soundService.playChime('reminder');
+          sendPushNotification(`▶️ ¡Hora de Iniciar!: ${task.title}`, { body, taskId: task.id });
+        }
+        onInAppNotification({
+          id: `notif-startexact-${Date.now()}-${Math.random()}`,
+          title: `▶️ ¡Hora de Iniciar!: ${task.title}`,
+          body,
+          type: 'info',
+          timestamp: new Date().toISOString(),
+          taskId: task.id,
+        });
       }
-      const body = buildTaskBody(task, `Llegó la hora de inicio programada.`);
-      sendPushNotification(`▶️ ¡Hora de Iniciar!: ${task.title}`, { body, taskId: task.id });
-      onInAppNotification({
-        id: `notif-startexact-${Date.now()}-${Math.random()}`,
-        title: `▶️ ¡Hora de Iniciar!: ${task.title}`,
-        body,
-        type: 'info',
-        timestamp: new Date().toISOString(),
-        taskId: task.id,
-      });
     }
 
     // B) END TIME / DEADLINE REMINDERS & NOTIFICATIONS
-    if (task.reminders && task.reminders.length > 0) {
-      task.reminders.forEach((rem) => {
-        const endRemKey = `rem-end-${task.id}-${rem.offsetMinutes}`;
-        if (!notifiedEventsCache.has(endRemKey)) {
-          if (endDiffMinutes <= rem.offsetMinutes && endDiffMinutes >= rem.offsetMinutes - 2) {
-            notifiedEventsCache.add(endRemKey);
-            if (!Capacitor.isNativePlatform()) {
-              soundService.playChime('reminder');
-            }
+    if (!isNaN(end)) {
+      if (task.reminders && task.reminders.length > 0) {
+        task.reminders.forEach((rem) => {
+          const endRemKey = `rem-end-${task.id}-${rem.offsetMinutes}`;
+          if (notifiedEventsCache.has(endRemKey)) return;
+
+          const targetEndMs = end - rem.offsetMinutes * 60 * 1000;
+          const msSinceTarget = now - targetEndMs;
+          if (msSinceTarget >= 0 && msSinceTarget <= 3 * 60 * 1000 && now < end) {
+            markNotified(endRemKey);
             const body = buildTaskBody(task, `Faltan ${rem.offsetMinutes} minutos para la fecha límite.`);
-            sendPushNotification(`⏰ Recordatorio Vencimiento: ${task.title}`, { body, taskId: task.id });
+            if (!isNative) {
+              soundService.playChime('reminder');
+              sendPushNotification(`⏰ Recordatorio Vencimiento: ${task.title}`, { body, taskId: task.id });
+            }
             onInAppNotification({
               id: `notif-end-${Date.now()}-${Math.random()}`,
               title: `Recordatorio: ${task.title}`,
@@ -970,46 +1036,47 @@ export function checkTaskRemindersAndSchedules(
               taskId: task.id,
             });
           }
+        });
+      }
+
+      // Imminent warning (< 15 min to deadline)
+      const endDiffMinutes = Math.ceil((end - now) / (60 * 1000));
+      const imminentKey = `imminent-${task.id}`;
+      if (endDiffMinutes <= 15 && endDiffMinutes > 0 && !notifiedEventsCache.has(imminentKey)) {
+        markNotified(imminentKey);
+        const body = buildTaskBody(task, `Quedan ${endDiffMinutes} minutos para el plazo límite.`);
+        if (!isNative) {
+          soundService.playChime('reminder');
+          sendPushNotification(`⚠️ Vencimiento Próximo: ${task.title}`, { body, taskId: task.id });
         }
-      });
-    }
-
-    // Imminent warning (< 15 min to deadline)
-    const imminentKey = `imminent-${task.id}`;
-    if (endDiffMinutes <= 15 && endDiffMinutes > 0 && !notifiedEventsCache.has(imminentKey)) {
-      notifiedEventsCache.add(imminentKey);
-      if (!Capacitor.isNativePlatform()) {
-        soundService.playChime('reminder');
+        onInAppNotification({
+          id: `notif-${Date.now()}-${Math.random()}`,
+          title: `Vencimiento Próximo: ${task.title}`,
+          body,
+          type: 'warning',
+          timestamp: new Date().toISOString(),
+          taskId: task.id,
+        });
       }
-      const body = buildTaskBody(task, `Quedan ${endDiffMinutes} minutos para el plazo límite.`);
-      sendPushNotification(`⚠️ Vencimiento Próximo: ${task.title}`, { body, taskId: task.id });
-      onInAppNotification({
-        id: `notif-${Date.now()}-${Math.random()}`,
-        title: `Vencimiento Próximo: ${task.title}`,
-        body,
-        type: 'warning',
-        timestamp: new Date().toISOString(),
-        taskId: task.id,
-      });
-    }
 
-    // Overdue (Black Tier)
-    const overdueKey = `overdue-${task.id}`;
-    if (now >= end && !notifiedEventsCache.has(overdueKey)) {
-      notifiedEventsCache.add(overdueKey);
-      if (!Capacitor.isNativePlatform()) {
-        soundService.playChime('overdue');
+      // Overdue (Black Tier)
+      const overdueKey = `overdue-${task.id}`;
+      if (now >= end && !notifiedEventsCache.has(overdueKey)) {
+        markNotified(overdueKey);
+        const body = buildTaskBody(task, `Fecha límite superada.`);
+        if (!isNative || now - end > 3 * 60 * 1000) {
+          if (!isNative) soundService.playChime('overdue');
+          sendPushNotification(`🚨 Tarea Vencida: ${task.title}`, { body, taskId: task.id });
+        }
+        onInAppNotification({
+          id: `notif-${Date.now()}-${Math.random()}`,
+          title: `🚨 Tarea Vencida: ${task.title}`,
+          body,
+          type: 'overdue',
+          timestamp: new Date().toISOString(),
+          taskId: task.id,
+        });
       }
-      const body = buildTaskBody(task, `Fecha límite superada.`);
-      sendPushNotification(`🚨 Tarea Vencida: ${task.title}`, { body, taskId: task.id });
-      onInAppNotification({
-        id: `notif-${Date.now()}-${Math.random()}`,
-        title: `🚨 Tarea Vencida: ${task.title}`,
-        body,
-        type: 'overdue',
-        timestamp: new Date().toISOString(),
-        taskId: task.id,
-      });
     }
   });
 }
@@ -1038,8 +1105,8 @@ export async function scheduleTaskOSNotifications(
     const now = Date.now();
     const briefingNotifications: any[] = [];
 
-    // 1. Schedule next 14 periodic Q1 & Q2 separate summaries at configured periodicity & time
-    const nextBriefingDates = getNextScheduledBriefingDates(scheduleConfig, now, 14);
+    // 1. Schedule next 7 periodic Q1 & Q2 separate summaries at configured periodicity & time
+    const nextBriefingDates = getNextScheduledBriefingDates(scheduleConfig, now, 7);
     nextBriefingDates.forEach((fireDate, idx) => {
       const briefing = buildQuadrantBriefing(tasks, quadrantConfig, fireDate.getTime());
       const summaries = [briefing.q1Summary, briefing.q2Summary].filter(
@@ -1081,30 +1148,24 @@ export async function scheduleTaskOSNotifications(
         const endTime = new Date(task.endDate).getTime();
         const body = buildTaskBody(task);
 
-        if (startTime > now) {
-          individualAlerts.push({
-            fireAt: startTime,
-            payload: {
-              title: `▶️ ¡Hora de Iniciar!: ${task.title}`,
-              body,
-              channelId: ALERT_CHANNEL_ID,
-              smallIcon: 'ic_stat_kronotask',
-              iconColor: '#2563eb',
-              actionTypeId: TASK_TIME_ACTION_TYPE_ID,
-              extra: { taskId: task.id },
-              schedule: { at: new Date(startTime), allowWhileIdle: true },
-            },
-          });
-        }
+        if (!isNaN(startTime)) {
+          // Always schedule 15 min before start + any custom reminders
+          const startOffsets = new Set<number>([15]);
+          if (task.reminders) {
+            task.reminders.forEach((rem) => {
+              if (Number.isFinite(rem.offsetMinutes) && rem.offsetMinutes > 0) {
+                startOffsets.add(rem.offsetMinutes);
+              }
+            });
+          }
 
-        if (task.reminders) {
-          task.reminders.forEach((rem) => {
-            const remTime = startTime - rem.offsetMinutes * 60 * 1000;
+          startOffsets.forEach((offsetMinutes) => {
+            const remTime = startTime - offsetMinutes * 60 * 1000;
             if (remTime > now) {
               individualAlerts.push({
                 fireAt: remTime,
                 payload: {
-                  title: `🚀 Recordatorio (Faltan ${rem.offsetMinutes}m): ${task.title}`,
+                  title: `🚀 Inicia en ${offsetMinutes}m: ${task.title}`,
                   body,
                   channelId: ALERT_CHANNEL_ID,
                   smallIcon: 'ic_stat_kronotask',
@@ -1116,49 +1177,67 @@ export async function scheduleTaskOSNotifications(
               });
             }
           });
+
+          if (startTime > now) {
+            individualAlerts.push({
+              fireAt: startTime,
+              payload: {
+                title: `▶️ ¡Hora de Iniciar!: ${task.title}`,
+                body,
+                channelId: ALERT_CHANNEL_ID,
+                smallIcon: 'ic_stat_kronotask',
+                iconColor: '#2563eb',
+                actionTypeId: TASK_TIME_ACTION_TYPE_ID,
+                extra: { taskId: task.id },
+                schedule: { at: new Date(startTime), allowWhileIdle: true },
+              },
+            });
+          }
         }
 
-        if (endTime > now) {
-          individualAlerts.push({
-            fireAt: endTime,
-            payload: {
-              title: `⚠️ Fecha Límite: ${task.title}`,
-              body,
-              channelId: ALERT_CHANNEL_ID,
-              smallIcon: 'ic_stat_kronotask',
-              iconColor: '#2563eb',
-              actionTypeId: TASK_TIME_ACTION_TYPE_ID,
-              extra: { taskId: task.id },
-              schedule: { at: new Date(endTime), allowWhileIdle: true },
-            },
-          });
-        }
+        if (!isNaN(endTime)) {
+          if (endTime > now) {
+            individualAlerts.push({
+              fireAt: endTime,
+              payload: {
+                title: `⚠️ Fecha Límite: ${task.title}`,
+                body,
+                channelId: ALERT_CHANNEL_ID,
+                smallIcon: 'ic_stat_kronotask',
+                iconColor: '#2563eb',
+                actionTypeId: TASK_TIME_ACTION_TYPE_ID,
+                extra: { taskId: task.id },
+                schedule: { at: new Date(endTime), allowWhileIdle: true },
+              },
+            });
+          }
 
-        if (task.reminders) {
-          task.reminders.forEach((rem) => {
-            const remEnd = endTime - rem.offsetMinutes * 60 * 1000;
-            if (remEnd > now) {
-              individualAlerts.push({
-                fireAt: remEnd,
-                payload: {
-                  title: `⏰ Recordatorio Entrega (${rem.offsetMinutes}m): ${task.title}`,
-                  body,
-                  channelId: ALERT_CHANNEL_ID,
-                  smallIcon: 'ic_stat_kronotask',
-                  iconColor: '#2563eb',
-                  actionTypeId: TASK_TIME_ACTION_TYPE_ID,
-                  extra: { taskId: task.id },
-                  schedule: { at: new Date(remEnd), allowWhileIdle: true },
-                },
-              });
-            }
-          });
+          if (task.reminders) {
+            task.reminders.forEach((rem) => {
+              const remEnd = endTime - rem.offsetMinutes * 60 * 1000;
+              if (remEnd > now && Math.abs(remEnd - startTime) > 60_000) {
+                individualAlerts.push({
+                  fireAt: remEnd,
+                  payload: {
+                    title: `⏰ Recordatorio Entrega (${rem.offsetMinutes}m): ${task.title}`,
+                    body,
+                    channelId: ALERT_CHANNEL_ID,
+                    smallIcon: 'ic_stat_kronotask',
+                    iconColor: '#2563eb',
+                    actionTypeId: TASK_TIME_ACTION_TYPE_ID,
+                    extra: { taskId: task.id },
+                    schedule: { at: new Date(remEnd), allowWhileIdle: true },
+                  },
+                });
+              }
+            });
+          }
         }
       });
     }
 
     individualAlerts.sort((a, b) => a.fireAt - b.fireAt);
-    const maxIndividualSlots = Math.max(0, 50 - briefingNotifications.length);
+    const maxIndividualSlots = Math.max(0, 80 - briefingNotifications.length);
     const scheduledIndividual = individualAlerts
       .slice(0, maxIndividualSlots)
       .map((item, idx) => ({

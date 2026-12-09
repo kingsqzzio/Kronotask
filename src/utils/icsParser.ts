@@ -10,6 +10,23 @@ export interface ParsedIcsEvent {
   calendarName: string;
 }
 
+export interface ParsedIcsResult {
+  events: ParsedIcsEvent[];
+  cancelledEventIds: string[];
+  cancelledUidPrefixes: string[];
+  calendarName: string;
+}
+
+interface RawIcsProp {
+  value: string;
+  params: string;
+}
+
+interface RawVEvent {
+  props: Record<string, RawIcsProp>;
+  exdates: RawIcsProp[];
+}
+
 function unfoldIcsLines(raw: string): string[] {
   const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const rawLines = normalized.split('\n');
@@ -100,7 +117,6 @@ function parseIcsDateValue(rawValue: string, paramsStr: string): { date: Date; i
 
   if (tzResolved) {
     try {
-      // Compute offset for target IANA timezone when supported
       const utcGuess = Date.UTC(year, month, day, hour, minute, second);
       const formatter = new Intl.DateTimeFormat('en-US', {
         timeZone: tzResolved,
@@ -154,18 +170,90 @@ function parseRRule(rruleRaw: string): { freq: 'DAILY' | 'WEEKLY' | 'MONTHLY'; i
   return { freq, interval, count, until: untilParsed?.date };
 }
 
-export function parseIcsContent(
+function localYmd(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function extractCommonEventFields(current: Record<string, RawIcsProp>) {
+  const title = unescapeIcsText(current.SUMMARY?.value || 'Evento sin título');
+  const rawDesc = unescapeIcsText(current.DESCRIPTION?.value || '');
+  const location = unescapeIcsText(current.LOCATION?.value || '');
+  const teamsUrlProp = current['X-MICROSOFT-SKYPETEAMSMEETINGURL']?.value?.trim();
+  const googleConfProp = current['X-GOOGLE-CONFERENCE']?.value?.trim();
+  const urlProp = current.URL?.value?.trim();
+
+  const meetingUrl =
+    teamsUrlProp ||
+    googleConfProp ||
+    extractMeetingLink(`${location}\n${rawDesc}`) ||
+    (urlProp && /^https?:\/\//i.test(urlProp) ? urlProp : undefined);
+
+  let organizer = '';
+  if (current.ORGANIZER) {
+    const cnMatch = current.ORGANIZER.params.match(/CN=([^;:]+)/i);
+    organizer = cnMatch
+      ? unescapeIcsText(cnMatch[1].replace(/^"|"$/g, ''))
+      : current.ORGANIZER.value.replace(/^mailto:/i, '').trim();
+  }
+
+  const descParts: string[] = [];
+  if (organizer) descParts.push(`Organizador: ${organizer}`);
+  if (location) descParts.push(`Ubicación: ${location}`);
+  if (rawDesc) descParts.push(rawDesc);
+
+  return {
+    title,
+    description: descParts.join('\n\n'),
+    meetingUrl,
+    location: location || undefined,
+    organizer: organizer || undefined,
+  };
+}
+
+function parseStartAndEnd(current: Record<string, RawIcsProp>): { startDate: Date; endDate: Date; isAllDay: boolean } | null {
+  const dtStartRaw = current.DTSTART;
+  if (!dtStartRaw) return null;
+  const startParsed = parseIcsDateValue(dtStartRaw.value, dtStartRaw.params);
+  if (!startParsed) return null;
+
+  let endDate: Date;
+  if (current.DTEND) {
+    const endParsed = parseIcsDateValue(current.DTEND.value, current.DTEND.params);
+    if (endParsed) {
+      endDate = startParsed.isAllDay
+        ? new Date(endParsed.date.getTime() - 60 * 1000)
+        : endParsed.date;
+    } else {
+      endDate = new Date(startParsed.date.getTime() + 60 * 60 * 1000);
+    }
+  } else {
+    endDate = startParsed.isAllDay
+      ? new Date(startParsed.date.getTime() + 12 * 60 * 60 * 1000)
+      : new Date(startParsed.date.getTime() + 60 * 60 * 1000);
+  }
+
+  if (endDate.getTime() <= startParsed.date.getTime()) {
+    endDate = new Date(startParsed.date.getTime() + 30 * 60 * 1000);
+  }
+
+  return { startDate: startParsed.date, endDate, isAllDay: startParsed.isAllDay };
+}
+
+export function parseIcsContentDetailed(
   icsRaw: string,
   calendarName: string,
   windowStartMs: number,
   windowEndMs: number
-): ParsedIcsEvent[] {
+): ParsedIcsResult {
   const lines = unfoldIcsLines(icsRaw);
-  const events: ParsedIcsEvent[] = [];
+  const rawEvents: RawVEvent[] = [];
+  let calTitle = calendarName;
 
   let inEvent = false;
-  let current: Record<string, { value: string; params: string }> = {};
-  let calTitle = calendarName;
+  let current: RawVEvent = { props: {}, exdates: [] };
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -179,122 +267,13 @@ export function parseIcsContent(
 
     if (trimmed.toUpperCase() === 'BEGIN:VEVENT') {
       inEvent = true;
-      current = {};
+      current = { props: {}, exdates: [] };
       continue;
     }
 
     if (trimmed.toUpperCase() === 'END:VEVENT') {
       inEvent = false;
-      const status = current.STATUS?.value?.toUpperCase() || '';
-      if (status === 'CANCELLED') continue;
-
-      const dtStartRaw = current.DTSTART;
-      if (!dtStartRaw) continue;
-      const startParsed = parseIcsDateValue(dtStartRaw.value, dtStartRaw.params);
-      if (!startParsed) continue;
-
-      let endDate: Date;
-      if (current.DTEND) {
-        const endParsed = parseIcsDateValue(current.DTEND.value, current.DTEND.params);
-        if (endParsed) {
-          endDate = startParsed.isAllDay
-            ? new Date(endParsed.date.getTime() - 60 * 1000)
-            : endParsed.date;
-        } else {
-          endDate = new Date(startParsed.date.getTime() + 60 * 60 * 1000);
-        }
-      } else {
-        endDate = startParsed.isAllDay
-          ? new Date(startParsed.date.getTime() + 12 * 60 * 60 * 1000)
-          : new Date(startParsed.date.getTime() + 60 * 60 * 1000);
-      }
-
-      if (endDate.getTime() <= startParsed.date.getTime()) {
-        endDate = new Date(startParsed.date.getTime() + 30 * 60 * 1000);
-      }
-
-      const durationMs = endDate.getTime() - startParsed.date.getTime();
-      const baseUid = (current.UID?.value || `${startParsed.date.toISOString()}-${current.SUMMARY?.value || ''}`).trim();
-      const recurrenceId = current['RECURRENCE-ID']?.value?.trim() || '';
-      const title = unescapeIcsText(current.SUMMARY?.value || 'Evento sin título');
-      const rawDesc = unescapeIcsText(current.DESCRIPTION?.value || '');
-      const location = unescapeIcsText(current.LOCATION?.value || '');
-      const teamsUrlProp = current['X-MICROSOFT-SKYPETEAMSMEETINGURL']?.value?.trim();
-      const googleConfProp = current['X-GOOGLE-CONFERENCE']?.value?.trim();
-      const urlProp = current.URL?.value?.trim();
-
-      const meetingUrl =
-        teamsUrlProp ||
-        googleConfProp ||
-        extractMeetingLink(`${location}\n${rawDesc}`) ||
-        (urlProp && /^https?:\/\//i.test(urlProp) ? urlProp : undefined);
-
-      let organizer = '';
-      if (current.ORGANIZER) {
-        const cnMatch = current.ORGANIZER.params.match(/CN=([^;:]+)/i);
-        organizer = cnMatch
-          ? unescapeIcsText(cnMatch[1].replace(/^"|"$/g, ''))
-          : current.ORGANIZER.value.replace(/^mailto:/i, '').trim();
-      }
-
-      const descParts: string[] = [];
-      if (organizer) descParts.push(`Organizador: ${organizer}`);
-      if (location) descParts.push(`Ubicación: ${location}`);
-      if (rawDesc) descParts.push(rawDesc);
-      const description = descParts.join('\n\n');
-
-      const rrule = current.RRULE ? parseRRule(current.RRULE.value) : null;
-      if (rrule && !recurrenceId) {
-        let cursorStart = new Date(startParsed.date.getTime());
-        const hardMaxCount = Math.min(rrule.count || 60, 60);
-        for (let idx = 0; idx < hardMaxCount; idx++) {
-          const ms = cursorStart.getTime();
-          if (ms > windowEndMs) break;
-          if (rrule.until && ms > rrule.until.getTime()) break;
-
-          const occEndMs = ms + durationMs;
-          if (occEndMs >= windowStartMs) {
-            const occDateTag = cursorStart.toISOString().slice(0, 10);
-            events.push({
-              externalEventId: `${baseUid}::${occDateTag}`,
-              title,
-              description,
-              startDate: new Date(ms).toISOString(),
-              endDate: new Date(occEndMs).toISOString(),
-              meetingUrl,
-              location: location || undefined,
-              organizer: organizer || undefined,
-              calendarName: calTitle,
-            });
-          }
-
-          if (rrule.freq === 'DAILY') {
-            cursorStart = new Date(cursorStart.getTime() + rrule.interval * 24 * 60 * 60 * 1000);
-          } else if (rrule.freq === 'WEEKLY') {
-            cursorStart = new Date(cursorStart.getTime() + rrule.interval * 7 * 24 * 60 * 60 * 1000);
-          } else {
-            const nextM = new Date(cursorStart.getTime());
-            nextM.setMonth(nextM.getMonth() + rrule.interval);
-            cursorStart = nextM;
-          }
-        }
-      } else {
-        const ms = startParsed.date.getTime();
-        const endMs = endDate.getTime();
-        if (endMs >= windowStartMs && ms <= windowEndMs) {
-          events.push({
-            externalEventId: recurrenceId ? `${baseUid}::${recurrenceId}` : baseUid,
-            title,
-            description,
-            startDate: startParsed.date.toISOString(),
-            endDate: endDate.toISOString(),
-            meetingUrl,
-            location: location || undefined,
-            organizer: organizer || undefined,
-            calendarName: calTitle,
-          });
-        }
-      }
+      rawEvents.push(current);
       continue;
     }
 
@@ -308,8 +287,202 @@ export function parseIcsContent(
     const propName = (semiIdx >= 0 ? keyAndParams.slice(0, semiIdx) : keyAndParams).toUpperCase();
     const params = semiIdx >= 0 ? keyAndParams.slice(semiIdx + 1) : '';
 
-    current[propName] = { value, params };
+    if (propName === 'EXDATE') {
+      current.exdates.push({ value, params });
+    } else {
+      current.props[propName] = { value, params };
+    }
   }
 
-  return events;
+  const events: ParsedIcsEvent[] = [];
+  const cancelledEventIdSet = new Set<string>();
+  const cancelledUidPrefixSet = new Set<string>();
+
+  interface OverrideEntry {
+    rawRecId: string;
+    recMs: number;
+    recOccDateTag: string;
+    isAllDay: boolean;
+    cancelled: boolean;
+    raw: RawVEvent;
+  }
+
+  const overridesByUid = new Map<string, OverrideEntry[]>();
+  const regularAndMasterEvents: RawVEvent[] = [];
+
+  // Pass 1: separate RECURRENCE-ID overrides from master / single events
+  for (const raw of rawEvents) {
+    const recProp = raw.props['RECURRENCE-ID'];
+    const uidRaw = raw.props.UID?.value?.trim();
+    if (recProp && uidRaw) {
+      const recParsed = parseIcsDateValue(recProp.value, recProp.params);
+      if (recParsed) {
+        const status = raw.props.STATUS?.value?.toUpperCase().trim() || '';
+        const recOccDateTag = recParsed.date.toISOString().slice(0, 10);
+        const list = overridesByUid.get(uidRaw) || [];
+        list.push({
+          rawRecId: recProp.value.trim(),
+          recMs: recParsed.date.getTime(),
+          recOccDateTag,
+          isAllDay: recParsed.isAllDay,
+          cancelled: status === 'CANCELLED',
+          raw,
+        });
+        overridesByUid.set(uidRaw, list);
+        if (status === 'CANCELLED') {
+          cancelledEventIdSet.add(`${uidRaw}::${recOccDateTag}`);
+          cancelledEventIdSet.add(`${uidRaw}::${recProp.value.trim()}`);
+        }
+        continue;
+      }
+    }
+    regularAndMasterEvents.push(raw);
+  }
+
+  // Pass 2: process master / single events
+  for (const raw of regularAndMasterEvents) {
+    const { props, exdates } = raw;
+    const status = props.STATUS?.value?.toUpperCase().trim() || '';
+    const dtInfo = parseStartAndEnd(props);
+    const baseUid = (
+      props.UID?.value ||
+      (dtInfo ? `${dtInfo.startDate.toISOString()}-${props.SUMMARY?.value || ''}` : props.SUMMARY?.value || '')
+    ).trim();
+
+    if (status === 'CANCELLED') {
+      if (baseUid) {
+        if (props.RRULE) {
+          cancelledUidPrefixSet.add(`${baseUid}::`);
+        } else {
+          cancelledEventIdSet.add(baseUid);
+        }
+      }
+      continue;
+    }
+
+    if (!dtInfo) continue;
+
+    const { startDate, endDate, isAllDay } = dtInfo;
+    const durationMs = endDate.getTime() - startDate.getTime();
+    const fields = extractCommonEventFields(props);
+    const rrule = props.RRULE ? parseRRule(props.RRULE.value) : null;
+
+    if (rrule) {
+      // Collect EXDATE exclusions
+      const excludedEntries: { ms: number; dateTag: string; localDate: string; isAllDay: boolean }[] = [];
+      for (const ex of exdates) {
+        const parts = ex.value.split(',').map((s) => s.trim()).filter(Boolean);
+        for (const p of parts) {
+          const parsedEx = parseIcsDateValue(p, ex.params);
+          if (parsedEx) {
+            const dateTag = parsedEx.date.toISOString().slice(0, 10);
+            excludedEntries.push({
+              ms: parsedEx.date.getTime(),
+              dateTag,
+              localDate: localYmd(parsedEx.date),
+              isAllDay: parsedEx.isAllDay,
+            });
+            cancelledEventIdSet.add(`${baseUid}::${dateTag}`);
+          }
+        }
+      }
+
+      const uidOverrides = overridesByUid.get(baseUid) || [];
+      let cursorStart = new Date(startDate.getTime());
+      const hardMaxCount = Math.min(rrule.count || 90, 90);
+
+      for (let idx = 0; idx < hardMaxCount; idx++) {
+        const ms = cursorStart.getTime();
+        if (ms > windowEndMs) break;
+        if (rrule.until && ms > rrule.until.getTime()) break;
+
+        const occDateTag = cursorStart.toISOString().slice(0, 10);
+        const occLocalDate = localYmd(cursorStart);
+
+        const isExcludedByExdate = excludedEntries.some(
+          (ex) =>
+            Math.abs(ex.ms - ms) <= 120_000 ||
+            ((ex.isAllDay || isAllDay) && (ex.dateTag === occDateTag || ex.localDate === occLocalDate))
+        );
+
+        const hasOverride = uidOverrides.some(
+          (ov) =>
+            Math.abs(ov.recMs - ms) <= 120_000 ||
+            ov.recOccDateTag === occDateTag
+        );
+
+        const occEndMs = ms + durationMs;
+        if (!isExcludedByExdate && !hasOverride && occEndMs >= windowStartMs) {
+          events.push({
+            externalEventId: `${baseUid}::${occDateTag}`,
+            ...fields,
+            startDate: new Date(ms).toISOString(),
+            endDate: new Date(occEndMs).toISOString(),
+            calendarName: calTitle,
+          });
+        }
+
+        if (rrule.freq === 'DAILY') {
+          cursorStart = new Date(cursorStart.getTime() + rrule.interval * 24 * 60 * 60 * 1000);
+        } else if (rrule.freq === 'WEEKLY') {
+          cursorStart = new Date(cursorStart.getTime() + rrule.interval * 7 * 24 * 60 * 60 * 1000);
+        } else {
+          const nextM = new Date(cursorStart.getTime());
+          nextM.setMonth(nextM.getMonth() + rrule.interval);
+          cursorStart = nextM;
+        }
+      }
+    } else {
+      const ms = startDate.getTime();
+      const endMs = endDate.getTime();
+      if (endMs >= windowStartMs && ms <= windowEndMs) {
+        events.push({
+          externalEventId: baseUid,
+          ...fields,
+          startDate: startDate.toISOString(),
+          endDate: endDate.toISOString(),
+          calendarName: calTitle,
+        });
+      }
+    }
+  }
+
+  // Pass 3: emit active RECURRENCE-ID overrides using deterministic `${baseUid}::${recOccDateTag}` IDs
+  for (const [uid, list] of overridesByUid.entries()) {
+    for (const ov of list) {
+      if (ov.cancelled) continue;
+      const dtInfo = parseStartAndEnd(ov.raw.props);
+      if (!dtInfo) continue;
+
+      const ms = dtInfo.startDate.getTime();
+      const endMs = dtInfo.endDate.getTime();
+      if (endMs >= windowStartMs && ms <= windowEndMs) {
+        const fields = extractCommonEventFields(ov.raw.props);
+        events.push({
+          externalEventId: `${uid}::${ov.recOccDateTag}`,
+          ...fields,
+          startDate: dtInfo.startDate.toISOString(),
+          endDate: dtInfo.endDate.toISOString(),
+          calendarName: calTitle,
+        });
+      }
+    }
+  }
+
+  return {
+    events,
+    cancelledEventIds: Array.from(cancelledEventIdSet),
+    cancelledUidPrefixes: Array.from(cancelledUidPrefixSet),
+    calendarName: calTitle,
+  };
 }
+
+export function parseIcsContent(
+  icsRaw: string,
+  calendarName: string,
+  windowStartMs: number,
+  windowEndMs: number
+): ParsedIcsEvent[] {
+  return parseIcsContentDetailed(icsRaw, calendarName, windowStartMs, windowEndMs).events;
+}
+

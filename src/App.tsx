@@ -966,12 +966,25 @@ export default function App() {
       runCheck();
     }, 10000);
 
-    return () => clearInterval(interval);
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        runCheck();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+    };
   }, []);
 
   const handleRunCalendarSync = async (
     mode: 'auto' | 'manual' = 'manual',
-    overrideSettings?: CalendarSyncSettings
+    overrideSettings?: CalendarSyncSettings,
+    options?: { silentIfNoChanges?: boolean }
   ) => {
     const activeSettings = overrideSettings || calendarSyncSettingsRef.current;
     if (!activeSettings.masterEnabled) return;
@@ -982,7 +995,9 @@ export default function App() {
 
     isCalendarSyncingRef.current = true;
     setIsCalendarSyncing(true);
-    setCalendarSyncFeedback(null);
+    if (!options?.silentIfNoChanges) {
+      setCalendarSyncFeedback(null);
+    }
 
     const todayKey = getLocalDateKey();
     if (mode === 'auto') {
@@ -1001,7 +1016,9 @@ export default function App() {
       });
 
       if (result.skipped) {
-        setCalendarSyncFeedback({ message: result.reason || 'Sincronización omitida.', isError: false });
+        if (!options?.silentIfNoChanges) {
+          setCalendarSyncFeedback({ message: result.reason || 'Sincronización omitida.', isError: false });
+        }
         return;
       }
 
@@ -1017,7 +1034,14 @@ export default function App() {
         }
       }
 
-      const summaryText = `${result.createdCount} creadas · ${result.updatedCount} actualizadas`;
+      const summaryParts = [
+        `${result.createdCount} creadas`,
+        `${result.updatedCount} actualizadas`,
+      ];
+      if (result.removedCount > 0) {
+        summaryParts.push(`${result.removedCount} eliminadas`);
+      }
+      const summaryText = summaryParts.join(' · ');
       const nowIso = new Date().toISOString();
       const updatedCfg: CalendarSyncSettings = {
         ...calendarSyncSettingsRef.current,
@@ -1037,22 +1061,27 @@ export default function App() {
       };
       handleCalendarSyncSettingsChange(updatedCfg);
 
+      const hasChanges = result.createdCount > 0 || result.updatedCount > 0 || result.removedCount > 0;
       if (result.errors.length > 0) {
-        setCalendarSyncFeedback({
-          message: `${summaryText} (${result.errors.join(' · ')})`,
-          isError: result.createdCount === 0 && result.updatedCount === 0,
-        });
-      } else {
+        if (!options?.silentIfNoChanges || hasChanges) {
+          setCalendarSyncFeedback({
+            message: `${summaryText} (${result.errors.join(' · ')})`,
+            isError: result.createdCount === 0 && result.updatedCount === 0 && result.removedCount === 0,
+          });
+        }
+      } else if (!options?.silentIfNoChanges || hasChanges) {
         setCalendarSyncFeedback({
           message: `Sincronización completada: ${summaryText} (${result.providerMessages.join(' · ') || 'al día'}).`,
           isError: false,
         });
       }
     } catch (err: any) {
-      setCalendarSyncFeedback({
-        message: err?.message || 'Error al sincronizar calendarios.',
-        isError: true,
-      });
+      if (!options?.silentIfNoChanges) {
+        setCalendarSyncFeedback({
+          message: err?.message || 'Error al sincronizar calendarios.',
+          isError: true,
+        });
+      }
     } finally {
       isCalendarSyncingRef.current = false;
       setIsCalendarSyncing(false);
@@ -1255,26 +1284,51 @@ export default function App() {
     });
   };
 
-  // Strict Opt-In Daily 08:30 AM Auto-Sync Scheduler (zero constant API polling)
+  // Daily 08:30 AM + Throttled Foreground Calendar Sync (every 15 min on open/resume to catch cancelled or rescheduled meetings)
   useEffect(() => {
-    const evaluateDailyCalendarSchedule = () => {
+    const FOREGROUND_SYNC_COOLDOWN_MS = 15 * 60 * 1000;
+
+    const evaluateCalendarSync = (allowCooldownRefresh: boolean) => {
       const cfg = calendarSyncSettingsRef.current;
       if (!cfg.masterEnabled) return;
       if (!cfg.google.enabled && !cfg.ics.enabled) return;
 
       const todayKey = getLocalDateKey();
-      if (cfg.lastAutoSyncDate === todayKey) return;
-      if (!isPastDailyScheduleTime(cfg.dailyAutoSyncTime || '08:30')) return;
+      const needsDailySync =
+        cfg.lastAutoSyncDate !== todayKey &&
+        isPastDailyScheduleTime(cfg.dailyAutoSyncTime || '08:30');
 
-      handleRunCalendarSync('auto', cfg);
+      if (needsDailySync) {
+        handleRunCalendarSync('auto', cfg);
+        return;
+      }
+
+      if (allowCooldownRefresh) {
+        const lastSyncMs = cfg.lastManualSyncAt ? new Date(cfg.lastManualSyncAt).getTime() : 0;
+        const elapsed = Date.now() - (Number.isFinite(lastSyncMs) ? lastSyncMs : 0);
+        if (elapsed >= FOREGROUND_SYNC_COOLDOWN_MS) {
+          handleRunCalendarSync('auto', cfg, { silentIfNoChanges: true });
+        }
+      }
     };
 
-    const startupTimer = setTimeout(evaluateDailyCalendarSchedule, 3000);
-    const interval = setInterval(evaluateDailyCalendarSchedule, 30000);
+    const startupTimer = setTimeout(() => evaluateCalendarSync(true), 3000);
+    const interval = setInterval(() => evaluateCalendarSync(false), 30000);
+    const handleForeground = () => {
+      if (document.visibilityState === 'visible') {
+        evaluateCalendarSync(true);
+      }
+    };
+    document.addEventListener('visibilitychange', handleForeground);
+    window.addEventListener('focus', handleForeground);
+    window.addEventListener('online', handleForeground);
 
     return () => {
       clearTimeout(startupTimer);
       clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleForeground);
+      window.removeEventListener('focus', handleForeground);
+      window.removeEventListener('online', handleForeground);
     };
   }, []);
 
@@ -1960,6 +2014,7 @@ export default function App() {
     // Guardado normal de tarea única o edición solo de esta ocurrencia
     let updated: TaskItem[];
     if (exists) {
+      clearTaskNotificationCache(taskToSave.id);
       updated = tasks.map((t) => (t.id === taskToSave.id ? taskToSave : t));
     } else {
       updated = [taskToSave, ...tasks];
@@ -2465,7 +2520,14 @@ export default function App() {
     setNotificationPermission(perm);
     if (perm === 'granted') {
       soundService.playChime('reminder');
-      alert('✓ Notificaciones Push activadas. Avisos diarios y semanales listos.');
+      setConfirmModal({
+        isOpen: true,
+        title: 'Notificaciones Activadas',
+        message: 'Recibirás alertas 15 minutos antes y al iniciar tus tareas, además de tus resúmenes programados.',
+        confirmText: 'Entendido',
+        isDestructive: false,
+        onConfirm: () => setConfirmModal((prev) => ({ ...prev, isOpen: false })),
+      });
     }
   };
 
@@ -2488,6 +2550,7 @@ export default function App() {
       }
       return t;
     });
+    clearTaskNotificationCache(taskIdToMove);
     updateTasks(updated);
     if (currentUser && realtimeSyncEnabled && movedTask) {
       syncSingleTaskToCloud(currentUser, movedTask);
