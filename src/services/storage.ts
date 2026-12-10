@@ -424,6 +424,9 @@ export function loadNotificationSchedule(): NotificationScheduleConfig {
         return {
           ...DEFAULT_NOTIFICATION_SCHEDULE,
           ...parsed,
+          defaultTone: parsed.defaultTone && parsed.defaultTone.mode
+            ? parsed.defaultTone
+            : DEFAULT_NOTIFICATION_SCHEDULE.defaultTone,
         };
       }
     }

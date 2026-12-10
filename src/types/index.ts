@@ -43,11 +43,28 @@ export interface CustomTag {
   color: string;
 }
 
+export type BuiltInToneId = 'crystal' | 'marimba' | 'focus' | 'urgent' | 'zen';
+
+export interface NotificationToneSpec {
+  mode: 'preset' | 'device' | 'silent';
+  presetId?: BuiltInToneId;
+  deviceUri?: string;
+  deviceTitle?: string;
+}
+
+export interface TypeNotificationConfig {
+  enabled: boolean;
+  toneMode: 'inherit_default' | 'custom';
+  tone?: NotificationToneSpec;
+  leadMinutes?: number;
+}
+
 export interface CustomTypeDefinition {
   id: string;
   name: string;
   color: string;
   iconName?: string;
+  notificationConfig?: TypeNotificationConfig;
 }
 
 export interface CustomPriorityDefinition {
@@ -224,6 +241,7 @@ export interface NotificationScheduleConfig {
   weekDay: number; // 0 (Dom) - 6 (Sáb)
   intervalDays: number; // >= 2 when periodicity === 'every_x_days'
   includeIndividualTaskAlerts: boolean;
+  defaultTone?: NotificationToneSpec;
 }
 
 export const DEFAULT_NOTIFICATION_SCHEDULE: NotificationScheduleConfig = {
@@ -233,6 +251,7 @@ export const DEFAULT_NOTIFICATION_SCHEDULE: NotificationScheduleConfig = {
   weekDay: 1,
   intervalDays: 2,
   includeIndividualTaskAlerts: true,
+  defaultTone: { mode: 'preset', presetId: 'crystal' },
 };
 
 export type IcsImportMode = 'merge' | 'overwrite_synced' | 'overwrite_board';

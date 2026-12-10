@@ -15,8 +15,13 @@ import {
   PlanningPeriodConfig,
   CalendarSyncSettings,
   DEFAULT_CALENDAR_SYNC_SETTINGS,
+  NotificationScheduleConfig,
+  DEFAULT_NOTIFICATION_SCHEDULE,
+  TypeNotificationConfig,
 } from '../types';
 import { AccountSyncSettingsTab } from './AccountSyncSettingsTab';
+import { ToneSelector } from './ToneSelector';
+import { DEFAULT_TONE_SPEC, formatToneLabel } from '../services/notifications';
 import { LIGHT_THEMES } from '../services/storage';
 import { TIME_COLOR_LEGEND } from '../utils/timeColor';
 import { CustomDateTimePicker } from './CustomDateTimePicker';
@@ -71,6 +76,8 @@ import {
   History,
   CalendarRange,
   Calendar,
+  Bell,
+  BellOff,
 } from 'lucide-react';
 
 interface SettingsModalProps {
@@ -82,7 +89,10 @@ interface SettingsModalProps {
   onDeleteBoard: (boardId: string) => void;
   types: CustomTypeDefinition[];
   onAddType: (name: string, color: string) => void;
+  onUpdateType?: (typeId: string, patch: Partial<CustomTypeDefinition>) => void;
   onDeleteType: (typeId: string) => void;
+  notificationSchedule?: NotificationScheduleConfig;
+  onUpdateNotificationSchedule?: (config: NotificationScheduleConfig) => void;
   priorities: CustomPriorityDefinition[];
   onAddPriority: (name: string, color: string) => void;
   onDeletePriority: (priorityId: string) => void;
@@ -128,7 +138,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onDeleteBoard,
   types,
   onAddType,
+  onUpdateType,
   onDeleteType,
+  notificationSchedule = DEFAULT_NOTIFICATION_SCHEDULE,
+  onUpdateNotificationSchedule,
   priorities,
   onAddPriority,
   onDeletePriority,
@@ -168,6 +181,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     'boards' | 'accounts' | 'transfer' | 'planning' | 'types' | 'priorities' | 'tags' | 'theme'
   >(initialTab || 'boards');
   const [isSectionMenuOpen, setIsSectionMenuOpen] = useState(false);
+  const [expandedTypeNotifId, setExpandedTypeNotifId] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen && initialTab) {
@@ -526,7 +540,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     {
       id: 'types' as const,
       label: 'Tipos de Tarea',
-      description: 'Categorías y estilos visuales',
+      description: 'Categorías, tonos y alertas por tipo',
       icon: Layers,
       color: 'text-cyan-600',
       bg: 'bg-cyan-50',
@@ -1824,10 +1838,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          {/* TAB: TYPES */}
+          {/* TAB: TYPES & PER-TYPE NOTIFICATIONS */}
           {activeTab === 'types' && (
             <div className="space-y-4">
-              <form onSubmit={handleCreateType} className="p-3 bg-slate-50 rounded-2xl border border-slate-200 space-y-2">
+              {/* Global Default Tone Panel */}
+              <div className="p-3.5 bg-white rounded-xl border border-slate-200 space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                      <Bell className="w-3.5 h-3.5 text-indigo-600" />
+                      Tono Predeterminado de Notificaciones
+                    </h4>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Se usa en cualquier tipo de tarea que no tenga un tono propio asignado.
+                    </p>
+                  </div>
+                </div>
+                <ToneSelector
+                  value={notificationSchedule?.defaultTone || DEFAULT_TONE_SPEC}
+                  onChange={(nextTone) => {
+                    onUpdateNotificationSchedule?.({
+                      ...notificationSchedule,
+                      defaultTone: nextTone,
+                    });
+                  }}
+                />
+              </div>
+
+              {/* Create New Type */}
+              <form onSubmit={handleCreateType} className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
                 <span className="text-xs font-bold text-slate-700 block">Nuevo Tipo de Tarea</span>
                 <div className="flex gap-2">
                   <input
@@ -1853,27 +1892,187 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </form>
 
+              {/* Task Types List with Per-Type Notification Rules */}
               <div className="space-y-2">
-                {types.map((t) => (
-                  <div
-                    key={t.id}
-                    className="flex items-center justify-between p-2.5 rounded-xl border border-slate-200 bg-white text-xs font-bold"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="w-3 h-3 rounded-full" style={{ backgroundColor: t.color }} />
-                      <span>{t.name}</span>
+                {types.map((t) => {
+                  const cfg: TypeNotificationConfig = t.notificationConfig || {
+                    enabled: true,
+                    toneMode: 'inherit_default',
+                    leadMinutes: 15,
+                  };
+                  const isExpanded = expandedTypeNotifId === t.id;
+                  const effectiveToneLabel = !cfg.enabled
+                    ? 'Alertas pausadas'
+                    : cfg.toneMode === 'custom' && cfg.tone
+                    ? formatToneLabel(cfg.tone)
+                    : `Default (${formatToneLabel(notificationSchedule?.defaultTone || DEFAULT_TONE_SPEC)})`;
+                  const effectiveLead = cfg.leadMinutes && cfg.leadMinutes > 0 ? cfg.leadMinutes : 15;
+
+                  const updateCfg = (patch: Partial<TypeNotificationConfig>) => {
+                    onUpdateType?.(t.id, {
+                      notificationConfig: {
+                        ...cfg,
+                        ...patch,
+                      },
+                    });
+                  };
+
+                  return (
+                    <div
+                      key={t.id}
+                      className="rounded-xl border border-slate-200 bg-white p-3 transition-colors"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: t.color }} />
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-slate-900 truncate">{t.name}</div>
+                            <div className="text-[11px] text-slate-500 truncate tabular-nums">
+                              {effectiveToneLabel} · {cfg.enabled ? `${effectiveLead}m antes` : 'Sin aviso'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setExpandedTypeNotifId(isExpanded ? null : t.id)}
+                            className={`inline-flex items-center gap-1 min-h-[34px] px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition-colors whitespace-nowrap ${
+                              isExpanded
+                                ? 'bg-indigo-600 text-white border-indigo-600'
+                                : cfg.enabled === false
+                                ? 'bg-slate-100 text-slate-500 border-slate-200 hover:bg-slate-200/70'
+                                : cfg.toneMode === 'custom'
+                                ? 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100'
+                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            {cfg.enabled === false ? (
+                              <BellOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Bell className="w-3.5 h-3.5" />
+                            )}
+                            <span>{isExpanded ? 'Listo' : 'Notificación'}</span>
+                          </button>
+
+                          {types.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => onDeleteType(t.id)}
+                              className="p-2 text-slate-400 hover:text-rose-600 cursor-pointer rounded-lg hover:bg-rose-50"
+                              title="Eliminar tipo"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {isExpanded && (
+                        <div className="mt-3 pt-3 border-t border-slate-100 space-y-3">
+                          {/* Enable / Disable Alerts */}
+                          <label className="flex items-center justify-between gap-2 cursor-pointer select-none">
+                            <span className="text-xs font-semibold text-slate-800">
+                              Recibir alertas para tareas de tipo "{t.name}"
+                            </span>
+                            <input
+                              type="checkbox"
+                              checked={cfg.enabled !== false}
+                              onChange={(e) => updateCfg({ enabled: e.target.checked })}
+                              className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                            />
+                          </label>
+
+                          {cfg.enabled !== false && (
+                            <>
+                              {/* Inherit vs Custom Tone Switch */}
+                              <div className="grid grid-cols-2 gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => updateCfg({ toneMode: 'inherit_default' })}
+                                  className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold border text-center cursor-pointer transition-colors ${
+                                    cfg.toneMode !== 'custom'
+                                      ? 'bg-indigo-600 text-white border-indigo-600'
+                                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  Usar tono default
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateCfg({
+                                      toneMode: 'custom',
+                                      tone:
+                                        cfg.tone ||
+                                        notificationSchedule?.defaultTone ||
+                                        DEFAULT_TONE_SPEC,
+                                    })
+                                  }
+                                  className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-[11px] font-bold border text-center cursor-pointer transition-colors ${
+                                    cfg.toneMode === 'custom'
+                                      ? 'bg-indigo-600 text-white border-indigo-600'
+                                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  Tono propio
+                                </button>
+                              </div>
+
+                              {cfg.toneMode === 'custom' && (
+                                <ToneSelector
+                                  compact
+                                  allowSilent
+                                  value={
+                                    cfg.tone ||
+                                    notificationSchedule?.defaultTone ||
+                                    DEFAULT_TONE_SPEC
+                                  }
+                                  onChange={(nextTone) => updateCfg({ toneMode: 'custom', tone: nextTone })}
+                                />
+                              )}
+
+                              {/* Lead minutes */}
+                              <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-slate-100">
+                                <span className="text-[11px] font-semibold text-slate-600">
+                                  Aviso previo al inicio:
+                                </span>
+                                <div className="flex items-center gap-1 flex-wrap">
+                                  {[5, 15, 30, 60].map((mins) => (
+                                    <button
+                                      key={mins}
+                                      type="button"
+                                      onClick={() => updateCfg({ leadMinutes: mins })}
+                                      className={`px-2 py-1 rounded-md text-[11px] font-bold border cursor-pointer tabular-nums ${
+                                        effectiveLead === mins
+                                          ? 'bg-indigo-600 text-white border-indigo-600'
+                                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                                      }`}
+                                    >
+                                      {mins}m
+                                    </button>
+                                  ))}
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={240}
+                                    value={effectiveLead}
+                                    onChange={(e) => {
+                                      const val = Math.max(1, Math.min(240, parseInt(e.target.value, 10) || 15));
+                                      updateCfg({ leadMinutes: val });
+                                    }}
+                                    className="w-14 px-1.5 py-1 text-[11px] font-bold text-center border border-slate-300 rounded-md bg-slate-50 text-slate-800 tabular-nums"
+                                  />
+                                  <span className="text-[11px] text-slate-500">min</span>
+                                </div>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    {types.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => onDeleteType(t.id)}
-                        className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}

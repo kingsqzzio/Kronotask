@@ -545,6 +545,72 @@ export function consolidateSeriesToSingleTask(
   };
 }
 
+/**
+ * Replanifica una serie periódica desde cero cuando se modifica la fecha de inicio o fin
+ * en modo "Toda la serie": conserva los ciclos ya completados en el historial (desvinculados),
+ * elimina los ciclos pendientes anteriores, convierte la tarea editada en el ciclo 1 de una nueva serie
+ * y genera todas las repeticiones desde esas nuevas fechas.
+ */
+export function replanSeriesFromTask(
+  allTasks: TaskItem[],
+  editedTask: TaskItem,
+  originalTask: TaskItem
+): {
+  newSeriesId: string;
+  detachedCompletedTasks: TaskItem[];
+  regeneratedTasks: TaskItem[];
+  removedTaskIds: string[];
+} {
+  const oldSeriesId = originalTask.recurrenceSeriesId;
+  const oldSeriesSiblings = oldSeriesId
+    ? allTasks.filter((t) => t.recurrenceSeriesId === oldSeriesId && t.id !== editedTask.id)
+    : [];
+
+  const nowIso = new Date().toISOString();
+
+  const detachedCompletedTasks: TaskItem[] = oldSeriesSiblings
+    .filter((t) => t.status === 'done')
+    .map((t) => {
+      const detached: TaskItem = {
+        ...t,
+        recurrence: t.recurrence ? { ...t.recurrence, enabled: false } : undefined,
+        updatedAt: nowIso,
+      };
+      delete detached.recurrenceSeriesId;
+      delete detached.recurrenceIndex;
+      delete detached.recurrenceTotal;
+      return detached;
+    });
+
+  const removedTaskIds = oldSeriesSiblings
+    .filter((t) => t.status !== 'done')
+    .map((t) => t.id);
+
+  const newSeriesId = `series-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+
+  const baseSingleTask: TaskItem = {
+    ...editedTask,
+    status: editedTask.status === 'done' ? 'todo' : editedTask.status,
+    completedAt: editedTask.status === 'done' ? null : editedTask.completedAt,
+    completionOutcome: editedTask.status === 'done' ? null : editedTask.completionOutcome,
+    recurrenceSeriesId: newSeriesId,
+    recurrenceIndex: 1,
+    recurrenceTotal: undefined,
+    updatedAt: nowIso,
+  };
+
+  const regeneratedTasks = generateRecurringTaskSeries(baseSingleTask, {
+    seriesId: newSeriesId,
+  });
+
+  return {
+    newSeriesId,
+    detachedCompletedTasks,
+    regeneratedTasks,
+    removedTaskIds,
+  };
+}
+
 export function formatRecurrenceLabel(rule?: RecurrenceRule): string {
   if (!rule || !rule.enabled) return 'Sin repetición';
   const { interval, unit, weekDays, endCondition, repeatUntilDate, repeatCount } = rule;

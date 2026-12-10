@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  DEFAULT_TONE_SPEC,
   InAppNotification,
   QUADRANT_SUMMARY_ACTION_TYPE_ID,
   QuadrantSummaryPayload,
@@ -8,6 +9,7 @@ import {
   sendPushNotification,
   unwrapQuadrantToOSNotifications,
 } from '../services/notifications';
+import { ToneSelector } from './ToneSelector';
 import {
   NotificationPeriodicity,
   NotificationScheduleConfig,
@@ -392,6 +394,18 @@ export const NotificationsModal: React.FC<NotificationsModalProps> = ({
                     <Send className="w-3 h-3" />
                     <span>{testSentFeedback ? '✓ Enviado' : 'Probar resumen'}</span>
                   </button>
+                </div>
+
+                {/* Default Notification Tone */}
+                <div className="pt-2.5 border-t border-slate-100 space-y-2">
+                  <span className="text-[11px] font-bold text-slate-600 block">
+                    Tono predeterminado (para tipos sin tono personalizado)
+                  </span>
+                  <ToneSelector
+                    compact
+                    value={scheduleConfig.defaultTone || DEFAULT_TONE_SPEC}
+                    onChange={(nextTone) => updateField('defaultTone', nextTone)}
+                  />
                 </div>
 
                 {/* Live Preview of Q1 + Compact Q2 */}

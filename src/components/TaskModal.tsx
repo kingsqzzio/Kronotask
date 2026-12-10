@@ -292,6 +292,33 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const spanDays = spanHours / 24;
   const isMicrotaskMode = recurrenceEnabled && !task?.recurrenceSeriesId && spanDays > 2;
 
+  const seriesDatesChanged = useMemo(() => {
+    if (!task?.recurrenceSeriesId || !startDate || !endDate) return false;
+    const origStartLocal = toDateTimeLocal(new Date(task.startDate));
+    const origEndLocal = toDateTimeLocal(new Date(task.endDate));
+    return startDate !== origStartLocal || endDate !== origEndLocal;
+  }, [task?.recurrenceSeriesId, task?.startDate, task?.endDate, startDate, endDate]);
+
+  useEffect(() => {
+    if (!isOpen || !task?.recurrenceSeriesId || seriesEditScope !== 'series') return;
+    if (!recurrenceEnabled || recurrenceEndCondition !== 'until_date' || untilDateTouchedManually) return;
+    const newStartMs = new Date(startDate).getTime();
+    const currentUntilMs = new Date(recurrenceUntilDate).getTime();
+    if (!isNaN(newStartMs) && (isNaN(currentUntilMs) || currentUntilMs < newStartMs)) {
+      const shiftedUntil = new Date(newStartMs + 90 * 24 * 60 * 60 * 1000);
+      setRecurrenceUntilDate(toDateTimeLocal(shiftedUntil));
+    }
+  }, [
+    isOpen,
+    task?.recurrenceSeriesId,
+    seriesEditScope,
+    startDate,
+    recurrenceEnabled,
+    recurrenceEndCondition,
+    recurrenceUntilDate,
+    untilDateTouchedManually,
+  ]);
+
   // Regla automática: si la planificación supera los 2 días (> 48h), deja de ser tarea continua
   // y activa automáticamente la periodicidad con microtareas de dedicación efectiva.
   useEffect(() => {
@@ -1762,6 +1789,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                       <p className="text-[10px] text-slate-500">
                         {seriesEditScope === 'single'
                           ? 'Puedes mover la fecha o extender la duración solo de este ciclo sin alterar los demás.'
+                          : seriesDatesChanged && recurrenceEnabled
+                          ? `Al guardar, se reemplazará la serie pendiente y esta tarea será el ciclo 1/${Math.max(1, previewOccurrences.length)} para replanificar desde estas nuevas fechas (conservando completadas en el historial).`
                           : 'Se recalcularán la regla de periodicidad y las fechas para toda la serie.'}
                       </p>
                     </div>
@@ -2123,6 +2152,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                   {task?.recurrenceSeriesId
                     ? seriesEditScope === 'single'
                       ? `Guardar solo ciclo ${task.recurrenceIndex || 1}/${task.recurrenceTotal || '?'}`
+                      : seriesDatesChanged && recurrenceEnabled && generateInstances
+                      ? `Replanificar serie (${Math.max(1, previewOccurrences.length)} ciclos)`
                       : 'Actualizar toda la serie'
                     : isMicrotaskMode && generateInstances && previewOccurrences.length > 1
                     ? `${isEditing ? 'Segmentar en' : 'Crear'} ${previewOccurrences.length} Microtareas`

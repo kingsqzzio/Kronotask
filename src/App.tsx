@@ -96,6 +96,7 @@ import {
   extendRecurringSeries,
   stopRecurringSeriesAfter,
   consolidateSeriesToSingleTask,
+  replanSeriesFromTask,
   RecurrenceCompletionAction,
 } from './utils/recurrence';
 import { calculateTimeLevel } from './utils/timeColor';
@@ -295,6 +296,8 @@ export default function App() {
   // Safe refs for recurring checker & native notification action handlers
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
+  const typesRef = useRef(types);
+  typesRef.current = types;
   const quadrantConfigRef = useRef(quadrantConfig);
   quadrantConfigRef.current = quadrantConfig;
   const notificationScheduleRef = useRef(notificationSchedule);
@@ -308,7 +311,12 @@ export default function App() {
     notificationScheduleRef.current = nextConfig;
     setNotificationSchedule(nextConfig);
     saveNotificationSchedule(nextConfig);
-    scheduleTaskOSNotifications(tasksRef.current, quadrantConfigRef.current, nextConfig);
+    scheduleTaskOSNotifications(
+      tasksRef.current,
+      quadrantConfigRef.current,
+      nextConfig,
+      typesRef.current
+    );
     if (currentUserRef.current && realtimeSyncEnabledRef.current) {
       syncSettingsToCloud(currentUserRef.current, { notificationSchedule: nextConfig });
     }
@@ -547,6 +555,7 @@ export default function App() {
             saveBoards(cloudSettings.boards);
           }
           if (cloudSettings.customTypes && Array.isArray(cloudSettings.customTypes)) {
+            typesRef.current = cloudSettings.customTypes;
             setTypes(cloudSettings.customTypes);
             saveCustomTypes(cloudSettings.customTypes);
           }
@@ -846,7 +855,8 @@ export default function App() {
         scheduleTaskOSNotifications(
           restoredTasks,
           restoredQuadrantConfig,
-          restoredNotificationSchedule
+          restoredNotificationSchedule,
+          restoredTypes
         );
 
         if (realtimeSyncEnabledRef.current) {
@@ -956,7 +966,8 @@ export default function App() {
           });
         },
         quadrantConfigRef.current,
-        notificationScheduleRef.current
+        notificationScheduleRef.current,
+        typesRef.current
       );
     };
 
@@ -1361,7 +1372,8 @@ export default function App() {
     scheduleTaskOSNotifications(
       nextTasks,
       quadrantConfigRef.current,
-      notificationScheduleRef.current
+      notificationScheduleRef.current,
+      typesRef.current
     );
 
     if (currentUserRef.current && realtimeSyncEnabledRef.current) {
@@ -1497,10 +1509,10 @@ export default function App() {
     return cleanup;
   }, []);
 
-  // Re-sync Android scheduled notifications whenever tasks, quadrant thresholds, or schedule config change
+  // Re-sync Android scheduled notifications whenever tasks, quadrant thresholds, schedule config, or task types change
   useEffect(() => {
-    scheduleTaskOSNotifications(tasks, quadrantConfig, notificationSchedule);
-  }, [tasks, quadrantConfig, notificationSchedule]);
+    scheduleTaskOSNotifications(tasks, quadrantConfig, notificationSchedule, types);
+  }, [tasks, quadrantConfig, notificationSchedule, types]);
 
   // Comprobar actualización únicamente en la app nativa Android (APK) y limpiar APKs de versiones previas
   const isNativeAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
@@ -1553,7 +1565,12 @@ export default function App() {
     tasksRef.current = cleanTasks;
     setTasks(cleanTasks);
     saveTasks(cleanTasks);
-    scheduleTaskOSNotifications(cleanTasks, quadrantConfigRef.current, notificationScheduleRef.current);
+    scheduleTaskOSNotifications(
+      cleanTasks,
+      quadrantConfigRef.current,
+      notificationScheduleRef.current,
+      typesRef.current
+    );
   };
 
   // Google Sign-In/Sign-Out activo en APK nativo Android y en Web directa (fuera de Kings Hub)
@@ -1928,6 +1945,40 @@ export default function App() {
     // Si la tarea tiene periodicidad habilitada y está activo el flag para generar tareas en el tablero
     if (taskToSave.recurrence?.enabled && taskToSave.recurrence.generateInstances !== false) {
       if (!exists || editScope === 'series' || !taskToSave.recurrenceSeriesId) {
+        const datesChanged = Boolean(
+          originalTask &&
+            (originalTask.startDate !== taskToSave.startDate ||
+              originalTask.endDate !== taskToSave.endDate)
+        );
+
+        // Si ya pertenecía a una serie y el usuario modificó la fecha de inicio o fin en modo "Toda la serie":
+        // conservar completadas en historial (desvinculadas), eliminar pendientes anteriores y replanificar desde cero
+        // tomando esta tarea editada como ciclo 1.
+        if (originalTask?.recurrenceSeriesId && editScope === 'series' && datesChanged) {
+          const oldSeriesId = originalTask.recurrenceSeriesId;
+          const {
+            detachedCompletedTasks,
+            regeneratedTasks,
+            removedTaskIds,
+          } = replanSeriesFromTask(tasks, taskToSave, originalTask);
+
+          removedTaskIds.forEach((id) => clearTaskNotificationCache(id));
+          clearTaskNotificationCache(taskToSave.id);
+
+          const otherTasks = tasks.filter(
+            (t) => t.recurrenceSeriesId !== oldSeriesId && t.id !== taskToSave.id
+          );
+          const updated = [...detachedCompletedTasks, ...regeneratedTasks, ...otherTasks];
+          updateTasks(updated);
+
+          if (currentUser && realtimeSyncEnabled) {
+            detachedCompletedTasks.forEach((c) => syncSingleTaskToCloud(currentUser, c));
+            regeneratedTasks.forEach((gen) => syncSingleTaskToCloud(currentUser, gen));
+            removedTaskIds.forEach((remId) => deleteSingleTaskFromCloud(currentUser, remId));
+          }
+          return;
+        }
+
         const seriesId = taskToSave.recurrenceSeriesId || `series-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
         const existingSeriesTasks = tasks.filter((t) => t.recurrenceSeriesId === seriesId);
 
@@ -1941,8 +1992,7 @@ export default function App() {
           originalTask &&
           originalTask.recurrenceIndex &&
           originalTask.recurrenceIndex > 1 &&
-          originalTask.startDate === taskToSave.startDate &&
-          originalTask.endDate === taskToSave.endDate &&
+          !datesChanged &&
           existingSeriesTasks.length > 1
         ) {
           const firstCycle = [...existingSeriesTasks].sort(
@@ -1990,6 +2040,7 @@ export default function App() {
             ...pendingGenerated.map((p) => p.id),
           ]);
           const removedFromSeries = existingSeriesTasks.filter((t) => !keepIds.has(t.id));
+          removedFromSeries.forEach((rem) => clearTaskNotificationCache(rem.id));
 
           const updated = [...completedFromSeries, ...pendingGenerated, ...otherTasks];
           updateTasks(updated);
@@ -2449,6 +2500,7 @@ export default function App() {
       color,
     };
     const updated = [...types, newType];
+    typesRef.current = updated;
     setTypes(updated);
     saveCustomTypes(updated);
     if (currentUser && realtimeSyncEnabled) {
@@ -2456,8 +2508,25 @@ export default function App() {
     }
   };
 
+  const handleUpdateType = (typeId: string, patch: Partial<CustomTypeDefinition>) => {
+    const updated = types.map((t) => (t.id === typeId ? { ...t, ...patch } : t));
+    typesRef.current = updated;
+    setTypes(updated);
+    saveCustomTypes(updated);
+    scheduleTaskOSNotifications(
+      tasksRef.current,
+      quadrantConfigRef.current,
+      notificationScheduleRef.current,
+      updated
+    );
+    if (currentUser && realtimeSyncEnabled) {
+      syncSettingsToCloud(currentUser, { customTypes: updated });
+    }
+  };
+
   const handleDeleteType = (typeId: string) => {
     const updated = types.filter((t) => t.id !== typeId);
+    typesRef.current = updated;
     setTypes(updated);
     saveCustomTypes(updated);
     if (currentUser && realtimeSyncEnabled) {
@@ -3349,7 +3418,10 @@ export default function App() {
         onDeleteBoard={handleDeleteBoard}
         types={types}
         onAddType={handleAddType}
+        onUpdateType={handleUpdateType}
         onDeleteType={handleDeleteType}
+        notificationSchedule={notificationSchedule}
+        onUpdateNotificationSchedule={handleNotificationScheduleChange}
         priorities={priorities}
         onAddPriority={handleAddPriority}
         onDeletePriority={handleDeletePriority}

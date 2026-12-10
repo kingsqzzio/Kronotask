@@ -4,6 +4,9 @@ import {
   DEFAULT_QUADRANT_CONFIG,
   NotificationScheduleConfig,
   DEFAULT_NOTIFICATION_SCHEDULE,
+  BuiltInToneId,
+  NotificationToneSpec,
+  CustomTypeDefinition,
 } from '../types';
 import { getQuadrantForTask, getDistinctTasksCount } from '../utils/prioritySort';
 import { LocalNotifications } from '@capacitor/local-notifications';
@@ -20,6 +23,33 @@ export interface InAppNotification {
   taskIds?: string[];
 }
 
+export interface BuiltInToneOption {
+  id: BuiltInToneId;
+  label: string;
+  description: string;
+}
+
+export const BUILT_IN_TONES: BuiltInToneOption[] = [
+  { id: 'crystal', label: 'Cristal Claro', description: 'Campana limpia ascendente' },
+  { id: 'marimba', label: 'Marimba Suave', description: 'Acorde cálido de tres notas' },
+  { id: 'focus', label: 'Pulso Enfoque', description: 'Doble pulso discreto' },
+  { id: 'urgent', label: 'Alerta Ejecutiva', description: 'Tríada firme para prioridad alta' },
+  { id: 'zen', label: 'Gota Zen', description: 'Resonancia armónica suave' },
+];
+
+export const DEFAULT_TONE_SPEC: NotificationToneSpec = {
+  mode: 'preset',
+  presetId: 'crystal',
+};
+
+export function formatToneLabel(tone?: NotificationToneSpec): string {
+  if (!tone) return 'Cristal Claro';
+  if (tone.mode === 'silent') return 'Silencioso';
+  if (tone.mode === 'device') return tone.deviceTitle || 'Tono del teléfono';
+  const match = BUILT_IN_TONES.find((t) => t.id === (tone.presetId || 'crystal'));
+  return match ? match.label : 'Cristal Claro';
+}
+
 interface DeviceAudioState {
   ringerMode: 'normal' | 'vibrate' | 'silent';
   isInCall: boolean;
@@ -31,6 +61,24 @@ interface DeviceAudioState {
 
 interface DeviceAudioPluginInterface {
   getAudioState(): Promise<DeviceAudioState>;
+  pickNotificationTone(options?: { currentUri?: string }): Promise<{
+    cancelled: boolean;
+    uri?: string;
+    title?: string;
+  }>;
+  previewTone(options: {
+    mode: 'preset' | 'device' | 'silent';
+    presetId?: BuiltInToneId;
+    deviceUri?: string;
+  }): Promise<{ played: boolean }>;
+  ensureSoundChannel(options: {
+    channelId: string;
+    channelName: string;
+    channelPrefix?: string;
+    mode: 'preset' | 'device' | 'silent';
+    presetId?: BuiltInToneId;
+    deviceUri?: string;
+  }): Promise<{ channelId: string }>;
 }
 
 const DeviceAudio = registerPlugin<DeviceAudioPluginInterface>('DeviceAudio');
@@ -74,6 +122,91 @@ class SoundService {
     }
   }
 
+  private playNotes(
+    notes: Array<{
+      freq: number;
+      delay: number;
+      duration: number;
+      volume: number;
+      waveform?: OscillatorType;
+    }>
+  ) {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    notes.forEach(({ freq, delay, duration, volume, waveform = 'sine' }) => {
+      if (!this.ctx) return;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = waveform;
+      osc.frequency.setValueAtTime(freq, now + delay);
+      gain.gain.setValueAtTime(volume, now + delay);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + delay + duration);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now + delay);
+      osc.stop(now + delay + duration + 0.05);
+    });
+  }
+
+  async playToneSpec(tone?: NotificationToneSpec) {
+    const resolved = tone || DEFAULT_TONE_SPEC;
+    if (resolved.mode === 'silent') return;
+
+    try {
+      if (Capacitor.isNativePlatform()) {
+        const audioState = await getNativeAudioState();
+        if (!audioState.shouldPlaySound) return;
+      }
+
+      this.initCtx();
+      if (!this.ctx) return;
+      if (this.ctx.state === 'suspended') {
+        await this.ctx.resume();
+      }
+
+      const preset: BuiltInToneId =
+        resolved.mode === 'preset' ? resolved.presetId || 'crystal' : 'crystal';
+
+      switch (preset) {
+        case 'marimba':
+          this.playNotes([
+            { freq: 523.25, delay: 0, duration: 0.22, volume: 0.14, waveform: 'triangle' },
+            { freq: 659.25, delay: 0.11, duration: 0.22, volume: 0.14, waveform: 'triangle' },
+            { freq: 783.99, delay: 0.22, duration: 0.36, volume: 0.16, waveform: 'triangle' },
+          ]);
+          break;
+        case 'focus':
+          this.playNotes([
+            { freq: 660, delay: 0, duration: 0.15, volume: 0.14, waveform: 'sine' },
+            { freq: 660, delay: 0.22, duration: 0.28, volume: 0.16, waveform: 'sine' },
+          ]);
+          break;
+        case 'urgent':
+          this.playNotes([
+            { freq: 987.77, delay: 0, duration: 0.14, volume: 0.13, waveform: 'triangle' },
+            { freq: 1318.51, delay: 0.15, duration: 0.14, volume: 0.14, waveform: 'triangle' },
+            { freq: 1567.98, delay: 0.3, duration: 0.32, volume: 0.16, waveform: 'triangle' },
+          ]);
+          break;
+        case 'zen':
+          this.playNotes([
+            { freq: 432, delay: 0, duration: 0.55, volume: 0.15, waveform: 'sine' },
+            { freq: 648, delay: 0.18, duration: 0.55, volume: 0.11, waveform: 'sine' },
+          ]);
+          break;
+        case 'crystal':
+        default:
+          this.playNotes([
+            { freq: 880, delay: 0, duration: 0.28, volume: 0.14, waveform: 'sine' },
+            { freq: 1318.5, delay: 0.09, duration: 0.45, volume: 0.16, waveform: 'sine' },
+          ]);
+          break;
+      }
+    } catch (e) {
+      console.warn('Tone spec play error:', e);
+    }
+  }
+
   async playChime(type: 'reminder' | 'overdue' | 'complete' | 'click') {
     try {
       if (Capacitor.isNativePlatform()) {
@@ -89,48 +222,20 @@ class SoundService {
         await this.ctx.resume();
       }
 
-      const now = this.ctx.currentTime;
-
       if (type === 'complete') {
-        [523.25, 659.25, 783.99, 1046.5].forEach((freq, idx) => {
-          if (!this.ctx) return;
-          const osc = this.ctx.createOscillator();
-          const gain = this.ctx.createGain();
-          osc.type = 'triangle';
-          osc.frequency.setValueAtTime(freq, now + idx * 0.08);
-          gain.gain.setValueAtTime(0.12, now + idx * 0.08);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.08 + 0.4);
-          osc.connect(gain);
-          gain.connect(this.ctx.destination);
-          osc.start(now + idx * 0.08);
-          osc.stop(now + idx * 0.08 + 0.45);
-        });
+        this.playNotes([
+          { freq: 523.25, delay: 0, duration: 0.4, volume: 0.12, waveform: 'triangle' },
+          { freq: 659.25, delay: 0.08, duration: 0.4, volume: 0.12, waveform: 'triangle' },
+          { freq: 783.99, delay: 0.16, duration: 0.4, volume: 0.12, waveform: 'triangle' },
+          { freq: 1046.5, delay: 0.24, duration: 0.4, volume: 0.12, waveform: 'triangle' },
+        ]);
       } else if (type === 'overdue') {
-        [440, 370].forEach((freq, idx) => {
-          if (!this.ctx) return;
-          const osc = this.ctx.createOscillator();
-          const gain = this.ctx.createGain();
-          osc.type = 'sawtooth';
-          osc.frequency.setValueAtTime(freq, now + idx * 0.15);
-          gain.gain.setValueAtTime(0.15, now + idx * 0.15);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.15 + 0.35);
-          osc.connect(gain);
-          gain.connect(this.ctx.destination);
-          osc.start(now + idx * 0.15);
-          osc.stop(now + idx * 0.15 + 0.4);
-        });
+        this.playNotes([
+          { freq: 440, delay: 0, duration: 0.35, volume: 0.15, waveform: 'sawtooth' },
+          { freq: 370, delay: 0.15, duration: 0.35, volume: 0.15, waveform: 'sawtooth' },
+        ]);
       } else if (type === 'reminder') {
-        const osc = this.ctx.createOscillator();
-        const gain = this.ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(880, now);
-        osc.frequency.exponentialRampToValueAtTime(1320, now + 0.1);
-        gain.gain.setValueAtTime(0.18, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
-        osc.connect(gain);
-        gain.connect(this.ctx.destination);
-        osc.start(now);
-        osc.stop(now + 0.65);
+        await this.playToneSpec(DEFAULT_TONE_SPEC);
       }
     } catch (e) {
       console.warn('Audio play error:', e);
@@ -140,12 +245,161 @@ class SoundService {
 
 export const soundService = new SoundService();
 
+export async function previewNotificationTone(tone: NotificationToneSpec): Promise<void> {
+  if (tone.mode === 'silent') return;
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const res = await DeviceAudio.previewTone({
+        mode: tone.mode,
+        presetId: tone.presetId || 'crystal',
+        deviceUri: tone.deviceUri,
+      });
+      if (res?.played) return;
+    } catch (e) {
+      console.warn('Native previewTone fallback to Web Audio:', e);
+    }
+  }
+  await soundService.playToneSpec(tone);
+}
+
+export async function pickAndroidDeviceTone(currentUri?: string): Promise<{
+  cancelled: boolean;
+  uri?: string;
+  title?: string;
+}> {
+  if (!Capacitor.isNativePlatform()) {
+    return { cancelled: true };
+  }
+  try {
+    return await DeviceAudio.pickNotificationTone({ currentUri });
+  } catch (e) {
+    console.warn('pickAndroidDeviceTone failed:', e);
+    return { cancelled: true };
+  }
+}
+
 let isChannelCreated = false;
+const ensuredCustomChannelIds = new Set<string>();
 
 const ALERT_CHANNEL_ID = 'kronotask_alerts_v2';
 const SILENT_CHANNEL_ID = 'kronotask_alerts_silent';
 export const TASK_TIME_ACTION_TYPE_ID = 'CHRONOTASK_TASK_TIME_ACTIONS';
 export const QUADRANT_SUMMARY_ACTION_TYPE_ID = 'CHRONOTASK_SUMMARY_ACTIONS';
+
+function hashShort(input: string): string {
+  let h = 5381;
+  for (let i = 0; i < input.length; i++) {
+    h = (h * 33) ^ input.charCodeAt(i);
+  }
+  return Math.abs(h >>> 0).toString(36).slice(0, 6);
+}
+
+function slugifyChannelPart(raw: string): string {
+  return (raw || 'tipo')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '')
+    .slice(0, 14) || 'tipo';
+}
+
+export function findTaskTypeDefinition(
+  taskType: string | undefined,
+  customTypes: CustomTypeDefinition[] = []
+): CustomTypeDefinition | undefined {
+  if (!taskType || customTypes.length === 0) return undefined;
+  const lower = taskType.trim().toLowerCase();
+  return (
+    customTypes.find((t) => t.id === taskType) ||
+    customTypes.find((t) => t.id.toLowerCase() === lower || t.name.trim().toLowerCase() === lower)
+  );
+}
+
+export function resolveTaskNotificationSettings(
+  task: TaskItem,
+  customTypes: CustomTypeDefinition[] = [],
+  scheduleConfig: NotificationScheduleConfig = DEFAULT_NOTIFICATION_SCHEDULE
+): {
+  enabled: boolean;
+  tone: NotificationToneSpec;
+  leadMinutes: number;
+  typeDef?: CustomTypeDefinition;
+} {
+  const typeDef = findTaskTypeDefinition(task.type, customTypes);
+  const defaultTone = scheduleConfig.defaultTone || DEFAULT_TONE_SPEC;
+  const cfg = typeDef?.notificationConfig;
+
+  if (!cfg) {
+    return {
+      enabled: true,
+      tone: defaultTone,
+      leadMinutes: 15,
+      typeDef,
+    };
+  }
+
+  const tone: NotificationToneSpec =
+    cfg.toneMode === 'custom' && cfg.tone ? cfg.tone : defaultTone;
+  const leadMinutes =
+    typeof cfg.leadMinutes === 'number' && Number.isFinite(cfg.leadMinutes) && cfg.leadMinutes > 0
+      ? Math.round(cfg.leadMinutes)
+      : 15;
+
+  return {
+    enabled: cfg.enabled !== false,
+    tone,
+    leadMinutes,
+    typeDef,
+  };
+}
+
+function getChannelSpecForTone(
+  tone: NotificationToneSpec,
+  typeDef?: CustomTypeDefinition
+): { channelId: string; channelPrefix: string; channelName: string } {
+  const signature = `${tone.mode}|${tone.presetId || 'crystal'}|${tone.deviceUri || ''}`;
+  const hash = hashShort(signature);
+  if (typeDef && typeDef.notificationConfig?.toneMode === 'custom') {
+    const slug = slugifyChannelPart(typeDef.id || typeDef.name);
+    const channelPrefix = `kronotask_t_${slug}_`;
+    return {
+      channelId: `${channelPrefix}${hash}`,
+      channelPrefix,
+      channelName: `KronoTask · ${typeDef.name}`,
+    };
+  }
+  const channelPrefix = 'kronotask_def_';
+  return {
+    channelId: `${channelPrefix}${hash}`,
+    channelPrefix,
+    channelName: 'Recordatorios KronoTask',
+  };
+}
+
+async function ensureAndroidChannelForTone(
+  tone: NotificationToneSpec = DEFAULT_TONE_SPEC,
+  typeDef?: CustomTypeDefinition
+): Promise<string> {
+  if (!Capacitor.isNativePlatform()) return ALERT_CHANNEL_ID;
+  const spec = getChannelSpecForTone(tone, typeDef);
+  if (ensuredCustomChannelIds.has(spec.channelId)) {
+    return spec.channelId;
+  }
+
+  try {
+    await DeviceAudio.ensureSoundChannel({
+      channelId: spec.channelId,
+      channelName: spec.channelName,
+      channelPrefix: spec.channelPrefix,
+      mode: tone.mode,
+      presetId: tone.presetId || 'crystal',
+      deviceUri: tone.deviceUri,
+    });
+    ensuredCustomChannelIds.add(spec.channelId);
+    return spec.channelId;
+  } catch (e) {
+    console.warn('ensureSoundChannel fallback to default channel:', e);
+    return ALERT_CHANNEL_ID;
+  }
+}
 
 let areActionTypesRegistered = false;
 
@@ -176,7 +430,10 @@ async function ensureActionTypesRegistered() {
   }
 }
 
-async function setupAndroidNotificationChannel() {
+async function setupAndroidNotificationChannel(
+  scheduleConfig?: NotificationScheduleConfig,
+  customTypes: CustomTypeDefinition[] = []
+) {
   if (Capacitor.isNativePlatform()) {
     await ensureActionTypesRegistered();
     if (!isChannelCreated) {
@@ -201,6 +458,15 @@ async function setupAndroidNotificationChannel() {
         isChannelCreated = true;
       } catch (e) {
         console.warn('Could not register Android notification channel:', e);
+      }
+    }
+
+    const defaultTone = scheduleConfig?.defaultTone || DEFAULT_TONE_SPEC;
+    await ensureAndroidChannelForTone(defaultTone);
+    for (const typeDef of customTypes) {
+      if (typeDef.notificationConfig?.enabled !== false && typeDef.notificationConfig?.toneMode === 'custom') {
+        const typeTone = typeDef.notificationConfig.tone || defaultTone;
+        await ensureAndroidChannelForTone(typeTone, typeDef);
       }
     }
   }
@@ -236,6 +502,9 @@ export interface PushNotificationOptions extends NotificationOptions {
   extra?: Record<string, any>;
   notificationId?: number;
   iconColor?: string;
+  tone?: NotificationToneSpec;
+  typeDef?: CustomTypeDefinition;
+  channelId?: string;
 }
 
 export async function sendPushNotification(title: string, options?: PushNotificationOptions) {
@@ -245,7 +514,16 @@ export async function sendPushNotification(title: string, options?: PushNotifica
       await setupAndroidNotificationChannel();
       const audioState = await getNativeAudioState();
       const useSilentChannel =
-        audioState.isInCall || audioState.ringerMode === 'silent' || audioState.isDndActive;
+        audioState.isInCall ||
+        audioState.ringerMode === 'silent' ||
+        audioState.isDndActive ||
+        options?.tone?.mode === 'silent';
+
+      const targetChannelId = useSilentChannel
+        ? SILENT_CHANNEL_ID
+        : options?.channelId
+        ? options.channelId
+        : await ensureAndroidChannelForTone(options?.tone || DEFAULT_TONE_SPEC, options?.typeDef);
 
       notificationIdTracker = (notificationIdTracker + 1) % 999999;
       const notifId =
@@ -265,7 +543,7 @@ export async function sendPushNotification(title: string, options?: PushNotifica
             body: options?.body || '',
             largeBody: options?.largeBody,
             summaryText: options?.summaryText,
-            channelId: useSilentChannel ? SILENT_CHANNEL_ID : ALERT_CHANNEL_ID,
+            channelId: targetChannelId,
             smallIcon: 'ic_stat_kronotask',
             iconColor: options?.iconColor || '#2563eb',
             actionTypeId: resolvedActionType,
@@ -840,11 +1118,13 @@ export function checkTaskRemindersAndSchedules(
   onInAppNotification: (notif: InAppNotification) => void,
   onAutoReactivateWaitingTask: (taskId: string) => void,
   quadrantConfig: QuadrantConfig = DEFAULT_QUADRANT_CONFIG,
-  scheduleConfig: NotificationScheduleConfig = DEFAULT_NOTIFICATION_SCHEDULE
+  scheduleConfig: NotificationScheduleConfig = DEFAULT_NOTIFICATION_SCHEDULE,
+  customTypes: CustomTypeDefinition[] = []
 ) {
   const now = Date.now();
   const nowDate = new Date(now);
   const todayDateStr = getLocalDateKey(now);
+  const defaultTone = scheduleConfig.defaultTone || DEFAULT_TONE_SPEC;
 
   // 1. Check "En Espera" auto reactivation after 4 days
   tasks.forEach((task) => {
@@ -853,18 +1133,20 @@ export function checkTaskRemindersAndSchedules(
       const waitingElapsed = now - waitingStartTime;
 
       if (waitingElapsed >= FOUR_DAYS_MS) {
+        const settings = resolveTaskNotificationSettings(task, customTypes, scheduleConfig);
         if (!Capacitor.isNativePlatform()) {
-          soundService.playChime('reminder');
+          soundService.playToneSpec(settings.tone);
         }
-        const bodyText = buildTaskBody(task, `Estuvo pausada durante 4 días. Reactivada como 'Activa'.`);
         sendPushNotification(`⚡ Reactivación Automática: ${task.title}`, {
-          body: bodyText,
+          body: buildTaskBody(task, `Estuvo pausada durante 4 días. Reactivada como 'Activa'.`),
           taskId: task.id,
+          tone: settings.tone,
+          typeDef: settings.typeDef,
         });
         onInAppNotification({
           id: `reactivate-${task.id}-${now}`,
           title: `Reactivación: ${task.title}`,
-          body: bodyText,
+          body: buildTaskBody(task, `Estuvo pausada durante 4 días. Reactivada como 'Activa'.`),
           type: 'info',
           timestamp: new Date().toISOString(),
           taskId: task.id,
@@ -920,6 +1202,7 @@ export function checkTaskRemindersAndSchedules(
             summaryText: summary.summaryText,
             actionTypeId: QUADRANT_SUMMARY_ACTION_TYPE_ID,
             iconColor: summary.quadrant === 1 ? '#dc2626' : '#d97706',
+            tone: defaultTone,
             extra: {
               briefingQuadrant: summary.quadrant,
               taskIds: summary.taskIds,
@@ -946,17 +1229,20 @@ export function checkTaskRemindersAndSchedules(
 
   const isNative = Capacitor.isNativePlatform();
 
-  // 4. Task Start Time & Deadline Reminders (both 15m before start and exact start time on Web & APK)
+  // 4. Task Start Time & Deadline Reminders (honoring per-task-type enabled/tone/leadMinutes)
   tasks.forEach((task) => {
     if (task.status === 'done') return;
+
+    const settings = resolveTaskNotificationSettings(task, customTypes, scheduleConfig);
+    if (!settings.enabled) return;
 
     const start = new Date(task.startDate).getTime();
     const end = new Date(task.endDate).getTime();
     if (isNaN(start) && isNaN(end)) return;
 
-    // A) START TIME REMINDERS (always includes 15 min before start + any custom reminders)
+    // A) START TIME REMINDERS (uses task-type leadMinutes [default 15m] + any per-task reminders)
     if (!isNaN(start)) {
-      const startOffsets = new Set<number>([15]);
+      const startOffsets = new Set<number>([settings.leadMinutes]);
       if (task.reminders && task.reminders.length > 0) {
         task.reminders.forEach((rem) => {
           if (Number.isFinite(rem.offsetMinutes) && rem.offsetMinutes > 0) {
@@ -976,8 +1262,13 @@ export function checkTaskRemindersAndSchedules(
           const remainingMins = Math.max(1, Math.ceil((start - now) / 60000));
           const body = buildTaskBody(task, `Inicia en ${remainingMins} minuto${remainingMins === 1 ? '' : 's'}.`);
           if (!isNative) {
-            soundService.playChime('reminder');
-            sendPushNotification(`🚀 Inicia Pronto: ${task.title}`, { body, taskId: task.id });
+            soundService.playToneSpec(settings.tone);
+            sendPushNotification(`🚀 Inicia Pronto: ${task.title}`, {
+              body,
+              taskId: task.id,
+              tone: settings.tone,
+              typeDef: settings.typeDef,
+            });
           }
           onInAppNotification({
             id: `notif-start-${Date.now()}-${Math.random()}`,
@@ -997,8 +1288,13 @@ export function checkTaskRemindersAndSchedules(
         markNotified(startExactKey);
         const body = buildTaskBody(task, `Llegó la hora de inicio programada.`);
         if (!isNative) {
-          soundService.playChime('reminder');
-          sendPushNotification(`▶️ ¡Hora de Iniciar!: ${task.title}`, { body, taskId: task.id });
+          soundService.playToneSpec(settings.tone);
+          sendPushNotification(`▶️ ¡Hora de Iniciar!: ${task.title}`, {
+            body,
+            taskId: task.id,
+            tone: settings.tone,
+            typeDef: settings.typeDef,
+          });
         }
         onInAppNotification({
           id: `notif-startexact-${Date.now()}-${Math.random()}`,
@@ -1024,8 +1320,13 @@ export function checkTaskRemindersAndSchedules(
             markNotified(endRemKey);
             const body = buildTaskBody(task, `Faltan ${rem.offsetMinutes} minutos para la fecha límite.`);
             if (!isNative) {
-              soundService.playChime('reminder');
-              sendPushNotification(`⏰ Recordatorio Vencimiento: ${task.title}`, { body, taskId: task.id });
+              soundService.playToneSpec(settings.tone);
+              sendPushNotification(`⏰ Recordatorio Vencimiento: ${task.title}`, {
+                body,
+                taskId: task.id,
+                tone: settings.tone,
+                typeDef: settings.typeDef,
+              });
             }
             onInAppNotification({
               id: `notif-end-${Date.now()}-${Math.random()}`,
@@ -1046,8 +1347,13 @@ export function checkTaskRemindersAndSchedules(
         markNotified(imminentKey);
         const body = buildTaskBody(task, `Quedan ${endDiffMinutes} minutos para el plazo límite.`);
         if (!isNative) {
-          soundService.playChime('reminder');
-          sendPushNotification(`⚠️ Vencimiento Próximo: ${task.title}`, { body, taskId: task.id });
+          soundService.playToneSpec(settings.tone);
+          sendPushNotification(`⚠️ Vencimiento Próximo: ${task.title}`, {
+            body,
+            taskId: task.id,
+            tone: settings.tone,
+            typeDef: settings.typeDef,
+          });
         }
         onInAppNotification({
           id: `notif-${Date.now()}-${Math.random()}`,
@@ -1065,8 +1371,15 @@ export function checkTaskRemindersAndSchedules(
         markNotified(overdueKey);
         const body = buildTaskBody(task, `Fecha límite superada.`);
         if (!isNative || now - end > 3 * 60 * 1000) {
-          if (!isNative) soundService.playChime('overdue');
-          sendPushNotification(`🚨 Tarea Vencida: ${task.title}`, { body, taskId: task.id });
+          if (!isNative) {
+            soundService.playToneSpec(settings.tone);
+          }
+          sendPushNotification(`🚨 Tarea Vencida: ${task.title}`, {
+            body,
+            taskId: task.id,
+            tone: settings.tone,
+            typeDef: settings.typeDef,
+          });
         }
         onInAppNotification({
           id: `notif-${Date.now()}-${Math.random()}`,
@@ -1084,17 +1397,18 @@ export function checkTaskRemindersAndSchedules(
 /**
  * Schedules Native Android Local Notifications in advance using Capacitor LocalNotifications plugin.
  * Includes the periodic Q1 + compact Q2 briefing at the configured time/periodicity,
- * plus optional individual task alerts sorted chronologically.
+ * plus optional individual task alerts sorted chronologically with per-task-type channels & tones.
  */
 export async function scheduleTaskOSNotifications(
   tasks: TaskItem[],
   quadrantConfig: QuadrantConfig = DEFAULT_QUADRANT_CONFIG,
-  scheduleConfig: NotificationScheduleConfig = DEFAULT_NOTIFICATION_SCHEDULE
+  scheduleConfig: NotificationScheduleConfig = DEFAULT_NOTIFICATION_SCHEDULE,
+  customTypes: CustomTypeDefinition[] = []
 ) {
   if (!Capacitor.isNativePlatform()) return;
 
   try {
-    await setupAndroidNotificationChannel();
+    await setupAndroidNotificationChannel(scheduleConfig, customTypes);
 
     // Cancel previous pending notifications
     const pending = await LocalNotifications.getPending();
@@ -1103,6 +1417,8 @@ export async function scheduleTaskOSNotifications(
     }
 
     const now = Date.now();
+    const defaultTone = scheduleConfig.defaultTone || DEFAULT_TONE_SPEC;
+    const defaultChannelId = await ensureAndroidChannelForTone(defaultTone);
     const briefingNotifications: any[] = [];
 
     // 1. Schedule next 7 periodic Q1 & Q2 separate summaries at configured periodicity & time
@@ -1120,7 +1436,7 @@ export async function scheduleTaskOSNotifications(
           body: summary.shortBody,
           largeBody: summary.largeBody,
           summaryText: summary.summaryText,
-          channelId: ALERT_CHANNEL_ID,
+          channelId: defaultChannelId,
           smallIcon: 'ic_stat_kronotask',
           iconColor: summary.quadrant === 1 ? '#dc2626' : '#d97706',
           actionTypeId: QUADRANT_SUMMARY_ACTION_TYPE_ID,
@@ -1141,16 +1457,33 @@ export async function scheduleTaskOSNotifications(
     const individualAlerts: { fireAt: number; payload: Omit<any, 'id'> }[] = [];
 
     if (scheduleConfig.includeIndividualTaskAlerts !== false) {
-      tasks.forEach((task) => {
-        if (task.status === 'done') return;
+      const channelIdCache = new Map<string, string>();
+      const getTaskChannelId = async (task: TaskItem) => {
+        const settings = resolveTaskNotificationSettings(task, customTypes, scheduleConfig);
+        if (!settings.enabled) return null;
+        if (settings.tone.mode === 'silent') return { settings, channelId: SILENT_CHANNEL_ID };
+        const cacheKey = `${settings.typeDef?.id || 'def'}|${settings.tone.mode}|${settings.tone.presetId || 'crystal'}|${settings.tone.deviceUri || ''}`;
+        let chId = channelIdCache.get(cacheKey);
+        if (!chId) {
+          chId = await ensureAndroidChannelForTone(settings.tone, settings.typeDef);
+          channelIdCache.set(cacheKey, chId);
+        }
+        return { settings, channelId: chId };
+      };
 
+      for (const task of tasks) {
+        if (task.status === 'done') continue;
+        const resolved = await getTaskChannelId(task);
+        if (!resolved) continue;
+
+        const { settings, channelId } = resolved;
         const startTime = new Date(task.startDate).getTime();
         const endTime = new Date(task.endDate).getTime();
         const body = buildTaskBody(task);
+        const iconColor = settings.typeDef?.color || '#2563eb';
 
         if (!isNaN(startTime)) {
-          // Always schedule 15 min before start + any custom reminders
-          const startOffsets = new Set<number>([15]);
+          const startOffsets = new Set<number>([settings.leadMinutes]);
           if (task.reminders) {
             task.reminders.forEach((rem) => {
               if (Number.isFinite(rem.offsetMinutes) && rem.offsetMinutes > 0) {
@@ -1167,9 +1500,9 @@ export async function scheduleTaskOSNotifications(
                 payload: {
                   title: `🚀 Inicia en ${offsetMinutes}m: ${task.title}`,
                   body,
-                  channelId: ALERT_CHANNEL_ID,
+                  channelId,
                   smallIcon: 'ic_stat_kronotask',
-                  iconColor: '#2563eb',
+                  iconColor,
                   actionTypeId: TASK_TIME_ACTION_TYPE_ID,
                   extra: { taskId: task.id },
                   schedule: { at: new Date(remTime), allowWhileIdle: true },
@@ -1184,9 +1517,9 @@ export async function scheduleTaskOSNotifications(
               payload: {
                 title: `▶️ ¡Hora de Iniciar!: ${task.title}`,
                 body,
-                channelId: ALERT_CHANNEL_ID,
+                channelId,
                 smallIcon: 'ic_stat_kronotask',
-                iconColor: '#2563eb',
+                iconColor,
                 actionTypeId: TASK_TIME_ACTION_TYPE_ID,
                 extra: { taskId: task.id },
                 schedule: { at: new Date(startTime), allowWhileIdle: true },
@@ -1202,9 +1535,9 @@ export async function scheduleTaskOSNotifications(
               payload: {
                 title: `⚠️ Fecha Límite: ${task.title}`,
                 body,
-                channelId: ALERT_CHANNEL_ID,
+                channelId,
                 smallIcon: 'ic_stat_kronotask',
-                iconColor: '#2563eb',
+                iconColor,
                 actionTypeId: TASK_TIME_ACTION_TYPE_ID,
                 extra: { taskId: task.id },
                 schedule: { at: new Date(endTime), allowWhileIdle: true },
@@ -1221,9 +1554,9 @@ export async function scheduleTaskOSNotifications(
                   payload: {
                     title: `⏰ Recordatorio Entrega (${rem.offsetMinutes}m): ${task.title}`,
                     body,
-                    channelId: ALERT_CHANNEL_ID,
+                    channelId,
                     smallIcon: 'ic_stat_kronotask',
-                    iconColor: '#2563eb',
+                    iconColor,
                     actionTypeId: TASK_TIME_ACTION_TYPE_ID,
                     extra: { taskId: task.id },
                     schedule: { at: new Date(remEnd), allowWhileIdle: true },
@@ -1233,7 +1566,7 @@ export async function scheduleTaskOSNotifications(
             });
           }
         }
-      });
+      }
     }
 
     individualAlerts.sort((a, b) => a.fireAt - b.fireAt);
