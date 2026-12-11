@@ -2693,6 +2693,7 @@ export default function App() {
           } = replanSeriesFromTask(tasks, taskToSave, originalTask);
 
           removedTaskIds.forEach((id) => clearTaskNotificationCache(id));
+          regeneratedTasks.forEach((gen) => clearTaskNotificationCache(gen.id));
           clearTaskNotificationCache(taskToSave.id);
 
           const otherTasks = tasks.filter(

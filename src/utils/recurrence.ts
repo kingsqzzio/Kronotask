@@ -545,11 +545,34 @@ export function consolidateSeriesToSingleTask(
   };
 }
 
+function getLocalDayKey(isoOrDate: string | Date): string {
+  const d = typeof isoOrDate === 'string' ? new Date(isoOrDate) : isoOrDate;
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+export function getSeriesEarliestPendingTask(
+  allTasks: TaskItem[],
+  referenceTask: TaskItem
+): TaskItem | null {
+  if (!referenceTask.recurrenceSeriesId) return null;
+  const pending = allTasks
+    .filter((t) => t.recurrenceSeriesId === referenceTask.recurrenceSeriesId && t.status !== 'done')
+    .sort((a, b) => {
+      const tDiff = new Date(a.startDate).getTime() - new Date(b.startDate).getTime();
+      if (tDiff !== 0) return tDiff;
+      return (a.recurrenceIndex || 0) - (b.recurrenceIndex || 0);
+    });
+  return pending[0] || null;
+}
+
 /**
- * Replanifica una serie periódica desde cero cuando se modifica la fecha de inicio o fin
+ * Replanifica una serie periódica cuando se modifica la fecha/hora de inicio o fin
  * en modo "Toda la serie": conserva los ciclos ya completados en el historial (desvinculados),
- * elimina los ciclos pendientes anteriores, convierte la tarea editada en el ciclo 1 de una nueva serie
- * y genera todas las repeticiones desde esas nuevas fechas.
+ * actualiza todas las microtareas pendientes (manteniendo las anteriores al ciclo editado
+ * cuando solo cambia la hora o duración en el mismo día) y regenera los ciclos con la nueva programación.
  */
 export function replanSeriesFromTask(
   allTasks: TaskItem[],
@@ -562,46 +585,195 @@ export function replanSeriesFromTask(
   removedTaskIds: string[];
 } {
   const oldSeriesId = originalTask.recurrenceSeriesId;
-  const oldSeriesSiblings = oldSeriesId
-    ? allTasks.filter((t) => t.recurrenceSeriesId === oldSeriesId && t.id !== editedTask.id)
-    : [];
+  const oldSeriesTasks = oldSeriesId
+    ? allTasks.filter((t) => t.recurrenceSeriesId === oldSeriesId)
+    : [originalTask];
+  const oldSeriesSiblings = oldSeriesTasks.filter((t) => t.id !== editedTask.id);
 
   const nowIso = new Date().toISOString();
 
-  const detachedCompletedTasks: TaskItem[] = oldSeriesSiblings
-    .filter((t) => t.status === 'done')
-    .map((t) => {
-      const detached: TaskItem = {
-        ...t,
-        recurrence: t.recurrence ? { ...t.recurrence, enabled: false } : undefined,
-        updatedAt: nowIso,
-      };
-      delete detached.recurrenceSeriesId;
-      delete detached.recurrenceIndex;
-      delete detached.recurrenceTotal;
-      return detached;
+  const completedTasks = oldSeriesSiblings.filter((t) => t.status === 'done');
+  const detachedCompletedTasks: TaskItem[] = completedTasks.map((t) => {
+    const detached: TaskItem = {
+      ...t,
+      recurrence: t.recurrence ? { ...t.recurrence, enabled: false } : undefined,
+      updatedAt: nowIso,
+    };
+    delete detached.recurrenceSeriesId;
+    delete detached.recurrenceIndex;
+    delete detached.recurrenceTotal;
+    return detached;
+  });
+
+  const pendingTasksSorted = oldSeriesTasks
+    .filter((t) => t.status !== 'done')
+    .sort((a, b) => {
+      const tDiff = new Date(a.startDate).getTime() - new Date(b.startDate).getTime();
+      if (tDiff !== 0) return tDiff;
+      return (a.recurrenceIndex || 0) - (b.recurrenceIndex || 0);
     });
 
-  const removedTaskIds = oldSeriesSiblings
-    .filter((t) => t.status !== 'done')
-    .map((t) => t.id);
+  const earliestPending = pendingTasksSorted[0] || null;
+  const origStart = new Date(originalTask.startDate);
+  const editedStart = new Date(editedTask.startDate);
+  const editedEnd = new Date(editedTask.endDate);
+  const editedStartLocalDay = getLocalDayKey(editedStart);
+  const sameCalendarStartDay = getLocalDayKey(origStart) === editedStartLocalDay;
+  const durationMs = Math.max(30 * 60 * 1000, editedEnd.getTime() - editedStart.getTime());
+  const unit = editedTask.recurrence?.unit || 'days';
+
+  const shouldAnchorAtEarliestPending = Boolean(
+    sameCalendarStartDay &&
+      earliestPending &&
+      earliestPending.id !== editedTask.id &&
+      durationMs <= 2 * 24 * 60 * 60 * 1000
+  );
+
+  let anchorStartDate = new Date(editedStart);
+  if (shouldAnchorAtEarliestPending && earliestPending) {
+    if (unit === 'hours') {
+      const deltaMs = editedStart.getTime() - origStart.getTime();
+      anchorStartDate = new Date(new Date(earliestPending.startDate).getTime() + deltaMs);
+    } else {
+      anchorStartDate = new Date(earliestPending.startDate);
+      anchorStartDate.setHours(
+        editedStart.getHours(),
+        editedStart.getMinutes(),
+        editedStart.getSeconds(),
+        editedStart.getMilliseconds()
+      );
+    }
+  }
+  const anchorEndDate = new Date(anchorStartDate.getTime() + durationMs);
 
   const newSeriesId = `series-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+  const anchorId = shouldAnchorAtEarliestPending && earliestPending ? earliestPending.id : editedTask.id;
+  const anchorStatus =
+    shouldAnchorAtEarliestPending && earliestPending
+      ? earliestPending.status
+      : editedTask.status === 'done'
+      ? 'todo'
+      : editedTask.status;
 
   const baseSingleTask: TaskItem = {
     ...editedTask,
-    status: editedTask.status === 'done' ? 'todo' : editedTask.status,
-    completedAt: editedTask.status === 'done' ? null : editedTask.completedAt,
-    completionOutcome: editedTask.status === 'done' ? null : editedTask.completionOutcome,
+    id: anchorId,
+    status: anchorStatus,
+    completedAt: anchorStatus === 'done' ? editedTask.completedAt : null,
+    completionOutcome: anchorStatus === 'done' ? editedTask.completionOutcome : null,
+    startDate: anchorStartDate.toISOString(),
+    endDate: anchorEndDate.toISOString(),
     recurrenceSeriesId: newSeriesId,
     recurrenceIndex: 1,
     recurrenceTotal: undefined,
+    createdAt:
+      shouldAnchorAtEarliestPending && earliestPending ? earliestPending.createdAt : editedTask.createdAt,
     updatedAt: nowIso,
   };
 
-  const regeneratedTasks = generateRecurringTaskSeries(baseSingleTask, {
+  const rawGenerated = generateRecurringTaskSeries(baseSingleTask, {
     seriesId: newSeriesId,
   });
+
+  // Cuando se edita en el mismo día calendario, evitar regenerar microtasks en días (o índices por hora)
+  // que ya fueron completados en el historial.
+  let filteredGenerated = rawGenerated;
+  if (sameCalendarStartDay && completedTasks.length > 0) {
+    if (unit === 'hours') {
+      const doneIndices = new Set(
+        completedTasks
+          .map((c) => c.recurrenceIndex)
+          .filter((idx): idx is number => typeof idx === 'number')
+      );
+      const withoutDone = rawGenerated.filter(
+        (item) => !doneIndices.has(item.recurrenceIndex || -1) || item.id === editedTask.id
+      );
+      if (withoutDone.length > 0) filteredGenerated = withoutDone;
+    } else {
+      const doneDayKeys = new Set(completedTasks.map((c) => getLocalDayKey(c.startDate)));
+      const withoutDone = rawGenerated.filter(
+        (item) =>
+          !doneDayKeys.has(getLocalDayKey(item.startDate)) ||
+          (getLocalDayKey(item.startDate) === editedStartLocalDay && editedTask.status !== 'done')
+      );
+      if (withoutDone.length > 0) filteredGenerated = withoutDone;
+    }
+  }
+
+  const pendingByDayKey = new Map<string, TaskItem>();
+  if (unit !== 'hours') {
+    pendingTasksSorted.forEach((p) => {
+      const key = getLocalDayKey(p.startDate);
+      if (!pendingByDayKey.has(key)) pendingByDayKey.set(key, p);
+    });
+  }
+
+  const total = filteredGenerated.length;
+  const usedIds = new Set<string>();
+  const editedTargetAssigned = { done: false };
+
+  const regeneratedTasks: TaskItem[] = filteredGenerated.map((item, idx) => {
+    const cycleNum = idx + 1;
+    const itemDayKey = getLocalDayKey(item.startDate);
+
+    let finalId = item.id;
+    let finalStatus = item.status;
+    let finalCompletedAt = item.completedAt;
+    let finalOutcome = item.completionOutcome;
+    let finalCreatedAt = item.createdAt;
+
+    if (
+      shouldAnchorAtEarliestPending &&
+      !editedTargetAssigned.done &&
+      !usedIds.has(editedTask.id) &&
+      ((unit !== 'hours' && itemDayKey === editedStartLocalDay) ||
+        (unit === 'hours' && item.recurrenceIndex === originalTask.recurrenceIndex))
+    ) {
+      editedTargetAssigned.done = true;
+      finalId = editedTask.id;
+      finalStatus = editedTask.status === 'done' ? 'todo' : editedTask.status;
+      finalCompletedAt = null;
+      finalOutcome = null;
+      finalCreatedAt = editedTask.createdAt;
+    } else if (idx === 0 && !usedIds.has(anchorId)) {
+      finalId = anchorId;
+    } else if (unit !== 'hours') {
+      const existingOnDay = pendingByDayKey.get(itemDayKey);
+      if (existingOnDay && !usedIds.has(existingOnDay.id) && existingOnDay.id !== editedTask.id) {
+        finalId = existingOnDay.id;
+        finalStatus = existingOnDay.status;
+        finalCreatedAt = existingOnDay.createdAt;
+      } else if (usedIds.has(finalId)) {
+        finalId = `task-${newSeriesId}-${cycleNum}-${idx}`;
+      }
+    } else if (usedIds.has(finalId)) {
+      finalId = `task-${newSeriesId}-${cycleNum}-${idx}`;
+    }
+
+    usedIds.add(finalId);
+
+    return {
+      ...item,
+      id: finalId,
+      status: finalStatus,
+      completedAt: finalCompletedAt,
+      completionOutcome: finalOutcome,
+      createdAt: finalCreatedAt,
+      recurrence: {
+        ...item.recurrence!,
+        repeatCount: total,
+      },
+      recurrenceSeriesId: newSeriesId,
+      recurrenceIndex: cycleNum,
+      recurrenceTotal: total,
+      updatedAt: nowIso,
+    };
+  });
+
+  const regeneratedIdSet = new Set(regeneratedTasks.map((t) => t.id));
+  const removedTaskIds = oldSeriesTasks
+    .filter((t) => t.status !== 'done' && !regeneratedIdSet.has(t.id))
+    .map((t) => t.id);
 
   return {
     newSeriesId,

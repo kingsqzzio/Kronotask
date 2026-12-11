@@ -15,7 +15,11 @@ import {
   NotificationScheduleConfig,
 } from '../types';
 import { calculateTimeLevel } from '../utils/timeColor';
-import { calculateAllOccurrences, getFuturePendingSeriesTasks } from '../utils/recurrence';
+import {
+  calculateAllOccurrences,
+  getFuturePendingSeriesTasks,
+  getSeriesEarliestPendingTask,
+} from '../utils/recurrence';
 import { ConfirmationModal } from './ConfirmationModal';
 import { checkTaskCollisionWithExisting } from '../utils/collisionUtils';
 import { OptionPickerModal } from './OptionPickerModal';
@@ -159,7 +163,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const [microSessionHours, setMicroSessionHours] = useState<number>(() => loadSavedMicroHours());
   const [recurrenceTouchedManually, setRecurrenceTouchedManually] = useState<boolean>(false);
   const [untilDateTouchedManually, setUntilDateTouchedManually] = useState<boolean>(false);
+  const [endConditionTouchedManually, setEndConditionTouchedManually] = useState<boolean>(false);
   const prevOverTwoDaysRef = useRef<boolean>(false);
+  const origTaskStartMsRef = useRef<number>(NaN);
+  const origTaskUntilMsRef = useRef<number>(NaN);
 
   // Reminders & Per-task Notification Tone
   const [reminders, setReminders] = useState<{ id: string; offsetMinutes: number; label: string }[]>([]);
@@ -268,9 +275,25 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setComments(task.comments || []);
       const existingSpanDays =
         (new Date(task.endDate).getTime() - new Date(task.startDate).getTime()) / (1000 * 60 * 60 * 24);
+      const existingDurationHours = existingSpanDays * 24;
       prevOverTwoDaysRef.current = existingSpanDays > 2;
+      origTaskStartMsRef.current = new Date(task.startDate).getTime();
+      origTaskUntilMsRef.current = task.recurrence?.repeatUntilDate
+        ? new Date(task.recurrence.repeatUntilDate).getTime()
+        : NaN;
       setRecurrenceTouchedManually(Boolean(task.recurrence?.enabled));
-      setUntilDateTouchedManually(Boolean(task.recurrence?.repeatUntilDate));
+      setUntilDateTouchedManually(false);
+      setEndConditionTouchedManually(false);
+      if (
+        task.recurrence?.enabled &&
+        existingDurationHours >= 0.5 &&
+        existingDurationHours <= 12
+      ) {
+        const roundedHours = Math.round(existingDurationHours * 2) / 2;
+        setMicroSessionHours(Math.max(0.5, Math.min(12, roundedHours)));
+      } else {
+        setMicroSessionHours(loadSavedMicroHours());
+      }
     } else {
       const now = new Date();
       const inTwoHours = new Date(now.getTime() + 1000 * 60 * 60 * 2);
@@ -307,12 +330,15 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setComments([]);
       setAcceptedLocally([]);
       prevOverTwoDaysRef.current = false;
+      origTaskStartMsRef.current = NaN;
+      origTaskUntilMsRef.current = NaN;
       setRecurrenceTouchedManually(false);
       setUntilDateTouchedManually(false);
+      setEndConditionTouchedManually(false);
+      setMicroSessionHours(loadSavedMicroHours());
     }
 
     setActiveTab('details');
-    setMicroSessionHours(loadSavedMicroHours());
     setQuickExtendCycles(3);
   }, [task, initialStatus, initialBoardId, currentBoardId, isOpen]);
 
@@ -342,8 +368,19 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     return (e - s) / (1000 * 60 * 60);
   }, [startDate, endDate]);
 
+  const origCycleSpanDays = useMemo(() => {
+    if (!task?.startDate || !task?.endDate) return 0;
+    const s = new Date(task.startDate).getTime();
+    const e = new Date(task.endDate).getTime();
+    if (isNaN(s) || isNaN(e) || e <= s) return 0;
+    return (e - s) / (1000 * 60 * 60 * 24);
+  }, [task?.startDate, task?.endDate]);
+
   const spanDays = spanHours / 24;
-  const isMicrotaskMode = recurrenceEnabled && !task?.recurrenceSeriesId && spanDays > 2;
+  const isMicrotaskMode =
+    recurrenceEnabled &&
+    spanDays > 2 &&
+    (!task?.recurrenceSeriesId || (seriesEditScope === 'series' && origCycleSpanDays <= 2));
 
   const seriesDatesChanged = useMemo(() => {
     if (!task?.recurrenceSeriesId || !startDate || !endDate) return false;
@@ -352,12 +389,48 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     return startDate !== origStartLocal || endDate !== origEndLocal;
   }, [task?.recurrenceSeriesId, task?.startDate, task?.endDate, startDate, endDate]);
 
+  const earliestPendingSeriesTask = useMemo(() => {
+    if (!task?.recurrenceSeriesId) return null;
+    return getSeriesEarliestPendingTask(allTasks, task);
+  }, [allTasks, task]);
+
+  const isSameDaySeriesTimeEdit = useMemo(() => {
+    if (!task?.recurrenceSeriesId || seriesEditScope !== 'series' || !startDate) return false;
+    const origStart = new Date(task.startDate);
+    const curStart = new Date(startDate);
+    if (isNaN(origStart.getTime()) || isNaN(curStart.getTime())) return false;
+    const sameDay =
+      origStart.getFullYear() === curStart.getFullYear() &&
+      origStart.getMonth() === curStart.getMonth() &&
+      origStart.getDate() === curStart.getDate();
+    return Boolean(
+      sameDay &&
+        earliestPendingSeriesTask &&
+        earliestPendingSeriesTask.id !== task.id &&
+        (!isMicrotaskMode || origCycleSpanDays <= 2)
+    );
+  }, [task, seriesEditScope, startDate, earliestPendingSeriesTask, isMicrotaskMode, origCycleSpanDays]);
+
   useEffect(() => {
     if (!isOpen || !task?.recurrenceSeriesId || seriesEditScope !== 'series') return;
-    if (!recurrenceEnabled || recurrenceEndCondition !== 'until_date' || untilDateTouchedManually) return;
+    if (!recurrenceEnabled || recurrenceEndCondition !== 'until_date' || untilDateTouchedManually || isMicrotaskMode) return;
     const newStartMs = new Date(startDate).getTime();
+    if (isNaN(newStartMs)) return;
+
+    const origStartMs = origTaskStartMsRef.current;
+    const origUntilMs = origTaskUntilMsRef.current;
+    if (!isNaN(origStartMs) && !isNaN(origUntilMs)) {
+      const deltaMs = newStartMs - origStartMs;
+      const shiftedUntilMs = Math.max(newStartMs, origUntilMs + deltaMs);
+      const nextUntilLocal = toDateTimeLocal(new Date(shiftedUntilMs));
+      if (nextUntilLocal !== recurrenceUntilDate) {
+        setRecurrenceUntilDate(nextUntilLocal);
+      }
+      return;
+    }
+
     const currentUntilMs = new Date(recurrenceUntilDate).getTime();
-    if (!isNaN(newStartMs) && (isNaN(currentUntilMs) || currentUntilMs < newStartMs)) {
+    if (isNaN(currentUntilMs) || currentUntilMs < newStartMs) {
       const shiftedUntil = new Date(newStartMs + 90 * 24 * 60 * 60 * 1000);
       setRecurrenceUntilDate(toDateTimeLocal(shiftedUntil));
     }
@@ -370,26 +443,37 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     recurrenceEndCondition,
     recurrenceUntilDate,
     untilDateTouchedManually,
+    isMicrotaskMode,
   ]);
 
   // Regla automática: si la planificación supera los 2 días (> 48h), deja de ser tarea continua
   // y activa automáticamente la periodicidad con microtareas de dedicación efectiva.
   useEffect(() => {
-    if (!isOpen || task?.recurrenceSeriesId) return;
+    if (!isOpen) return;
+    if (task?.recurrenceSeriesId && (seriesEditScope !== 'series' || origCycleSpanDays > 2)) return;
     const isOverTwoDays = spanDays > 2;
     const wasOverTwoDays = prevOverTwoDaysRef.current;
 
-    if (isOverTwoDays && !wasOverTwoDays && !recurrenceTouchedManually) {
-      setRecurrenceEnabled(true);
-      setRecurrenceInterval(1);
-      setRecurrenceUnit('days');
-      setRecurrenceWeekDays([]);
-      setSelectedShortcutId('custom');
-      setRecurrenceEndCondition('until_date');
-      if (endDate) setRecurrenceUntilDate(endDate);
-      setGenerateInstances(true);
-      setUntilDateTouchedManually(false);
-    } else if (!isOverTwoDays && wasOverTwoDays && !recurrenceTouchedManually) {
+    if (isOverTwoDays && !wasOverTwoDays) {
+      if (!task?.recurrenceSeriesId && !recurrenceTouchedManually) {
+        setRecurrenceEnabled(true);
+        setRecurrenceInterval(1);
+        setRecurrenceUnit('days');
+        setRecurrenceWeekDays([]);
+        setSelectedShortcutId('custom');
+        setRecurrenceEndCondition('until_date');
+        if (endDate) setRecurrenceUntilDate(endDate);
+        setGenerateInstances(true);
+        setUntilDateTouchedManually(false);
+      } else if (task?.recurrenceSeriesId && recurrenceEnabled) {
+        if (!endConditionTouchedManually) {
+          setRecurrenceEndCondition('until_date');
+        }
+        if (!untilDateTouchedManually && endDate) {
+          setRecurrenceUntilDate(endDate);
+        }
+      }
+    } else if (!isOverTwoDays && wasOverTwoDays && !task?.recurrenceSeriesId && !recurrenceTouchedManually) {
       setRecurrenceEnabled(false);
     } else if (
       isOverTwoDays &&
@@ -405,12 +489,15 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   }, [
     isOpen,
     task?.recurrenceSeriesId,
+    seriesEditScope,
+    origCycleSpanDays,
     spanDays,
     endDate,
     recurrenceEnabled,
     recurrenceEndCondition,
     recurrenceTouchedManually,
     untilDateTouchedManually,
+    endConditionTouchedManually,
   ]);
 
   const previewTime = calculateTimeLevel(
@@ -456,9 +543,29 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       if (isNaN(sMs) || isNaN(eMs) || eMs <= sMs) return [];
 
       const sessionMs = Math.max(30 * 60 * 1000, microSessionHours * 60 * 60 * 1000);
-      const occEndIso = isMicrotaskMode
-        ? new Date(Math.min(eMs, sMs + sessionMs)).toISOString()
-        : new Date(eMs).toISOString();
+      const effectiveDurationMs = isMicrotaskMode
+        ? Math.min(eMs - sMs, sessionMs)
+        : eMs - sMs;
+
+      let previewStartMs = sMs;
+      if (isSameDaySeriesTimeEdit && earliestPendingSeriesTask && task) {
+        const sDate = new Date(sMs);
+        if (recurrenceUnit === 'hours') {
+          const deltaMs = sMs - new Date(task.startDate).getTime();
+          previewStartMs = new Date(earliestPendingSeriesTask.startDate).getTime() + deltaMs;
+        } else {
+          const anchor = new Date(earliestPendingSeriesTask.startDate);
+          anchor.setHours(
+            sDate.getHours(),
+            sDate.getMinutes(),
+            sDate.getSeconds(),
+            sDate.getMilliseconds()
+          );
+          previewStartMs = anchor.getTime();
+        }
+      }
+
+      const occEndIso = new Date(previewStartMs + Math.max(30 * 60 * 1000, effectiveDurationMs)).toISOString();
 
       const untilIso = recurrenceEndCondition === 'until_date' && recurrenceUntilDate
         ? new Date(recurrenceUntilDate).toISOString()
@@ -467,7 +574,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         : undefined;
 
       return calculateAllOccurrences(
-        new Date(sMs).toISOString(),
+        new Date(previewStartMs).toISOString(),
         occEndIso,
         {
           enabled: true,
@@ -489,6 +596,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     endDate,
     isMicrotaskMode,
     microSessionHours,
+    isSameDaySeriesTimeEdit,
+    earliestPendingSeriesTask,
+    task,
     recurrenceInterval,
     recurrenceUnit,
     recurrenceWeekDays,
@@ -1085,7 +1195,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
               <div className="grid grid-cols-3 gap-1.5 p-1 bg-slate-200/60 rounded-xl">
                 <button
                   type="button"
-                  onClick={() => setRecurrenceEndCondition('until_date')}
+                  onClick={() => {
+                    setRecurrenceEndCondition('until_date');
+                    setEndConditionTouchedManually(true);
+                  }}
                   className={`py-1.5 px-2 text-xs font-bold rounded-lg transition-all cursor-pointer text-center ${
                     recurrenceEndCondition === 'until_date'
                       ? 'bg-white text-indigo-700 shadow-2xs'
@@ -1096,7 +1209,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setRecurrenceEndCondition('count')}
+                  onClick={() => {
+                    setRecurrenceEndCondition('count');
+                    setEndConditionTouchedManually(true);
+                  }}
                   className={`py-1.5 px-2 text-xs font-bold rounded-lg transition-all cursor-pointer text-center ${
                     recurrenceEndCondition === 'count'
                       ? 'bg-white text-indigo-700 shadow-2xs'
@@ -1107,7 +1223,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setRecurrenceEndCondition('never')}
+                  onClick={() => {
+                    setRecurrenceEndCondition('never');
+                    setEndConditionTouchedManually(true);
+                  }}
                   className={`py-1.5 px-2 text-xs font-bold rounded-lg transition-all cursor-pointer text-center ${
                     recurrenceEndCondition === 'never'
                       ? 'bg-white text-indigo-700 shadow-2xs'
@@ -1147,7 +1266,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                         type="button"
                         onClick={() => {
                           setRecurrenceUntilDate(endDate);
-                          setUntilDateTouchedManually(false);
+                          setUntilDateTouchedManually(!isMicrotaskMode);
                         }}
                         className="px-2 py-0.5 text-[10px] font-semibold bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 rounded-md border border-slate-200 cursor-pointer"
                       >
@@ -1282,7 +1401,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                           </span>
                         </div>
                         <span className="text-[10px] font-medium text-slate-500 shrink-0 tabular-nums">
-                          {dateText} · {isMicrotaskMode ? `${startTimeText}–${endTimeText}` : startTimeText}
+                          {dateText} · {isMicrotaskMode || (task?.recurrenceSeriesId && seriesEditScope === 'series') ? `${startTimeText}–${endTimeText}` : startTimeText}
                         </span>
                       </div>
                     );
@@ -2044,7 +2163,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                         {seriesEditScope === 'single'
                           ? 'Puedes mover la fecha o extender la duración solo de este ciclo sin alterar los demás.'
                           : seriesDatesChanged && recurrenceEnabled
-                          ? `Al guardar, se reemplazará la serie pendiente y esta tarea será el ciclo 1/${Math.max(1, previewOccurrences.length)} para replanificar desde estas nuevas fechas (conservando completadas en el historial).`
+                          ? isSameDaySeriesTimeEdit
+                            ? `Al guardar, se actualizarán todas las microtareas pendientes (${Math.max(1, previewOccurrences.length)} ciclos) con el nuevo horario y duración (conservando completadas en el historial).`
+                            : `Al guardar, se replanificarán todas las microtareas pendientes (${Math.max(1, previewOccurrences.length)} ciclos) desde estas nuevas fechas (conservando completadas en el historial).`
                           : 'Se recalcularán la regla de periodicidad y las fechas para toda la serie.'}
                       </p>
                     </div>
@@ -2058,6 +2179,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                         required
                         value={startDate}
                         onChange={(newVal) => {
+                          const prevStartMs = new Date(startDate).getTime();
+                          const newStartMs = new Date(newVal).getTime();
+                          const currentEndMs = new Date(endDate).getTime();
                           setStartDate(newVal);
                           if (endMode === 'duration') {
                             const d = new Date(newVal);
@@ -2069,12 +2193,14 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                             else if (durationUnit === 'years') d.setFullYear(d.getFullYear() + durationValue);
                             setEndDate(toDateTimeLocal(d));
                           } else {
-                            // Regla: si la fecha fin queda antes o igual a la nueva fecha inicio,
-                            // correr la fecha fin 12 horas después de la nueva fecha inicio establecida.
-                            const newStartMs = new Date(newVal).getTime();
-                            const currentEndMs = new Date(endDate).getTime();
+                            // Si la fecha fin queda antes o igual a la nueva fecha inicio,
+                            // conservar la duración previa válida (mín. 30 min; fallback 12h).
                             if (!isNaN(newStartMs) && (isNaN(currentEndMs) || currentEndMs <= newStartMs)) {
-                              const pushedEnd = new Date(newStartMs + 12 * 60 * 60 * 1000);
+                              const prevValidDurationMs =
+                                !isNaN(prevStartMs) && !isNaN(currentEndMs) && currentEndMs > prevStartMs
+                                  ? Math.max(30 * 60 * 1000, currentEndMs - prevStartMs)
+                                  : 12 * 60 * 60 * 1000;
+                              const pushedEnd = new Date(newStartMs + prevValidDurationMs);
                               setEndDate(toDateTimeLocal(pushedEnd));
                             }
                           }
@@ -2093,8 +2219,13 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                           onChange={(newVal) => {
                             const chosenEndMs = new Date(newVal).getTime();
                             const currentStartMs = new Date(startDate).getTime();
+                            const currentEndMs = new Date(endDate).getTime();
                             if (!isNaN(chosenEndMs) && !isNaN(currentStartMs) && chosenEndMs <= currentStartMs) {
-                              const pushedEnd = new Date(currentStartMs + 12 * 60 * 60 * 1000);
+                              const prevValidDurationMs =
+                                !isNaN(currentEndMs) && currentEndMs > currentStartMs
+                                  ? Math.max(30 * 60 * 1000, currentEndMs - currentStartMs)
+                                  : 12 * 60 * 60 * 1000;
+                              const pushedEnd = new Date(currentStartMs + prevValidDurationMs);
                               setEndDate(toDateTimeLocal(pushedEnd));
                             } else {
                               setEndDate(newVal);
