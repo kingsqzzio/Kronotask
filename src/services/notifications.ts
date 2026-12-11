@@ -313,6 +313,8 @@ export function findTaskTypeDefinition(
   );
 }
 
+export type ResolvedToneSource = 'task_muted' | 'task_custom' | 'type_muted' | 'type' | 'default';
+
 export function resolveTaskNotificationSettings(
   task: TaskItem,
   customTypes: CustomTypeDefinition[] = [],
@@ -322,41 +324,94 @@ export function resolveTaskNotificationSettings(
   tone: NotificationToneSpec;
   leadMinutes: number;
   typeDef?: CustomTypeDefinition;
+  source: ResolvedToneSource;
 } {
   const typeDef = findTaskTypeDefinition(task.type, customTypes);
   const defaultTone = scheduleConfig.defaultTone || DEFAULT_TONE_SPEC;
-  const cfg = typeDef?.notificationConfig;
+  const typeCfg = typeDef?.notificationConfig;
+  const leadMinutes =
+    typeCfg && typeof typeCfg.leadMinutes === 'number' && Number.isFinite(typeCfg.leadMinutes) && typeCfg.leadMinutes > 0
+      ? Math.round(typeCfg.leadMinutes)
+      : 15;
 
-  if (!cfg) {
+  const taskCfg = task.notificationConfig;
+
+  // 1. Task explicitly muted overrides everything for this task
+  if (taskCfg?.enabled === false) {
     return {
-      enabled: true,
-      tone: defaultTone,
-      leadMinutes: 15,
+      enabled: false,
+      tone: { mode: 'silent' },
+      leadMinutes,
       typeDef,
+      source: 'task_muted',
     };
   }
 
-  const tone: NotificationToneSpec =
-    cfg.toneMode === 'custom' && cfg.tone ? cfg.tone : defaultTone;
-  const leadMinutes =
-    typeof cfg.leadMinutes === 'number' && Number.isFinite(cfg.leadMinutes) && cfg.leadMinutes > 0
-      ? Math.round(cfg.leadMinutes)
-      : 15;
+  // 2. Task explicitly defines a custom tone
+  if (taskCfg?.toneMode === 'custom' && taskCfg.tone) {
+    return {
+      enabled: true,
+      tone: taskCfg.tone,
+      leadMinutes,
+      typeDef,
+      source: 'task_custom',
+    };
+  }
 
+  // 3. Fallback to Task Type config (if present) or Global default
+  if (!typeCfg) {
+    return {
+      enabled: true,
+      tone: defaultTone,
+      leadMinutes,
+      typeDef,
+      source: 'default',
+    };
+  }
+
+  if (typeCfg.enabled === false) {
+    return {
+      enabled: false,
+      tone: defaultTone,
+      leadMinutes,
+      typeDef,
+      source: 'type_muted',
+    };
+  }
+
+  const isTypeCustom = typeCfg.toneMode === 'custom' && Boolean(typeCfg.tone);
   return {
-    enabled: cfg.enabled !== false,
-    tone,
+    enabled: true,
+    tone: isTypeCustom && typeCfg.tone ? typeCfg.tone : defaultTone,
     leadMinutes,
     typeDef,
+    source: isTypeCustom ? 'type' : 'default',
   };
 }
 
 function getChannelSpecForTone(
   tone: NotificationToneSpec,
-  typeDef?: CustomTypeDefinition
-): { channelId: string; channelPrefix: string; channelName: string } {
+  typeDef?: CustomTypeDefinition,
+  isTaskCustom: boolean = false
+): { channelId: string; channelPrefix?: string; channelName: string } {
+  if (tone.mode === 'silent') {
+    return {
+      channelId: SILENT_CHANNEL_ID,
+      channelName: 'Recordatorios Silenciosos KronoTask',
+    };
+  }
+
   const signature = `${tone.mode}|${tone.presetId || 'crystal'}|${tone.deviceUri || ''}`;
   const hash = hashShort(signature);
+
+  if (isTaskCustom) {
+    // Per-sound deterministic channel without prefix deletion so unrelated tasks keep their channels
+    return {
+      channelId: `kronotask_s_${hash}`,
+      channelName: `KronoTask · ${formatToneLabel(tone)}`,
+    };
+  }
+
   if (typeDef && typeDef.notificationConfig?.toneMode === 'custom') {
     const slug = slugifyChannelPart(typeDef.id || typeDef.name);
     const channelPrefix = `kronotask_t_${slug}_`;
@@ -366,6 +421,7 @@ function getChannelSpecForTone(
       channelName: `KronoTask · ${typeDef.name}`,
     };
   }
+
   const channelPrefix = 'kronotask_def_';
   return {
     channelId: `${channelPrefix}${hash}`,
@@ -376,10 +432,13 @@ function getChannelSpecForTone(
 
 async function ensureAndroidChannelForTone(
   tone: NotificationToneSpec = DEFAULT_TONE_SPEC,
-  typeDef?: CustomTypeDefinition
+  typeDef?: CustomTypeDefinition,
+  isTaskCustom: boolean = false
 ): Promise<string> {
   if (!Capacitor.isNativePlatform()) return ALERT_CHANNEL_ID;
-  const spec = getChannelSpecForTone(tone, typeDef);
+  if (tone.mode === 'silent') return SILENT_CHANNEL_ID;
+
+  const spec = getChannelSpecForTone(tone, typeDef, isTaskCustom);
   if (ensuredCustomChannelIds.has(spec.channelId)) {
     return spec.channelId;
   }
@@ -432,7 +491,8 @@ async function ensureActionTypesRegistered() {
 
 async function setupAndroidNotificationChannel(
   scheduleConfig?: NotificationScheduleConfig,
-  customTypes: CustomTypeDefinition[] = []
+  customTypes: CustomTypeDefinition[] = [],
+  tasks: TaskItem[] = []
 ) {
   if (Capacitor.isNativePlatform()) {
     await ensureActionTypesRegistered();
@@ -467,6 +527,24 @@ async function setupAndroidNotificationChannel(
       if (typeDef.notificationConfig?.enabled !== false && typeDef.notificationConfig?.toneMode === 'custom') {
         const typeTone = typeDef.notificationConfig.tone || defaultTone;
         await ensureAndroidChannelForTone(typeTone, typeDef);
+      }
+    }
+
+    const registeredTaskSoundSigs = new Set<string>();
+    for (const task of tasks) {
+      if (
+        task.status !== 'done' &&
+        task.notificationConfig?.enabled !== false &&
+        task.notificationConfig?.toneMode === 'custom' &&
+        task.notificationConfig.tone &&
+        task.notificationConfig.tone.mode !== 'silent'
+      ) {
+        const t = task.notificationConfig.tone;
+        const sig = `${t.mode}|${t.presetId || 'crystal'}|${t.deviceUri || ''}`;
+        if (!registeredTaskSoundSigs.has(sig)) {
+          registeredTaskSoundSigs.add(sig);
+          await ensureAndroidChannelForTone(t, undefined, true);
+        }
       }
     }
   }
@@ -504,6 +582,7 @@ export interface PushNotificationOptions extends NotificationOptions {
   iconColor?: string;
   tone?: NotificationToneSpec;
   typeDef?: CustomTypeDefinition;
+  isTaskCustom?: boolean;
   channelId?: string;
 }
 
@@ -523,7 +602,11 @@ export async function sendPushNotification(title: string, options?: PushNotifica
         ? SILENT_CHANNEL_ID
         : options?.channelId
         ? options.channelId
-        : await ensureAndroidChannelForTone(options?.tone || DEFAULT_TONE_SPEC, options?.typeDef);
+        : await ensureAndroidChannelForTone(
+            options?.tone || DEFAULT_TONE_SPEC,
+            options?.typeDef,
+            options?.isTaskCustom
+          );
 
       notificationIdTracker = (notificationIdTracker + 1) % 999999;
       const notifId =
@@ -1134,23 +1217,26 @@ export function checkTaskRemindersAndSchedules(
 
       if (waitingElapsed >= FOUR_DAYS_MS) {
         const settings = resolveTaskNotificationSettings(task, customTypes, scheduleConfig);
-        if (!Capacitor.isNativePlatform()) {
-          soundService.playToneSpec(settings.tone);
+        if (settings.enabled) {
+          if (!Capacitor.isNativePlatform()) {
+            soundService.playToneSpec(settings.tone);
+          }
+          sendPushNotification(`⚡ Reactivación Automática: ${task.title}`, {
+            body: buildTaskBody(task, `Estuvo pausada durante 4 días. Reactivada como 'Activa'.`),
+            taskId: task.id,
+            tone: settings.tone,
+            typeDef: settings.typeDef,
+            isTaskCustom: settings.source === 'task_custom',
+          });
+          onInAppNotification({
+            id: `reactivate-${task.id}-${now}`,
+            title: `Reactivación: ${task.title}`,
+            body: buildTaskBody(task, `Estuvo pausada durante 4 días. Reactivada como 'Activa'.`),
+            type: 'info',
+            timestamp: new Date().toISOString(),
+            taskId: task.id,
+          });
         }
-        sendPushNotification(`⚡ Reactivación Automática: ${task.title}`, {
-          body: buildTaskBody(task, `Estuvo pausada durante 4 días. Reactivada como 'Activa'.`),
-          taskId: task.id,
-          tone: settings.tone,
-          typeDef: settings.typeDef,
-        });
-        onInAppNotification({
-          id: `reactivate-${task.id}-${now}`,
-          title: `Reactivación: ${task.title}`,
-          body: buildTaskBody(task, `Estuvo pausada durante 4 días. Reactivada como 'Activa'.`),
-          type: 'info',
-          timestamp: new Date().toISOString(),
-          taskId: task.id,
-        });
         onAutoReactivateWaitingTask(task.id);
       }
     }
@@ -1268,6 +1354,7 @@ export function checkTaskRemindersAndSchedules(
               taskId: task.id,
               tone: settings.tone,
               typeDef: settings.typeDef,
+              isTaskCustom: settings.source === 'task_custom',
             });
           }
           onInAppNotification({
@@ -1294,6 +1381,7 @@ export function checkTaskRemindersAndSchedules(
             taskId: task.id,
             tone: settings.tone,
             typeDef: settings.typeDef,
+            isTaskCustom: settings.source === 'task_custom',
           });
         }
         onInAppNotification({
@@ -1326,6 +1414,7 @@ export function checkTaskRemindersAndSchedules(
                 taskId: task.id,
                 tone: settings.tone,
                 typeDef: settings.typeDef,
+                isTaskCustom: settings.source === 'task_custom',
               });
             }
             onInAppNotification({
@@ -1353,6 +1442,7 @@ export function checkTaskRemindersAndSchedules(
             taskId: task.id,
             tone: settings.tone,
             typeDef: settings.typeDef,
+            isTaskCustom: settings.source === 'task_custom',
           });
         }
         onInAppNotification({
@@ -1379,6 +1469,7 @@ export function checkTaskRemindersAndSchedules(
             taskId: task.id,
             tone: settings.tone,
             typeDef: settings.typeDef,
+            isTaskCustom: settings.source === 'task_custom',
           });
         }
         onInAppNotification({
@@ -1408,7 +1499,7 @@ export async function scheduleTaskOSNotifications(
   if (!Capacitor.isNativePlatform()) return;
 
   try {
-    await setupAndroidNotificationChannel(scheduleConfig, customTypes);
+    await setupAndroidNotificationChannel(scheduleConfig, customTypes, tasks);
 
     // Cancel previous pending notifications
     const pending = await LocalNotifications.getPending();
@@ -1462,10 +1553,11 @@ export async function scheduleTaskOSNotifications(
         const settings = resolveTaskNotificationSettings(task, customTypes, scheduleConfig);
         if (!settings.enabled) return null;
         if (settings.tone.mode === 'silent') return { settings, channelId: SILENT_CHANNEL_ID };
-        const cacheKey = `${settings.typeDef?.id || 'def'}|${settings.tone.mode}|${settings.tone.presetId || 'crystal'}|${settings.tone.deviceUri || ''}`;
+        const isTaskCustom = settings.source === 'task_custom';
+        const cacheKey = `${isTaskCustom ? 'task_custom' : settings.typeDef?.id || 'def'}|${settings.tone.mode}|${settings.tone.presetId || 'crystal'}|${settings.tone.deviceUri || ''}`;
         let chId = channelIdCache.get(cacheKey);
         if (!chId) {
-          chId = await ensureAndroidChannelForTone(settings.tone, settings.typeDef);
+          chId = await ensureAndroidChannelForTone(settings.tone, settings.typeDef, isTaskCustom);
           channelIdCache.set(cacheKey, chId);
         }
         return { settings, channelId: chId };

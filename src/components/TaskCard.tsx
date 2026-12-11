@@ -226,6 +226,15 @@ export const TaskCard: React.FC<TaskCardProps> = ({
           </span>
         ) : null}
 
+        {task.sharedSourceId && (
+          <span
+            className="text-[9px] font-bold px-1 py-0.2 rounded bg-blue-50 text-blue-700 border border-blue-200/80 shrink-0"
+            title={`Compartida (${task.sharedPermission === 'edit' ? 'Edición' : 'Solo ver'})${task.sharedOriginBoardName ? ` · ${task.sharedOriginBoardName}` : ''}`}
+          >
+            Compartida
+          </span>
+        )}
+
         {task.externalSource && (
           <span
             className="text-[9px] font-bold px-1 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/80 shrink-0"

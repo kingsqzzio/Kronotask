@@ -14,6 +14,7 @@ import {
   getFirestore,
   doc,
   getDoc,
+  getDocFromServer,
   setDoc,
   deleteDoc,
   collection,
@@ -40,6 +41,9 @@ import {
   PlanningPeriodConfig,
   NotificationScheduleConfig,
   CalendarSyncSettings,
+  SharedBoardConfig,
+  SharedTaskRecord,
+  SharedBoardSubscription,
 } from '../types';
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
@@ -191,6 +195,61 @@ export const initAuth = (
   });
 };
 
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string;
+    email?: string | null;
+    emailVerified?: boolean;
+    isAnonymous?: boolean;
+    tenantId?: string | null;
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error:', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+export async function testFirestoreConnection(): Promise<boolean> {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+    return true;
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.warn('Firestore está sin conexión o pendiente de configuración.');
+    }
+    return false;
+  }
+}
+
 export interface CloudUserData {
   uid: string;
   email?: string;
@@ -208,6 +267,8 @@ export interface CloudUserData {
   planningPeriod?: PlanningPeriodConfig;
   notificationSchedule?: NotificationScheduleConfig;
   calendarSyncSettings?: CalendarSyncSettings;
+  sharedBoards?: SharedBoardConfig[];
+  sharedSubscriptions?: SharedBoardSubscription[];
   currentBoardId?: string;
 }
 
@@ -308,6 +369,8 @@ export async function fetchCloudBackupsList(
                 planningPeriod: data.planningPeriod,
                 notificationSchedule: data.notificationSchedule,
                 calendarSyncSettings: data.calendarSyncSettings,
+                sharedBoards: data.sharedBoards || [],
+                sharedSubscriptions: data.sharedSubscriptions || [],
                 currentBoardId: data.currentBoardId,
               },
             };
@@ -357,6 +420,8 @@ export async function saveUserDataToCloud(
     planningPeriod?: PlanningPeriodConfig;
     notificationSchedule?: NotificationScheduleConfig;
     calendarSyncSettings?: CalendarSyncSettings;
+    sharedBoards?: SharedBoardConfig[];
+    sharedSubscriptions?: SharedBoardSubscription[];
     currentBoardId?: string;
   }
 ): Promise<CloudBackupSnapshot[]> {
@@ -406,6 +471,8 @@ export async function saveUserDataToCloud(
       planningPeriod: data.planningPeriod,
       notificationSchedule: data.notificationSchedule,
       calendarSyncSettings: data.calendarSyncSettings,
+      sharedBoards: data.sharedBoards || [],
+      sharedSubscriptions: data.sharedSubscriptions || [],
       currentBoardId: data.currentBoardId,
     },
   };
@@ -525,6 +592,8 @@ export async function fetchUserDataFromCloud(
       planningPeriod: latest.data.planningPeriod,
       notificationSchedule: latest.data.notificationSchedule,
       calendarSyncSettings: latest.data.calendarSyncSettings,
+      sharedBoards: latest.data.sharedBoards,
+      sharedSubscriptions: latest.data.sharedSubscriptions,
       currentBoardId: latest.data.currentBoardId,
     };
   }
@@ -710,6 +779,8 @@ export async function syncSettingsToCloud(
     planningPeriod?: PlanningPeriodConfig;
     notificationSchedule?: NotificationScheduleConfig;
     calendarSyncSettings?: CalendarSyncSettings;
+    sharedBoards?: SharedBoardConfig[];
+    sharedSubscriptions?: SharedBoardSubscription[];
   }
 ): Promise<void> {
   try {
@@ -745,6 +816,8 @@ export async function seedInitialCloudSettingsIfMissing(
     planningPeriod?: PlanningPeriodConfig;
     notificationSchedule?: NotificationScheduleConfig;
     calendarSyncSettings?: CalendarSyncSettings;
+    sharedBoards?: SharedBoardConfig[];
+    sharedSubscriptions?: SharedBoardSubscription[];
   }
 ): Promise<void> {
   try {
@@ -788,6 +861,12 @@ export async function seedInitialCloudSettingsIfMissing(
     }
     if (existing.notificationSchedule === undefined && localSettings.notificationSchedule) {
       patch.notificationSchedule = localSettings.notificationSchedule;
+    }
+    if (existing.sharedBoards === undefined && localSettings.sharedBoards?.length) {
+      patch.sharedBoards = localSettings.sharedBoards;
+    }
+    if (existing.sharedSubscriptions === undefined && localSettings.sharedSubscriptions?.length) {
+      patch.sharedSubscriptions = localSettings.sharedSubscriptions;
     }
 
     if (Object.keys(patch).length > 0) {
@@ -867,12 +946,249 @@ export async function replaceCloudRealtimeStateWithSnapshot(
         planningPeriod: snapshotData.planningPeriod,
         notificationSchedule: snapshotData.notificationSchedule,
         calendarSyncSettings: snapshotData.calendarSyncSettings,
+        sharedBoards: snapshotData.sharedBoards,
+        sharedSubscriptions: snapshotData.sharedSubscriptions,
       })
     );
     await setDoc(metaRef, cleanMetaPayload);
   } catch (e) {
     console.warn('[Realtime Sync] Error replacing cloud realtime state after restore:', e);
   }
+}
+
+// ============================================================================
+// LIVE SHARED BOARDS (KronoTask Collaboration & Public .ics Feeds)
+// ============================================================================
+
+export async function upsertSharedBoardConfig(config: SharedBoardConfig): Promise<void> {
+  const path = `shared_boards/${config.shareId}`;
+  try {
+    const clean = JSON.parse(
+      JSON.stringify({
+        shareId: config.shareId,
+        ownerKey: config.ownerKey,
+        ownerName: (config.ownerName || 'Usuario KronoTask').slice(0, 120),
+        scope: config.scope,
+        sourceBoardId: config.sourceBoardId,
+        sourceBoardName: (config.sourceBoardName || 'Tablero').slice(0, 120),
+        permission: config.permission,
+        feedToken: config.feedToken,
+        active: Boolean(config.active),
+        createdAt: config.createdAt,
+        updatedAt: config.updatedAt || new Date().toISOString(),
+      })
+    );
+    await setDoc(doc(db, 'shared_boards', config.shareId), clean, { merge: false });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function updateSharedBoardMetadata(
+  config: SharedBoardConfig,
+  patch: Partial<Pick<SharedBoardConfig, 'permission' | 'feedToken' | 'active' | 'sourceBoardName'>>
+): Promise<SharedBoardConfig> {
+  const next: SharedBoardConfig = {
+    ...config,
+    ...patch,
+    updatedAt: new Date().toISOString(),
+  };
+  await upsertSharedBoardConfig(next);
+  return next;
+}
+
+export async function syncSharedBoardActiveTasksDiff(
+  shareId: string,
+  desiredTasks: SharedTaskRecord[]
+): Promise<void> {
+  const colPath = `shared_boards/${shareId}/tasks`;
+  try {
+    const colRef = collection(db, 'shared_boards', shareId, 'tasks');
+    const existingSnap = await getDocs(query(colRef, limit(500)));
+
+    const existingMap = new Map<string, SharedTaskRecord>();
+    existingSnap.docs.forEach((d) => {
+      existingMap.set(d.id, d.data() as SharedTaskRecord);
+    });
+
+    const desiredMap = new Map<string, SharedTaskRecord>();
+    desiredTasks.forEach((t) => {
+      if (t && t.id) desiredMap.set(t.id, t);
+    });
+
+    type Op =
+      | { kind: 'set'; id: string; payload: Record<string, any> }
+      | { kind: 'delete'; id: string };
+    const ops: Op[] = [];
+
+    existingMap.forEach((_, taskId) => {
+      if (!desiredMap.has(taskId)) {
+        ops.push({ kind: 'delete', id: taskId });
+      }
+    });
+
+    desiredMap.forEach((taskRec, taskId) => {
+      const prev = existingMap.get(taskId);
+      const changed =
+        !prev ||
+        prev.title !== taskRec.title ||
+        prev.description !== taskRec.description ||
+        prev.status !== taskRec.status ||
+        prev.startDate !== taskRec.startDate ||
+        prev.endDate !== taskRec.endDate ||
+        prev.priority !== taskRec.priority ||
+        prev.type !== taskRec.type ||
+        prev.originBoardId !== taskRec.originBoardId ||
+        prev.originBoardName !== taskRec.originBoardName ||
+        (prev.meetingUrl || '') !== (taskRec.meetingUrl || '') ||
+        JSON.stringify(prev.tags || []) !== JSON.stringify(taskRec.tags || []) ||
+        JSON.stringify(prev.recurrence || null) !== JSON.stringify(taskRec.recurrence || null);
+
+      if (changed) {
+        ops.push({
+          kind: 'set',
+          id: taskId,
+          payload: JSON.parse(JSON.stringify(taskRec)),
+        });
+      }
+    });
+
+    const BATCH_LIMIT = 400;
+    for (let i = 0; i < ops.length; i += BATCH_LIMIT) {
+      const chunk = ops.slice(i, i + BATCH_LIMIT);
+      const batch = writeBatch(db);
+      chunk.forEach((op) => {
+        const ref = doc(db, 'shared_boards', shareId, 'tasks', op.id);
+        if (op.kind === 'delete') {
+          batch.delete(ref);
+        } else {
+          batch.set(ref, op.payload);
+        }
+      });
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, colPath);
+  }
+}
+
+export async function upsertSingleSharedTask(
+  shareId: string,
+  sharedTask: SharedTaskRecord
+): Promise<void> {
+  const path = `shared_boards/${shareId}/tasks/${sharedTask.id}`;
+  try {
+    const clean = JSON.parse(JSON.stringify(sharedTask));
+    await setDoc(doc(db, 'shared_boards', shareId, 'tasks', sharedTask.id), clean);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteSingleSharedTask(shareId: string, taskId: string): Promise<void> {
+  const path = `shared_boards/${shareId}/tasks/${taskId}`;
+  try {
+    await deleteDoc(doc(db, 'shared_boards', shareId, 'tasks', taskId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function revokeAndDeleteSharedBoard(shareId: string): Promise<void> {
+  const path = `shared_boards/${shareId}`;
+  try {
+    const colRef = collection(db, 'shared_boards', shareId, 'tasks');
+    const snap = await getDocs(query(colRef, limit(500)));
+    const BATCH_LIMIT = 400;
+    for (let i = 0; i < snap.docs.length; i += BATCH_LIMIT) {
+      const chunk = snap.docs.slice(i, i + BATCH_LIMIT);
+      const batch = writeBatch(db);
+      chunk.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+    }
+    await deleteDoc(doc(db, 'shared_boards', shareId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function fetchSharedBoardPreview(shareId: string): Promise<{
+  config: SharedBoardConfig;
+  tasks: SharedTaskRecord[];
+} | null> {
+  const cleanId = shareId.trim();
+  if (!cleanId) return null;
+  const boardPath = `shared_boards/${cleanId}`;
+  try {
+    const metaSnap = await getDoc(doc(db, 'shared_boards', cleanId));
+    if (!metaSnap.exists()) return null;
+    const config = metaSnap.data() as SharedBoardConfig;
+    if (!config.active) return null;
+
+    const tasksSnap = await getDocs(
+      query(collection(db, 'shared_boards', cleanId, 'tasks'), limit(400))
+    );
+    const tasks: SharedTaskRecord[] = [];
+    tasksSnap.docs.forEach((d) => {
+      const data = d.data() as SharedTaskRecord;
+      if (data && data.id) tasks.push(data);
+    });
+    return { config, tasks };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, boardPath);
+  }
+}
+
+export function subscribeToSharedBoardMeta(
+  shareId: string,
+  onMetaChange: (config: SharedBoardConfig) => void,
+  onRevokedOrMissing: () => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const ref = doc(db, 'shared_boards', shareId);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onRevokedOrMissing();
+        return;
+      }
+      const data = snap.data() as SharedBoardConfig;
+      if (!data.active) {
+        onRevokedOrMissing();
+        return;
+      }
+      onMetaChange(data);
+    },
+    (err) => {
+      console.warn(`[SharedBoard] meta listener error (${shareId}):`, err);
+      onError?.(err);
+    }
+  );
+}
+
+export function subscribeToSharedBoardTasks(
+  shareId: string,
+  onTasksChange: (tasks: SharedTaskRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, 'shared_boards', shareId, 'tasks'), limit(400));
+  return onSnapshot(
+    q,
+    (snap) => {
+      if (snap.metadata.hasPendingWrites) return;
+      const list: SharedTaskRecord[] = [];
+      snap.docs.forEach((d) => {
+        const data = d.data() as SharedTaskRecord;
+        if (data && data.id) list.push(data);
+      });
+      onTasksChange(list);
+    },
+    (err) => {
+      console.warn(`[SharedBoard] tasks listener error (${shareId}):`, err);
+      onError?.(err);
+    }
+  );
 }
 
 /**

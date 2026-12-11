@@ -1,10 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Board, IcsImportMode, TaskItem } from '../types';
+import {
+  Board,
+  IcsImportMode,
+  SharedBoardPermission,
+  SharedBoardScope,
+  SharedBoardSubscriptionTargetMode,
+  TaskItem,
+} from '../types';
 import { ExternalCalendarEvent } from '../services/calendarSync';
-import { AlertTriangle, Calendar, Check, FolderPlus, Layers, X } from 'lucide-react';
+import { DetectedOriginBoard } from '../utils/icsParser';
+import { AlertTriangle, Calendar, Check, FolderPlus, Layers, ShieldCheck, Users, X } from 'lucide-react';
 
 export interface PendingIcsImport {
-  sourceType: 'url' | 'file';
+  sourceType: 'url' | 'file' | 'krono_share';
   calendarName: string;
   fileName?: string;
   url?: string;
@@ -12,11 +20,19 @@ export interface PendingIcsImport {
   events: ExternalCalendarEvent[];
   defaultBoardId: string;
   defaultMode?: IcsImportMode;
+  originBoards?: DetectedOriginBoard[];
+  shareMeta?: {
+    shareId: string;
+    ownerName: string;
+    permission: SharedBoardPermission;
+    scope: SharedBoardScope;
+  };
 }
 
 export interface IcsImportConfirmationChoice {
   pending: PendingIcsImport;
   boardChoice: 'existing' | 'new';
+  targetMode: SharedBoardSubscriptionTargetMode;
   targetBoardId: string;
   newBoardName: string;
   mode: IcsImportMode;
@@ -38,17 +54,40 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
   onCancel,
   onConfirm,
 }) => {
+  const [targetMode, setTargetMode] = useState<SharedBoardSubscriptionTargetMode>('single_board');
   const [boardChoice, setBoardChoice] = useState<'existing' | 'new'>('existing');
   const [targetBoardId, setTargetBoardId] = useState<string>('');
   const [newBoardName, setNewBoardName] = useState<string>('');
   const [mode, setMode] = useState<IcsImportMode>('merge');
   const [saveRecurringFeed, setSaveRecurringFeed] = useState<boolean>(true);
 
+  const detectedOriginBoards = useMemo(() => {
+    if (!pending) return [];
+    if (pending.originBoards && pending.originBoards.length > 0) {
+      return pending.originBoards;
+    }
+    const map = new Map<string, DetectedOriginBoard>();
+    for (const ev of pending.events) {
+      if (!ev.originBoardName) continue;
+      const bId =
+        ev.originBoardId ||
+        `origin-${ev.originBoardName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+      const existing = map.get(bId);
+      if (existing) existing.count += 1;
+      else map.set(bId, { id: bId, name: ev.originBoardName, count: 1 });
+    }
+    return Array.from(map.values());
+  }, [pending]);
+
+  const hasMultipleOriginBoards =
+    detectedOriginBoards.length > 1 || pending?.shareMeta?.scope === 'master';
+
   useEffect(() => {
     if (!pending) return;
+    setTargetMode('single_board');
     setBoardChoice('existing');
     setTargetBoardId(pending.defaultBoardId || boards[0]?.id || 'board-teams');
-    setNewBoardName(pending.calendarName || 'Calendario Outlook');
+    setNewBoardName(pending.calendarName || 'Calendario Importado');
     setMode(pending.defaultMode || 'merge');
     setSaveRecurringFeed(pending.sourceType === 'url');
   }, [pending, boards]);
@@ -59,7 +98,7 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
     for (const t of allTasks) {
       const entry = map.get(t.boardId) || { total: 0, synced: 0, manual: 0 };
       entry.total += 1;
-      if (t.externalSource) {
+      if (t.externalSource || t.sharedSourceId) {
         entry.synced += 1;
       } else {
         entry.manual += 1;
@@ -71,6 +110,7 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
 
   if (!pending) return null;
 
+  const isKronoShare = pending.sourceType === 'krono_share';
   const selectedStats =
     boardChoice === 'new'
       ? { total: 0, synced: 0, manual: 0 }
@@ -85,13 +125,14 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (boardChoice === 'new' && !newBoardName.trim()) return;
+    if (targetMode === 'single_board' && boardChoice === 'new' && !newBoardName.trim()) return;
     onConfirm({
       pending,
-      boardChoice,
+      boardChoice: targetMode === 'per_origin_board' ? 'existing' : boardChoice,
+      targetMode,
       targetBoardId,
-      newBoardName: newBoardName.trim() || pending.calendarName || 'Calendario Outlook',
-      mode: boardChoice === 'new' ? 'merge' : mode,
+      newBoardName: newBoardName.trim() || pending.calendarName || 'Calendario Importado',
+      mode: targetMode === 'per_origin_board' || boardChoice === 'new' ? 'merge' : mode,
       saveRecurringFeed,
     });
   };
@@ -106,14 +147,22 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
         <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3">
           <div className="min-w-0 space-y-1">
             <h3 className="text-base font-bold text-slate-900">
-              Confirmar importación de calendario
+              {isKronoShare ? 'Unirse a Tablero Compartido KronoTask' : 'Confirmar importación de calendario'}
             </h3>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 tabular-nums">
               <span className="font-semibold text-slate-700">{pending.calendarName}</span>
               <span aria-hidden="true">·</span>
-              <span>{pending.events.length} eventos detectados</span>
+              <span>{pending.events.length} {isKronoShare ? 'tareas activas' : 'eventos detectados'}</span>
               <span aria-hidden="true">·</span>
-              <span>{pending.sourceType === 'url' ? 'Enlace remoto .ics' : pending.fileName || 'Archivo .ics'}</span>
+              <span>
+                {isKronoShare
+                  ? `${pending.shareMeta?.ownerName || 'KronoTask'} (${
+                      pending.shareMeta?.permission === 'edit' ? 'Edición compartida' : 'Solo ver'
+                    })`
+                  : pending.sourceType === 'url'
+                  ? 'Enlace remoto .ics'
+                  : pending.fileName || 'Archivo .ics'}
+              </span>
             </div>
           </div>
 
@@ -129,85 +178,167 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
 
         {/* Body */}
         <div className="p-5 overflow-y-auto space-y-5 flex-1">
-          {/* Step 1: Target Board Selection */}
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <label className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                <Layers className="w-3.5 h-3.5 text-slate-500" />
-                <span>1. ¿En qué tablero quieres importar estos eventos?</span>
-              </label>
+          {(isKronoShare || detectedOriginBoards.length > 0) && (
+            <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200 text-[11px] text-slate-700 flex items-start gap-2">
+              {isKronoShare ? (
+                <Users className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+              ) : (
+                <ShieldCheck className="w-4 h-4 text-teal-600 shrink-0 mt-0.5" />
+              )}
+              <span>
+                {isKronoShare
+                  ? `Solo se sincronizan tareas pendientes y activas. Cuando marques una tarea como completada, afectará únicamente a tu tablero personal.`
+                  : `Si marcas como completada una tarea sincronizada desde un calendario compartido, se conservará solo en tu historial local.`}
+              </span>
+            </div>
+          )}
 
-              <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg border border-slate-200">
+          {/* Destination Mode Selection when multiple origin boards exist */}
+          {hasMultipleOriginBoards && (
+            <div className="space-y-2">
+              <label className="text-xs font-bold text-slate-900 block">
+                1. ¿Cómo quieres organizar los {detectedOriginBoards.length || 'varios'} tableros detectados?
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <button
                   type="button"
-                  onClick={() => setBoardChoice('existing')}
-                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer ${
-                    boardChoice === 'existing'
-                      ? 'bg-white text-slate-900 shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                  onClick={() => setTargetMode('single_board')}
+                  className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
+                    targetMode === 'single_board'
+                      ? 'bg-teal-50/70 border-teal-500'
+                      : 'bg-white border-slate-200 hover:border-slate-300'
                   }`}
                 >
-                  Tablero existente
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-900">Un solo tablero</span>
+                    {targetMode === 'single_board' && <Check className="w-4 h-4 text-teal-700" />}
+                  </div>
+                  <p className="text-[11px] text-slate-600 mt-1">
+                    Poner todas las tareas en un único tablero existente o nuevo.
+                  </p>
                 </button>
+
                 <button
                   type="button"
-                  onClick={() => setBoardChoice('new')}
-                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer flex items-center gap-1 ${
-                    boardChoice === 'new'
-                      ? 'bg-white text-slate-900 shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                  onClick={() => setTargetMode('per_origin_board')}
+                  className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
+                    targetMode === 'per_origin_board'
+                      ? 'bg-indigo-50/70 border-indigo-500'
+                      : 'bg-white border-slate-200 hover:border-slate-300'
                   }`}
                 >
-                  <FolderPlus className="w-3 h-3" />
-                  <span>Crear nuevo</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-900">Separar por origen</span>
+                    {targetMode === 'per_origin_board' && <Check className="w-4 h-4 text-indigo-700" />}
+                  </div>
+                  <p className="text-[11px] text-slate-600 mt-1 tabular-nums">
+                    Crea o vincula {detectedOriginBoards.length || 'cada'} tablero según su origen original.
+                  </p>
                 </button>
               </div>
             </div>
+          )}
 
-            {boardChoice === 'existing' ? (
-              <div className="space-y-1.5">
-                <select
-                  value={targetBoardId}
-                  onChange={(e) => setTargetBoardId(e.target.value)}
-                  className="w-full min-h-[42px] px-3 py-2 text-xs font-semibold bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-teal-500 tabular-nums"
-                >
-                  {boards.map((b) => {
-                    const stats = boardStats.get(b.id) || { total: 0 };
-                    return (
-                      <option key={b.id} value={b.id}>
-                        {b.name} ({stats.total} {stats.total === 1 ? 'tarea actual' : 'tareas actuales'})
-                      </option>
-                    );
-                  })}
-                </select>
-                <p className="text-[11px] text-slate-500 tabular-nums">
-                  {selectedStats.total === 0
-                    ? `El tablero "${selectedBoardName}" está vacío actualmente.`
-                    : `"${selectedBoardName}" tiene ${selectedStats.total} tareas (${selectedStats.manual} manuales · ${selectedStats.synced} sincronizadas).`}
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                <input
-                  type="text"
-                  required
-                  value={newBoardName}
-                  onChange={(e) => setNewBoardName(e.target.value)}
-                  placeholder="Nombre del nuevo tablero (ej. Outlook Trabajo)"
-                  className="w-full min-h-[42px] px-3 py-2 text-xs font-semibold bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-teal-500"
-                />
-                <p className="text-[11px] text-slate-500">
-                  Se creará un tablero nuevo limpio exclusivamente para este calendario.
-                </p>
-              </div>
-            )}
-          </div>
+          {/* Target Board Selection when putting all in 1 board */}
+          {targetMode === 'single_board' ? (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-slate-500" />
+                  <span>
+                    {hasMultipleOriginBoards ? '2.' : '1.'} ¿En qué tablero quieres guardar estas tareas?
+                  </span>
+                </label>
 
-          {/* Step 2: Merge vs Overwrite */}
-          {boardChoice === 'existing' && (
+                <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg border border-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => setBoardChoice('existing')}
+                    className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer ${
+                      boardChoice === 'existing'
+                        ? 'bg-white text-slate-900 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Tablero existente
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBoardChoice('new')}
+                    className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer flex items-center gap-1 ${
+                      boardChoice === 'new'
+                        ? 'bg-white text-slate-900 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <FolderPlus className="w-3 h-3" />
+                    <span>Crear nuevo</span>
+                  </button>
+                </div>
+              </div>
+
+              {boardChoice === 'existing' ? (
+                <div className="space-y-1.5">
+                  <select
+                    value={targetBoardId}
+                    onChange={(e) => setTargetBoardId(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 text-xs font-semibold bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-teal-500 tabular-nums"
+                  >
+                    {boards.map((b) => {
+                      const stats = boardStats.get(b.id) || { total: 0 };
+                      return (
+                        <option key={b.id} value={b.id}>
+                          {b.name} ({stats.total} {stats.total === 1 ? 'tarea actual' : 'tareas actuales'})
+                        </option>
+                      );
+                    })}
+                  </select>
+                  <p className="text-[11px] text-slate-500 tabular-nums">
+                    {selectedStats.total === 0
+                      ? `El tablero "${selectedBoardName}" está vacío actualmente.`
+                      : `"${selectedBoardName}" tiene ${selectedStats.total} tareas (${selectedStats.manual} manuales · ${selectedStats.synced} sincronizadas).`}
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <input
+                    type="text"
+                    required
+                    value={newBoardName}
+                    onChange={(e) => setNewBoardName(e.target.value)}
+                    placeholder="Nombre del nuevo tablero (ej. Equipo Proyecto)"
+                    className="w-full min-h-[42px] px-3 py-2 text-xs font-semibold bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-teal-500"
+                  />
+                  <p className="text-[11px] text-slate-500">
+                    Se creará un tablero nuevo limpio exclusivamente para este calendario.
+                  </p>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="p-3 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2">
+              <div className="text-xs font-bold text-slate-900">Tableros de origen detectados</div>
+              <div className="flex flex-wrap gap-2 text-xs text-slate-700">
+                {detectedOriginBoards.map((ob) => (
+                  <span
+                    key={ob.id}
+                    className="px-2.5 py-1 rounded-lg bg-white border border-indigo-200 font-semibold tabular-nums"
+                  >
+                    {ob.name} ({ob.count})
+                  </span>
+                ))}
+              </div>
+              <p className="text-[11px] text-slate-600">
+                Si ya tienes un tablero con el mismo nombre se reutilizará; de lo contrario, se creará automáticamente.
+              </p>
+            </div>
+          )}
+
+          {/* Merge vs Overwrite (only when not live KronoTask share and single existing board) */}
+          {!isKronoShare && targetMode === 'single_board' && boardChoice === 'existing' && (
             <div className="space-y-2.5 pt-4 border-t border-slate-100">
               <label className="text-xs font-bold text-slate-900 block">
-                2. ¿Cómo manejar lo que ya está en "{selectedBoardName}"?
+                {hasMultipleOriginBoards ? '3.' : '2.'} ¿Cómo manejar lo que ya está en "{selectedBoardName}"?
               </label>
 
               <div className="space-y-2">
@@ -227,7 +358,7 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
                     {mode === 'merge' && <Check className="w-4 h-4 text-teal-700 shrink-0" />}
                   </div>
                   <p className="text-[11px] text-slate-600 mt-1 tabular-nums">
-                    Mantiene las {selectedStats.total} tareas actuales del tablero, agrega los eventos nuevos sin duplicar y actualiza fechas si cambiaron en Outlook.
+                    Mantiene las {selectedStats.total} tareas actuales del tablero, agrega los eventos nuevos sin duplicar y actualiza fechas si cambiaron.
                   </p>
                 </button>
 
@@ -284,7 +415,7 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
           )}
 
           {/* Recurring feed save toggle for URL */}
-          {pending.sourceType === 'url' && pending.url && (
+          {pending.sourceType === 'url' && pending.url && targetMode === 'single_board' && (
             <label className="pt-3 border-t border-slate-100 flex items-start gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
@@ -293,7 +424,7 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
                 className="mt-0.5 h-4 w-4 rounded border-slate-300 text-teal-600 focus:ring-teal-500"
               />
               <span className="text-xs text-slate-700 leading-relaxed">
-                Guardar también este enlace para futuras sincronizaciones (08:30 AM diaria y botón Sincronizar en el tablero Teams).
+                Guardar también este enlace .ics para que se actualice automáticamente al sincronizar.
               </span>
             </label>
           )}
@@ -303,22 +434,25 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
             <div className="flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
               <span className="font-semibold text-slate-700 flex items-center gap-1.5">
                 <Calendar className="w-3.5 h-3.5 text-slate-500" />
-                Vista previa de eventos detectados
+                Vista previa de elementos detectados
               </span>
-              <span>
-                {pending.events.length} en rango activo
-              </span>
+              <span>{pending.events.length} activos</span>
             </div>
 
             {previewEvents.length === 0 ? (
               <p className="text-xs text-slate-500 py-2">
-                No se encontraron eventos próximos en el rango configurado (ayer a +30 días), pero puedes guardar el enlace si deseas sincronizar futuros eventos.
+                No hay elementos activos todavía; si te suscribes recibirás nuevas tareas cuando el creador las agregue.
               </p>
             ) : (
               <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl bg-slate-50/50">
                 {previewEvents.map((ev) => (
                   <div key={ev.externalEventId} className="px-3 py-2 flex items-center justify-between gap-3 text-xs">
-                    <span className="font-semibold text-slate-800 truncate">{ev.title}</span>
+                    <div className="min-w-0 truncate">
+                      <span className="font-semibold text-slate-800">{ev.title}</span>
+                      {ev.originBoardName && (
+                        <span className="text-[11px] text-slate-500 ml-1.5">· {ev.originBoardName}</span>
+                      )}
+                    </div>
                     <span className="text-[11px] text-slate-500 shrink-0 tabular-nums">
                       {new Date(ev.startDate).toLocaleString('es-ES', {
                         day: '2-digit',
@@ -331,7 +465,7 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
                 ))}
                 {pending.events.length > previewEvents.length && (
                   <div className="px-3 py-1.5 text-[11px] text-slate-500 tabular-nums">
-                    + {pending.events.length - previewEvents.length} eventos adicionales
+                    + {pending.events.length - previewEvents.length} elementos adicionales
                   </div>
                 )}
               </div>
@@ -350,10 +484,12 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
           </button>
           <button
             type="submit"
-            disabled={boardChoice === 'new' && !newBoardName.trim()}
+            disabled={targetMode === 'single_board' && boardChoice === 'new' && !newBoardName.trim()}
             className="min-h-[40px] px-4 py-2 bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer tabular-nums"
           >
-            Importar al tablero ({pending.events.length})
+            {isKronoShare
+              ? `Conectar en vivo (${pending.events.length})`
+              : `Importar (${pending.events.length})`}
           </button>
         </div>
       </form>

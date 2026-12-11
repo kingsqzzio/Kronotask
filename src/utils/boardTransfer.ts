@@ -11,6 +11,7 @@ import {
   NotificationScheduleConfig,
   CalendarSyncSettings,
 } from '../types';
+import { exportTasksToIcs, parseIcsToFullBackupPackage } from './icsParser';
 
 export interface BoardExportPackage {
   format: 'kronotask-board-v1' | 'kronotask-multi-v1';
@@ -113,3 +114,75 @@ export function parseBoardFromBase64(base64Str: string): BoardExportPackage {
     throw new Error(`No se pudo decodificar el código Base64: ${e.message}`);
   }
 }
+
+/**
+ * Exports a single board or ALL boards (including completed tasks, all boards, dates, and settings)
+ * into a standard RFC 5545 .ics backup compatible with external calendars and lossless KronoTask restore.
+ */
+export function exportBoardToIcs(
+  board: Board | 'all',
+  allBoards: Board[],
+  allTasks: TaskItem[],
+  allTags?: CustomTag[],
+  allTypes?: CustomTypeDefinition[],
+  allPriorities?: CustomPriorityDefinition[],
+  extraConfig?: BoardExportPackage['extraConfig'],
+  options?: { includeCompleted?: boolean; customCalendarName?: string }
+): string {
+  const includeCompleted = options?.includeCompleted !== false;
+  if (board === 'all') {
+    return exportTasksToIcs(allTasks, {
+      calendarName: options?.customCalendarName || 'KronoTask Respaldo Completo',
+      includeCompleted,
+      scope: 'backup',
+      boards: allBoards,
+      tags: allTags,
+      types: allTypes,
+      priorities: allPriorities,
+      extraConfig: extraConfig as Record<string, unknown>,
+    });
+  }
+
+  const boardTasks = allTasks.filter(
+    (t) => t.boardId === board.id || (!t.boardId && board.id === 'board-work')
+  );
+  return exportTasksToIcs(boardTasks, {
+    calendarName: options?.customCalendarName || `KronoTask · ${board.name}`,
+    includeCompleted,
+    scope: 'board',
+    boards: [board],
+    tags: allTags,
+    types: allTypes,
+    priorities: allPriorities,
+    extraConfig: extraConfig as Record<string, unknown>,
+  });
+}
+
+/**
+ * Parses either a standard .ics file/content (including KronoTask full backups with completed tasks)
+ * or a legacy .kronotask Base64 string.
+ */
+export function parseBoardFromIcsOrBase64(rawInput: string): BoardExportPackage {
+  const clean = rawInput.trim();
+  if (!clean) {
+    throw new Error('El contenido proporcionado está vacío.');
+  }
+
+  if (clean.includes('BEGIN:VCALENDAR') || clean.includes('BEGIN:VEVENT')) {
+    const parsedIcs = parseIcsToFullBackupPackage(clean);
+    return {
+      format: parsedIcs.format,
+      exportedAt: parsedIcs.exportedAt,
+      board: parsedIcs.board,
+      boards: parsedIcs.boards,
+      tasks: parsedIcs.tasks,
+      tags: parsedIcs.tags,
+      types: parsedIcs.types,
+      priorities: parsedIcs.priorities,
+      extraConfig: parsedIcs.extraConfig as BoardExportPackage['extraConfig'],
+    };
+  }
+
+  return parseBoardFromBase64(clean);
+}
+

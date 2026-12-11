@@ -18,6 +18,8 @@ import {
   NotificationScheduleConfig,
   DEFAULT_NOTIFICATION_SCHEDULE,
   TypeNotificationConfig,
+  SharedBoardConfig,
+  SharedBoardSubscription,
 } from '../types';
 import { AccountSyncSettingsTab } from './AccountSyncSettingsTab';
 import { ToneSelector } from './ToneSelector';
@@ -33,10 +35,11 @@ import {
   isBiometricsAvailable,
 } from '../services/biometrics';
 import {
-  exportBoardToBase64,
-  parseBoardFromBase64,
+  exportBoardToIcs,
+  parseBoardFromIcsOrBase64,
   BoardExportPackage,
 } from '../utils/boardTransfer';
+import { triggerIcsDownload } from '../utils/icsParser';
 import { OptionPickerModal, PickerOption } from './OptionPickerModal';
 import { PriorityIcon } from './PriorityIcon';
 import {
@@ -126,6 +129,12 @@ interface SettingsModalProps {
   onImportLocalIcsFile?: (content: string, fileName: string, targetBoardId: string) => void;
   onRequestIcsUrlImport?: (url: string, feedName?: string) => Promise<void>;
   onRequestIcsFileImport?: (content: string, fileName: string) => void;
+  sharedBoards?: SharedBoardConfig[];
+  sharedSubscriptions?: SharedBoardSubscription[];
+  onOpenShareBoardModal?: (boardIdOrMaster: string) => void;
+  onJoinShareByInput?: (shareId: string) => Promise<void>;
+  onToggleShareSubscription?: (shareId: string, enabled: boolean) => void;
+  onRemoveShareSubscription?: (shareId: string) => void;
   initialTab?: 'boards' | 'accounts' | 'transfer' | 'planning' | 'types' | 'priorities' | 'tags' | 'theme';
 }
 
@@ -175,6 +184,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onImportLocalIcsFile,
   onRequestIcsUrlImport,
   onRequestIcsFileImport,
+  sharedBoards = [],
+  sharedSubscriptions = [],
+  onOpenShareBoardModal,
+  onJoinShareByInput,
+  onToggleShareSubscription,
+  onRemoveShareSubscription,
   initialTab,
 }) => {
   const [activeTab, setActiveTab] = useState<
@@ -265,6 +280,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [parsedPackage, setParsedPackage] = useState<BoardExportPackage | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [importResolution, setImportResolution] = useState<ImportResolutionMode>('new_board');
+  const [importSingleTargetBoardId, setImportSingleTargetBoardId] = useState<string>('__new__');
   const [importSuffix, setImportSuffix] = useState(' (Importado)');
   const [importNewBoardName, setImportNewBoardName] = useState('');
   const [importSuccessMsg, setImportSuccessMsg] = useState<string | null>(null);
@@ -340,11 +356,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     onBiometricStatusChange();
   };
 
-  // Export handlers
-  const handleGenerateExport = () => {
-    let base64 = '';
+  // Export handlers (.ics full backup including completed tasks, boards, dates, and settings)
+  const buildFullIcsExportContent = (): string => {
     if (selectedExportBoardId === 'all') {
-      base64 = exportBoardToBase64(
+      return exportBoardToIcs(
         'all',
         boards,
         allTasks,
@@ -355,50 +370,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           theme: currentTheme,
           bgTone,
           planningPeriod,
+          notificationSchedule,
           calendarSyncSettings,
-        }
+        },
+        { includeCompleted: true }
       );
-    } else {
-      const boardToExport = boards.find((b) => b.id === selectedExportBoardId) || boards[0];
-      if (!boardToExport) return;
-      base64 = exportBoardToBase64(boardToExport, boards, allTasks, tags, types, priorities);
     }
-    setGeneratedBase64(base64);
+    const boardToExport = boards.find((b) => b.id === selectedExportBoardId) || boards[0];
+    if (!boardToExport) return '';
+    return exportBoardToIcs(
+      boardToExport,
+      boards,
+      allTasks,
+      tags,
+      types,
+      priorities,
+      undefined,
+      { includeCompleted: true }
+    );
+  };
+
+  const handleGenerateExport = () => {
+    const ics = buildFullIcsExportContent();
+    if (!ics) return;
+    setGeneratedBase64(ics);
     setCopiedBase64(false);
   };
 
   const handleCopyBase64 = async () => {
-    if (!generatedBase64) return;
-    await navigator.clipboard.writeText(generatedBase64);
+    const ics = generatedBase64 || buildFullIcsExportContent();
+    if (!ics) return;
+    setGeneratedBase64(ics);
+    await navigator.clipboard.writeText(ics);
     setCopiedBase64(true);
     setTimeout(() => setCopiedBase64(false), 2500);
   };
 
   const handleDownloadExportFile = () => {
-    if (!generatedBase64) return;
+    const ics = generatedBase64 || buildFullIcsExportContent();
+    if (!ics) return;
+    setGeneratedBase64(ics);
     const isAll = selectedExportBoardId === 'all';
     const boardToExport = boards.find((b) => b.id === selectedExportBoardId);
     const filename = isAll
-      ? 'kronotask-respaldo-completo-todos-los-tableros.kronotask'
-      : `kronotask-${(boardToExport?.name || 'tablero').toLowerCase().replace(/\s+/g, '-')}.kronotask`;
+      ? `kronotask-respaldo-completo-${new Date().toISOString().slice(0, 10)}.ics`
+      : `kronotask-${(boardToExport?.name || 'tablero').toLowerCase().replace(/\s+/g, '-')}-respaldo.ics`;
 
-    const blob = new Blob([generatedBase64], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    triggerIcsDownload(ics, filename);
   };
 
-  // Import handlers
-  const handleParseImport = () => {
+  // Import handlers (.ics full backup or external .ics or legacy .kronotask Base64)
+  const handleParseImport = (overrideContent?: string) => {
+    const raw = (overrideContent ?? importBase64Input).trim();
     setImportError(null);
     setImportSuccessMsg(null);
+    if (!raw) return;
     try {
-      const parsed = parseBoardFromBase64(importBase64Input);
+      const parsed = parseBoardFromIcsOrBase64(raw);
       if (!parsed.board && parsed.boards && parsed.boards.length > 0) {
         parsed.board = parsed.boards[0];
       }
@@ -410,6 +438,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
       if (isMulti) {
         setImportResolution('multi_merge');
+        setImportSingleTargetBoardId(boards[0]?.id || '__new__');
+        setImportNewBoardName('Calendario Importado');
       } else {
         const targetName = parsed.board?.name || 'Tablero';
         const match = boards.find(
@@ -423,7 +453,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         setImportNewBoardName(`${targetName} (Importado)`);
       }
     } catch (e: any) {
-      setImportError(e.message || 'Código Base64 no válido.');
+      setImportError(e.message || 'Archivo .ics o código no válido.');
       setParsedPackage(null);
     }
   };
@@ -435,11 +465,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     reader.onload = (event) => {
       const content = event.target?.result as string;
       if (content) {
-        setImportBase64Input(content.trim());
+        const trimmed = content.trim();
+        setImportBase64Input(trimmed);
         setImportError(null);
+        handleParseImport(trimmed);
       }
     };
     reader.readAsText(file);
+    e.target.value = '';
   };
 
   const handleExecuteImport = () => {
@@ -450,22 +483,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       (Array.isArray(parsedPackage.boards) && parsedPackage.boards.length > 1);
 
     if (isMulti && parsedPackage.boards && parsedPackage.boards.length > 0) {
-      const multiMode: ImportResolutionMode =
-        importResolution === 'multi_overwrite' ? 'multi_overwrite' : 'multi_merge';
-      onImportBoard({
-        mode: multiMode,
-        board: parsedPackage.boards[0],
-        boards: parsedPackage.boards,
-        tasks: parsedPackage.tasks,
-        tags: parsedPackage.tags,
-        types: parsedPackage.types,
-        priorities: parsedPackage.priorities,
-        extraConfig: parsedPackage.extraConfig,
-        suffix: '',
-      });
-      setImportSuccessMsg(
-        `✓ Se importaron exitosamente ${parsedPackage.boards.length} tableros y ${parsedPackage.tasks.length} tareas.`
-      );
+      if (importResolution === 'multi_single_board') {
+        onImportBoard({
+          mode: 'multi_single_board',
+          targetBoardId:
+            importSingleTargetBoardId === '__new__' ? undefined : importSingleTargetBoardId,
+          newBoardName:
+            importNewBoardName.trim() || 'Respaldo Importado',
+          board: parsedPackage.boards[0],
+          boards: parsedPackage.boards,
+          tasks: parsedPackage.tasks,
+          tags: parsedPackage.tags,
+          types: parsedPackage.types,
+          priorities: parsedPackage.priorities,
+          suffix: '',
+        });
+        setImportSuccessMsg(
+          `✓ Se consolidaron ${parsedPackage.tasks.length} tareas en un solo tablero.`
+        );
+      } else {
+        const multiMode: ImportResolutionMode =
+          importResolution === 'multi_overwrite' ? 'multi_overwrite' : 'multi_merge';
+        onImportBoard({
+          mode: multiMode,
+          board: parsedPackage.boards[0],
+          boards: parsedPackage.boards,
+          tasks: parsedPackage.tasks,
+          tags: parsedPackage.tags,
+          types: parsedPackage.types,
+          priorities: parsedPackage.priorities,
+          extraConfig: parsedPackage.extraConfig,
+          suffix: '',
+        });
+        setImportSuccessMsg(
+          `✓ Se importaron exitosamente ${parsedPackage.boards.length} tableros y ${parsedPackage.tasks.length} tareas.`
+        );
+      }
     } else {
       const targetBoard = parsedPackage.board || (parsedPackage.boards && parsedPackage.boards[0]);
       if (!targetBoard) return;
@@ -506,11 +559,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     {
       id: 'accounts' as const,
       label: 'Sincronización con otras cuentas',
-      description: 'Calendarios .ics (Outlook / Teams) y Google Calendar',
+      description: 'Tableros compartidos en vivo, feeds .ics y Google Calendar',
       icon: RefreshCw,
       color: 'text-indigo-600',
       bg: 'bg-indigo-50',
-      badge: calendarSyncSettings?.masterEnabled ? 'Activa' : undefined,
+      badge:
+        calendarSyncSettings?.masterEnabled || sharedSubscriptions.some((s) => s.enabled)
+          ? 'Activa'
+          : undefined,
     },
     {
       id: 'planning' as const,
@@ -523,8 +579,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     },
     {
       id: 'transfer' as const,
-      label: 'Compartir y Respaldo',
-      description: 'Exportar e importar Base64 o Sincronizar en la nube',
+      label: 'Respaldo .ics y Compartir',
+      description: 'Exportar/importar respaldo completo .ics y nube',
       icon: Share2,
       color: 'text-indigo-600',
       bg: 'bg-indigo-50',
@@ -742,6 +798,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               }
               onRequestIcsUrlImport={onRequestIcsUrlImport}
               onRequestIcsFileImport={onRequestIcsFileImport}
+              sharedSubscriptions={sharedSubscriptions}
+              onJoinShareByInput={onJoinShareByInput}
+              onToggleShareSubscription={onToggleShareSubscription}
+              onRemoveShareSubscription={onRemoveShareSubscription}
+              onOpenShareBoardModal={onOpenShareBoardModal}
             />
           )}
 
@@ -934,6 +995,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
               </div>
 
+              {/* Live Board Sharing Banner */}
+              {onOpenShareBoardModal && (
+                <div className="p-3.5 bg-blue-50/60 border border-blue-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-0.5 min-w-0">
+                    <h4 className="text-xs font-bold text-slate-900">
+                      ¿Quieres compartir un tablero en vivo con otras personas?
+                    </h4>
+                    <p className="text-[11px] text-slate-600">
+                      Usa un enlace en vivo KronoTask o feed <code className="font-mono">.ics</code> (solo tareas pendientes y activas; completar es personal).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenShareBoardModal('master');
+                    }}
+                    className="min-h-[40px] px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    <span>Compartir en vivo</span>
+                  </button>
+                </div>
+              )}
+
               {/* Segmented control: Exportar vs Importar */}
               <div className="flex items-center p-1 bg-slate-100 rounded-2xl border border-slate-200">
                 <button
@@ -945,8 +1031,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  <Share2 className="w-3.5 h-3.5" />
-                  <span>Exportar Tablero</span>
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Exportar Respaldo .ics</span>
                 </button>
                 <button
                   type="button"
@@ -958,7 +1044,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }`}
                 >
                   <ArrowDownUp className="w-3.5 h-3.5" />
-                  <span>Importar Tablero</span>
+                  <span>Importar (.ics / Base64)</span>
                 </button>
               </div>
 
@@ -973,75 +1059,100 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {/* Subview: EXPORT */}
               {transferMode === 'export' && (
                 <div className="space-y-3.5">
-                  <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200 space-y-3">
-                    <label className="text-xs font-bold text-slate-800 block">
-                      Selecciona el tablero que deseas compartir o respaldar:
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => setIsExportBoardPickerOpen(true)}
-                      className="w-full text-xs font-bold p-3 bg-white border border-slate-300 hover:bg-slate-50 rounded-xl transition-all flex items-center justify-between cursor-pointer shadow-2xs text-slate-800"
-                    >
-                      <span className="truncate">
-                        {selectedExportBoardId === 'all'
-                          ? `⭐ TODOS los Tableros (${boards.length} tableros)`
-                          : `Tablero: ${boards.find((b) => b.id === selectedExportBoardId)?.name || 'Seleccionado'}`}
-                      </span>
-                      <ChevronDown className="w-4 h-4 text-slate-400 shrink-0 ml-2" />
-                    </button>
+                  {(() => {
+                    const scopedTasks =
+                      selectedExportBoardId === 'all'
+                        ? allTasks
+                        : allTasks.filter(
+                            (t) =>
+                              t.boardId === selectedExportBoardId ||
+                              (!t.boardId && selectedExportBoardId === 'board-work')
+                          );
+                    const doneCount = scopedTasks.filter((t) => t.status === 'done').length;
+                    const activeCount = scopedTasks.length - doneCount;
+                    return (
+                      <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200 space-y-3">
+                        <div className="space-y-1">
+                          <label className="text-xs font-bold text-slate-800 block">
+                            Respaldo completo estándar <code className="font-mono">.ics</code> (compatible con otros calendarios):
+                          </label>
+                          <p className="text-[11px] text-slate-600 tabular-nums">
+                            Incluye todo: <strong>{activeCount}</strong> activas, <strong>{doneCount}</strong> completadas, tableros, fechas, prioridades, tipos y configuración.
+                          </p>
+                        </div>
 
-                    <button
-                      type="button"
-                      onClick={handleGenerateExport}
-                      className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs transition-all shadow-md shadow-indigo-200 flex items-center justify-center gap-2 cursor-pointer"
-                    >
-                      <Share2 className="w-4 h-4" />
-                      <span>Generar Código Base64</span>
-                    </button>
-                  </div>
+                        <button
+                          type="button"
+                          onClick={() => setIsExportBoardPickerOpen(true)}
+                          className="w-full text-xs font-bold p-3 bg-white border border-slate-300 hover:bg-slate-50 rounded-xl transition-all flex items-center justify-between cursor-pointer shadow-2xs text-slate-800"
+                        >
+                          <span className="truncate">
+                            {selectedExportBoardId === 'all'
+                              ? `⭐ TODOS los Tableros (${boards.length} tableros · Respaldo completo)`
+                              : `Tablero: ${boards.find((b) => b.id === selectedExportBoardId)?.name || 'Seleccionado'}`}
+                          </span>
+                          <ChevronDown className="w-4 h-4 text-slate-400 shrink-0 ml-2" />
+                        </button>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleDownloadExportFile}
+                            className="flex-1 min-h-[42px] py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs transition-all flex items-center justify-center gap-2 cursor-pointer"
+                          >
+                            <Download className="w-4 h-4" />
+                            <span>Descargar Respaldo .ics</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleGenerateExport}
+                            className="min-h-[42px] py-2.5 px-3 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-bold rounded-xl text-xs transition-colors cursor-pointer"
+                          >
+                            Ver / Copiar texto .ics
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {generatedBase64 && (
                     <div className="space-y-2.5 animate-in fade-in duration-200">
                       <div className="flex items-center justify-between">
                         <label className="text-xs font-bold text-slate-700">
-                          Código Base64 del Tablero:
+                          Contenido <code className="font-mono">.ics</code> del respaldo:
                         </label>
-                        <span className="text-[10px] text-slate-400 font-mono">
+                        <span className="text-[10px] text-slate-400 font-mono tabular-nums">
                           {generatedBase64.length} caracteres
                         </span>
                       </div>
 
                       <textarea
                         readOnly
-                        rows={4}
+                        rows={5}
                         value={generatedBase64}
                         onClick={(e) => (e.target as HTMLTextAreaElement).select()}
-                        className="w-full p-2.5 bg-slate-900 text-amber-200 font-mono text-[11px] rounded-xl border border-slate-800 outline-none resize-none select-all"
+                        className="w-full p-2.5 bg-slate-900 text-emerald-200 font-mono text-[11px] rounded-xl border border-slate-800 outline-none resize-none select-all"
                       />
 
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
                           onClick={handleCopyBase64}
-                          className="flex-1 py-2 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer shadow-xs"
+                          className="flex-1 min-h-[40px] py-2 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer shadow-xs"
                         >
                           {copiedBase64 ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                          <span>{copiedBase64 ? '¡Copiado al portapapeles!' : 'Copiar código Base64'}</span>
+                          <span>{copiedBase64 ? '¡Copiado al portapapeles!' : 'Copiar contenido .ics'}</span>
                         </button>
 
                         <button
                           type="button"
                           onClick={handleDownloadExportFile}
-                          className="py-2 px-3 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shadow-2xs"
-                          title="Descargar archivo .kronotask"
+                          className="min-h-[40px] py-2 px-3 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shadow-2xs"
                         >
                           <Download className="w-3.5 h-3.5 text-blue-600" />
-                          <span className="hidden sm:inline">Descargar Archivo</span>
+                          <span>Descargar .ics</span>
                         </button>
                       </div>
-                      <p className="text-[11px] text-slate-500">
-                        Copia este código y envíaselo a otra persona para que lo importe en KronoTask con todas sus tareas, etiquetas y configuración intacta.
-                      </p>
                     </div>
                   )}
                 </div>
@@ -1052,11 +1163,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="space-y-3.5">
                   <div className="space-y-2">
                     <label className="text-xs font-bold text-slate-800 block">
-                      Pega el código Base64 o carga un archivo exportado:
+                      Carga un archivo <code className="font-mono">.ics</code> (respaldo completo o calendario) o pega contenido exportado:
                     </label>
                     <textarea
                       rows={4}
-                      placeholder="Pega aquí el texto Base64 copiado..."
+                      placeholder="Pega aquí contenido .ics (BEGIN:VCALENDAR...) o código Base64 anterior..."
                       value={importBase64Input}
                       onChange={(e) => {
                         setImportBase64Input(e.target.value);
@@ -1066,13 +1177,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-xs font-mono outline-none focus:ring-2 focus:ring-indigo-500"
                     />
 
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold cursor-pointer transition-colors">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <label className="min-h-[40px] flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold cursor-pointer transition-colors">
                         <Upload className="w-3.5 h-3.5 text-slate-500" />
-                        <span>Cargar archivo .kronotask</span>
+                        <span>Cargar archivo .ics / .kronotask</span>
                         <input
                           type="file"
-                          accept=".kronotask,.txt"
+                          accept=".ics,.kronotask,.txt,text/calendar"
                           onChange={handleFileUpload}
                           className="hidden"
                         />
@@ -1080,9 +1191,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                       <button
                         type="button"
-                        onClick={handleParseImport}
+                        onClick={() => handleParseImport()}
                         disabled={!importBase64Input.trim()}
-                        className="py-1.5 px-4 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer"
+                        className="min-h-[40px] py-1.5 px-4 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer"
                       >
                         Analizar Contenido
                       </button>
@@ -1108,7 +1219,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <div className="flex items-center justify-between pb-2 border-b border-indigo-100">
                           <div>
                             <span className="text-[10px] font-black uppercase tracking-wider text-indigo-600">
-                              {isMulti ? 'Paquete completo detectado' : 'Tablero detectado'}
+                              {isMulti ? 'Paquete multitableta detectado' : 'Tablero detectado'}
                             </span>
                             <h4 className="text-sm font-black text-slate-900 flex items-center gap-2">
                               {isMulti ? (
@@ -1124,7 +1235,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               )}
                             </h4>
                           </div>
-                          <span className="px-2.5 py-1 bg-white border border-indigo-200 text-indigo-900 rounded-xl text-xs font-black shadow-2xs">
+                          <span className="px-2.5 py-1 bg-white border border-indigo-200 text-indigo-900 rounded-xl text-xs font-black shadow-2xs tabular-nums">
                             {parsedPackage.tasks.length} tareas
                           </span>
                         </div>
@@ -1138,7 +1249,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               return (
                                 <span
                                   key={b.id}
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-indigo-200/80 rounded-lg text-[11px] font-bold text-slate-800"
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-indigo-200/80 rounded-lg text-[11px] font-bold text-slate-800 tabular-nums"
                                 >
                                   <span
                                     className="w-2.5 h-2.5 rounded-full shrink-0"
@@ -1156,12 +1267,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         {isMulti ? (
                           <div className="space-y-2">
                             <label className="text-xs font-bold text-slate-800 block">
-                              ¿Cómo deseas importar todos los tableros?
+                              ¿Cómo deseas importar estos {detectedBoards.length} tableros?
                             </label>
 
                             <label
                               className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-all ${
-                                importResolution !== 'multi_overwrite'
+                                importResolution === 'multi_merge'
                                   ? 'bg-white border-emerald-600 shadow-xs ring-1 ring-emerald-600/20'
                                   : 'bg-white/60 border-slate-200 hover:bg-white'
                               }`}
@@ -1170,17 +1281,69 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 type="radio"
                                 name="resolution"
                                 value="multi_merge"
-                                checked={importResolution !== 'multi_overwrite'}
+                                checked={importResolution === 'multi_merge'}
                                 onChange={() => setImportResolution('multi_merge')}
                                 className="mt-0.5 accent-emerald-600"
                               />
                               <div className="text-xs">
                                 <span className="font-bold text-slate-900 block">
-                                  1. Agregar todos los tableros ({detectedBoards.length})
+                                  1. Agregar separados por tablero ({detectedBoards.length})
                                 </span>
                                 <span className="text-[11px] text-slate-500">
-                                  Conserva tus tableros actuales y añade todos los tableros del código Base64 con sus tareas.
+                                  Conserva tus tableros actuales y añade o fusiona cada tablero del respaldo por separado.
                                 </span>
+                              </div>
+                            </label>
+
+                            <label
+                              className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-all ${
+                                importResolution === 'multi_single_board'
+                                  ? 'bg-white border-blue-600 shadow-xs ring-1 ring-blue-600/20'
+                                  : 'bg-white/60 border-slate-200 hover:bg-white'
+                              }`}
+                            >
+                              <input
+                                type="radio"
+                                name="resolution"
+                                value="multi_single_board"
+                                checked={importResolution === 'multi_single_board'}
+                                onChange={() => setImportResolution('multi_single_board')}
+                                className="mt-0.5 accent-blue-600"
+                              />
+                              <div className="text-xs flex-1 space-y-1.5">
+                                <div>
+                                  <span className="font-bold text-slate-900 block">
+                                    2. Poner todo en un solo tablero específico
+                                  </span>
+                                  <span className="text-[11px] text-slate-500">
+                                    Consolida todas las tareas de los {detectedBoards.length} tableros en un único destino.
+                                  </span>
+                                </div>
+                                {importResolution === 'multi_single_board' && (
+                                  <div className="space-y-1.5 pt-1">
+                                    <select
+                                      value={importSingleTargetBoardId}
+                                      onChange={(e) => setImportSingleTargetBoardId(e.target.value)}
+                                      className="w-full min-h-[38px] px-2.5 py-1.5 text-xs font-semibold bg-slate-50 border border-slate-300 rounded-lg"
+                                    >
+                                      {boards.map((b) => (
+                                        <option key={b.id} value={b.id}>
+                                          Tablero existente: {b.name}
+                                        </option>
+                                      ))}
+                                      <option value="__new__">+ Crear tablero nuevo...</option>
+                                    </select>
+                                    {importSingleTargetBoardId === '__new__' && (
+                                      <input
+                                        type="text"
+                                        value={importNewBoardName}
+                                        onChange={(e) => setImportNewBoardName(e.target.value)}
+                                        placeholder="Nombre del nuevo tablero..."
+                                        className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-xs font-semibold"
+                                      />
+                                    )}
+                                  </div>
+                                )}
                               </div>
                             </label>
 
@@ -1201,10 +1364,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               />
                               <div className="text-xs">
                                 <span className="font-bold text-slate-900 block">
-                                  2. Reemplazar todo el entorno local
+                                  3. Reemplazar todo el entorno local
                                 </span>
                                 <span className="text-[11px] text-slate-500">
-                                  Sobrescribe por completo tus tableros, tareas y configuración con el paquete importado.
+                                  Sobrescribe por completo tus tableros, tareas y configuración con el respaldo importado.
                                 </span>
                               </div>
                             </label>

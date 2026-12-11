@@ -1,3 +1,15 @@
+import {
+  Board,
+  CustomPriorityDefinition,
+  CustomTag,
+  CustomTypeDefinition,
+  RecurrenceRule,
+  TaskItem,
+  TaskNotificationConfig,
+  TaskReminder,
+  TaskStatus,
+} from '../types';
+
 export interface ParsedIcsEvent {
   externalEventId: string;
   title: string;
@@ -8,6 +20,20 @@ export interface ParsedIcsEvent {
   location?: string;
   organizer?: string;
   calendarName: string;
+  originBoardId?: string;
+  originBoardName?: string;
+  kronoStatus?: TaskStatus;
+  completedAt?: string | null;
+  completionOutcome?: 'completed' | 'missed' | null;
+  priority?: string;
+  type?: string;
+  tags?: string[];
+}
+
+export interface DetectedOriginBoard {
+  id: string;
+  name: string;
+  count: number;
 }
 
 export interface ParsedIcsResult {
@@ -15,6 +41,7 @@ export interface ParsedIcsResult {
   cancelledEventIds: string[];
   cancelledUidPrefixes: string[];
   calendarName: string;
+  originBoards: DetectedOriginBoard[];
 }
 
 interface RawIcsProp {
@@ -204,12 +231,66 @@ function extractCommonEventFields(current: Record<string, RawIcsProp>) {
   if (location) descParts.push(`Ubicación: ${location}`);
   if (rawDesc) descParts.push(rawDesc);
 
+  const originBoardId = unescapeIcsText(current['X-KRONOTASK-BOARD-ID']?.value || '') || undefined;
+  const categoriesVal = unescapeIcsText(current.CATEGORIES?.value || '')
+    .split(',')[0]
+    ?.trim();
+  const originBoardName =
+    unescapeIcsText(current['X-KRONOTASK-BOARD-NAME']?.value || '') ||
+    categoriesVal ||
+    undefined;
+
+  const rawStatus = (current['X-KRONOTASK-STATUS']?.value || '').trim();
+  const stdStatus = (current.STATUS?.value || '').trim().toUpperCase();
+  const kronoStatus: TaskStatus | undefined =
+    rawStatus && ['todo', 'in_progress', 'waiting', 'in_review', 'done'].includes(rawStatus)
+      ? (rawStatus as TaskStatus)
+      : stdStatus === 'COMPLETED'
+      ? 'done'
+      : undefined;
+
+  const completedAtRaw = (current['X-KRONOTASK-COMPLETED-AT']?.value || '').trim();
+  const completedProp = current.COMPLETED
+    ? parseIcsDateValue(current.COMPLETED.value, current.COMPLETED.params)?.date.toISOString()
+    : undefined;
+  const completedAt = completedAtRaw || completedProp || (kronoStatus === 'done' ? new Date().toISOString() : undefined);
+
+  const outcomeRaw = (current['X-KRONOTASK-OUTCOME']?.value || '').trim();
+  const completionOutcome: 'completed' | 'missed' | undefined =
+    outcomeRaw === 'missed'
+      ? 'missed'
+      : outcomeRaw === 'completed' || kronoStatus === 'done'
+      ? 'completed'
+      : undefined;
+
+  const priority = unescapeIcsText(current['X-KRONOTASK-PRIORITY']?.value || '') || undefined;
+  const type = unescapeIcsText(current['X-KRONOTASK-TYPE']?.value || '') || undefined;
+  let tags: string[] | undefined;
+  if (current['X-KRONOTASK-TAGS']?.value) {
+    try {
+      const parsedTags = JSON.parse(unescapeIcsText(current['X-KRONOTASK-TAGS'].value));
+      if (Array.isArray(parsedTags)) {
+        tags = parsedTags.map((s) => String(s)).filter(Boolean);
+      }
+    } catch {
+      // ignore invalid tags
+    }
+  }
+
   return {
     title,
     description: descParts.join('\n\n'),
     meetingUrl,
     location: location || undefined,
     organizer: organizer || undefined,
+    originBoardId,
+    originBoardName,
+    kronoStatus,
+    completedAt: completedAt ?? null,
+    completionOutcome: completionOutcome ?? null,
+    priority,
+    type,
+    tags,
   };
 }
 
@@ -469,11 +550,25 @@ export function parseIcsContentDetailed(
     }
   }
 
+  const originBoardMap = new Map<string, DetectedOriginBoard>();
+  for (const ev of events) {
+    const bName = ev.originBoardName?.trim();
+    if (!bName) continue;
+    const bId = ev.originBoardId?.trim() || `origin-${bName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+    const existing = originBoardMap.get(bId);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      originBoardMap.set(bId, { id: bId, name: bName, count: 1 });
+    }
+  }
+
   return {
     events,
     cancelledEventIds: Array.from(cancelledEventIdSet),
     cancelledUidPrefixes: Array.from(cancelledUidPrefixSet),
     calendarName: calTitle,
+    originBoards: Array.from(originBoardMap.values()),
   };
 }
 
@@ -485,4 +580,485 @@ export function parseIcsContent(
 ): ParsedIcsEvent[] {
   return parseIcsContentDetailed(icsRaw, calendarName, windowStartMs, windowEndMs).events;
 }
+
+// ============================================================================
+// RFC 5545 .ICS EXPORT (Active Board / Master Feed & Full Lossless Backup)
+// ============================================================================
+
+function escapeIcsText(val: string): string {
+  return String(val || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\n/g, '\\n')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,');
+}
+
+function toIcsUtc(isoOrDate?: string | Date | null): string {
+  const d = isoOrDate ? new Date(isoOrDate) : new Date();
+  const safe = isNaN(d.getTime()) ? new Date() : d;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${safe.getUTCFullYear()}` +
+    `${pad(safe.getUTCMonth() + 1)}` +
+    `${pad(safe.getUTCDate())}T` +
+    `${pad(safe.getUTCHours())}` +
+    `${pad(safe.getUTCMinutes())}` +
+    `${pad(safe.getUTCSeconds())}Z`
+  );
+}
+
+function foldIcsLine(line: string): string {
+  if (line.length <= 74) return line;
+  const chunks: string[] = [];
+  let remaining = line;
+  chunks.push(remaining.slice(0, 74));
+  remaining = remaining.slice(74);
+  while (remaining.length > 0) {
+    chunks.push(' ' + remaining.slice(0, 73));
+    remaining = remaining.slice(73);
+  }
+  return chunks.join('\r\n');
+}
+
+function encodeUtf8Base64(obj: unknown): string {
+  const json = JSON.stringify(obj);
+  const bytes = new TextEncoder().encode(json);
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function decodeUtf8Base64<T = unknown>(b64: string): T | null {
+  try {
+    const clean = b64.trim().replace(/\s+/g, '');
+    if (!clean) return null;
+    const binary = atob(clean);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const json = new TextDecoder().decode(bytes);
+    return JSON.parse(json) as T;
+  } catch {
+    return null;
+  }
+}
+
+function formatStandardRRule(rule?: RecurrenceRule): string | null {
+  if (!rule?.enabled) return null;
+  let freq: string | null = null;
+  let interval = Math.max(1, Math.round(rule.interval || 1));
+
+  if (rule.unit === 'days' || rule.unit === 'workdays') freq = 'DAILY';
+  else if (rule.unit === 'weeks') freq = 'WEEKLY';
+  else if (rule.unit === 'months') freq = 'MONTHLY';
+  else if (rule.unit === 'years') freq = 'YEARLY';
+  else if (rule.unit === 'hours') {
+    freq = 'HOURLY';
+  }
+  if (!freq) return null;
+
+  const parts = [`FREQ=${freq}`];
+  if (interval > 1) parts.push(`INTERVAL=${interval}`);
+  if (rule.weekDays && rule.weekDays.length > 0 && (freq === 'WEEKLY' || freq === 'DAILY')) {
+    const dayMap = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+    const byDay = rule.weekDays.map((d) => dayMap[d]).filter(Boolean);
+    if (byDay.length > 0) parts.push(`BYDAY=${byDay.join(',')}`);
+  }
+  if (rule.endCondition === 'count' && rule.repeatCount && rule.repeatCount > 0) {
+    parts.push(`COUNT=${Math.round(rule.repeatCount)}`);
+  } else if (rule.endCondition === 'until_date' && rule.repeatUntilDate) {
+    parts.push(`UNTIL=${toIcsUtc(rule.repeatUntilDate)}`);
+  }
+  return parts.join(';');
+}
+
+export interface ExportIcsOptions {
+  calendarName: string;
+  includeCompleted?: boolean;
+  scope?: 'board' | 'master' | 'backup';
+  boards?: Board[];
+  tags?: CustomTag[];
+  types?: CustomTypeDefinition[];
+  priorities?: CustomPriorityDefinition[];
+  extraConfig?: Record<string, unknown>;
+}
+
+export function exportTasksToIcs(tasks: TaskItem[], options: ExportIcsOptions): string {
+  const {
+    calendarName,
+    includeCompleted = false,
+    scope = 'board',
+    boards = [],
+    tags,
+    types,
+    priorities,
+    extraConfig,
+  } = options;
+
+  const boardMap = new Map<string, Board>(boards.map((b) => [b.id, b]));
+  const filteredTasks = includeCompleted
+    ? tasks
+    : tasks.filter((t) => t.status !== 'done');
+
+  const lines: string[] = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//KronoTask//iCalendar Export 1.0//ES',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    `X-WR-CALNAME:${escapeIcsText(calendarName || 'KronoTask')}`,
+    `X-KRONOTASK-SCOPE:${scope}`,
+    `X-KRONOTASK-EXPORTED-AT:${new Date().toISOString()}`,
+  ];
+
+  if (boards.length > 0) {
+    lines.push(`X-KRONOTASK-BOARDS:${encodeUtf8Base64(boards)}`);
+  }
+
+  if (includeCompleted && (tags || types || priorities || extraConfig)) {
+    lines.push(
+      `X-KRONOTASK-TAXONOMY:${encodeUtf8Base64({
+        tags,
+        types,
+        priorities,
+        extraConfig,
+      })}`
+    );
+  }
+
+  const nowStamp = toIcsUtc(new Date());
+
+  for (const task of filteredTasks) {
+    const startMs = new Date(task.startDate).getTime();
+    const endMs = new Date(task.endDate).getTime();
+    const safeStart = isNaN(startMs) ? new Date() : new Date(startMs);
+    const safeEnd =
+      isNaN(endMs) || endMs <= safeStart.getTime()
+        ? new Date(safeStart.getTime() + 30 * 60 * 1000)
+        : new Date(endMs);
+
+    const originBoard = boardMap.get(task.boardId);
+    const originBoardName =
+      task.sharedOriginBoardName ||
+      originBoard?.name ||
+      (task.boardId === 'board-work' ? 'Trabajo' : 'General');
+
+    lines.push('BEGIN:VEVENT');
+    lines.push(`UID:${escapeIcsText(task.id)}@kronotask.app`);
+    lines.push(`DTSTAMP:${nowStamp}`);
+    lines.push(`DTSTART:${toIcsUtc(safeStart)}`);
+    lines.push(`DTEND:${toIcsUtc(safeEnd)}`);
+    lines.push(`SUMMARY:${escapeIcsText(task.title)}`);
+    if (task.description) {
+      lines.push(`DESCRIPTION:${escapeIcsText(task.description)}`);
+    }
+    if (task.meetingUrl) {
+      lines.push(`URL:${task.meetingUrl}`);
+    }
+    if (task.status === 'done') {
+      lines.push('STATUS:COMPLETED');
+      if (task.completedAt) {
+        lines.push(`COMPLETED:${toIcsUtc(task.completedAt)}`);
+      }
+    } else {
+      lines.push('STATUS:CONFIRMED');
+    }
+
+    lines.push(`CATEGORIES:${escapeIcsText(originBoardName)}`);
+    lines.push(`X-KRONOTASK-TASK-ID:${escapeIcsText(task.id)}`);
+    lines.push(`X-KRONOTASK-BOARD-ID:${escapeIcsText(task.boardId || 'board-work')}`);
+    lines.push(`X-KRONOTASK-BOARD-NAME:${escapeIcsText(originBoardName)}`);
+    lines.push(`X-KRONOTASK-STATUS:${task.status}`);
+    if (task.completionOutcome) {
+      lines.push(`X-KRONOTASK-OUTCOME:${task.completionOutcome}`);
+    }
+    if (task.completedAt) {
+      lines.push(`X-KRONOTASK-COMPLETED-AT:${task.completedAt}`);
+    }
+    lines.push(`X-KRONOTASK-PRIORITY:${escapeIcsText(task.priority || 'media')}`);
+    lines.push(`X-KRONOTASK-TYPE:${escapeIcsText(task.type || 'tarea')}`);
+    if (task.tags && task.tags.length > 0) {
+      lines.push(`X-KRONOTASK-TAGS:${escapeIcsText(JSON.stringify(task.tags))}`);
+    }
+
+    // Standard RRULE only when task isn't an already-expanded series occurrence (prevents duplicate events)
+    if (task.recurrence?.enabled && !task.recurrenceSeriesId) {
+      const rrule = formatStandardRRule(task.recurrence);
+      if (rrule) lines.push(`RRULE:${rrule}`);
+    }
+
+    if (includeCompleted) {
+      const extrasPayload: {
+        recurrence?: RecurrenceRule;
+        recurrenceSeriesId?: string;
+        recurrenceIndex?: number;
+        recurrenceTotal?: number;
+        waitingSince?: string | null;
+        waitingDays?: number;
+        frictionPoints?: number;
+        reminders?: TaskReminder[];
+        notificationConfig?: TaskNotificationConfig;
+        createdAt?: string;
+        updatedAt?: string;
+      } = {};
+      if (task.recurrence) extrasPayload.recurrence = task.recurrence;
+      if (task.recurrenceSeriesId) extrasPayload.recurrenceSeriesId = task.recurrenceSeriesId;
+      if (typeof task.recurrenceIndex === 'number') extrasPayload.recurrenceIndex = task.recurrenceIndex;
+      if (typeof task.recurrenceTotal === 'number') extrasPayload.recurrenceTotal = task.recurrenceTotal;
+      if (task.waitingSince) extrasPayload.waitingSince = task.waitingSince;
+      if (typeof task.waitingDays === 'number') extrasPayload.waitingDays = task.waitingDays;
+      if (typeof task.frictionPoints === 'number' && task.frictionPoints > 0) {
+        extrasPayload.frictionPoints = task.frictionPoints;
+      }
+      if (task.reminders && task.reminders.length > 0) extrasPayload.reminders = task.reminders;
+      if (task.notificationConfig) extrasPayload.notificationConfig = task.notificationConfig;
+      if (task.createdAt) extrasPayload.createdAt = task.createdAt;
+      if (task.updatedAt) extrasPayload.updatedAt = task.updatedAt;
+
+      if (Object.keys(extrasPayload).length > 0) {
+        lines.push(`X-KRONOTASK-EXTRAS:${encodeUtf8Base64(extrasPayload)}`);
+      }
+    }
+
+    lines.push('END:VEVENT');
+  }
+
+  lines.push('END:VCALENDAR');
+  return lines.map(foldIcsLine).join('\r\n') + '\r\n';
+}
+
+export function triggerIcsDownload(icsContent: string, filename: string): void {
+  const safeName = filename.toLowerCase().endsWith('.ics') ? filename : `${filename}.ics`;
+  const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = safeName;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+export interface ParsedIcsBackupPayload {
+  format: 'kronotask-board-v1' | 'kronotask-multi-v1';
+  exportedAt: string;
+  board?: Board;
+  boards: Board[];
+  tasks: TaskItem[];
+  tags?: CustomTag[];
+  types?: CustomTypeDefinition[];
+  priorities?: CustomPriorityDefinition[];
+  extraConfig?: Record<string, any>;
+}
+
+/**
+ * Parses ANY .ics file (full KronoTask backup including completed tasks & metadata,
+ * or standard external .ics calendar) without date-window truncation.
+ */
+export function parseIcsToFullBackupPackage(
+  icsRaw: string,
+  fallbackBoardName = 'Calendario Importado'
+): ParsedIcsBackupPayload {
+  const lines = unfoldIcsLines(icsRaw);
+  let calTitle = fallbackBoardName;
+  let embeddedBoards: Board[] | null = null;
+  let embeddedTaxonomy: {
+    tags?: CustomTag[];
+    types?: CustomTypeDefinition[];
+    priorities?: CustomPriorityDefinition[];
+    extraConfig?: Record<string, any>;
+  } | null = null;
+
+  const rawEvents: RawVEvent[] = [];
+  let inEvent = false;
+  let current: RawVEvent = { props: {}, exdates: [] };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    if (!inEvent) {
+      const upper = trimmed.toUpperCase();
+      if (upper.startsWith('X-WR-CALNAME:')) {
+        const val = unescapeIcsText(trimmed.slice('X-WR-CALNAME:'.length));
+        if (val) calTitle = val;
+        continue;
+      }
+      if (upper.startsWith('X-KRONOTASK-BOARDS:')) {
+        const parsed = decodeUtf8Base64<Board[]>(trimmed.slice('X-KRONOTASK-BOARDS:'.length));
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          embeddedBoards = parsed;
+        }
+        continue;
+      }
+      if (upper.startsWith('X-KRONOTASK-TAXONOMY:')) {
+        const parsedTax = decodeUtf8Base64<{
+          tags?: CustomTag[];
+          types?: CustomTypeDefinition[];
+          priorities?: CustomPriorityDefinition[];
+          extraConfig?: Record<string, any>;
+        }>(trimmed.slice('X-KRONOTASK-TAXONOMY:'.length));
+        if (parsedTax && typeof parsedTax === 'object') {
+          embeddedTaxonomy = parsedTax;
+        }
+        continue;
+      }
+    }
+
+    if (trimmed.toUpperCase() === 'BEGIN:VEVENT') {
+      inEvent = true;
+      current = { props: {}, exdates: [] };
+      continue;
+    }
+
+    if (trimmed.toUpperCase() === 'END:VEVENT') {
+      inEvent = false;
+      rawEvents.push(current);
+      continue;
+    }
+
+    if (!inEvent) continue;
+
+    const colonIdx = line.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const keyAndParams = line.slice(0, colonIdx);
+    const value = line.slice(colonIdx + 1);
+    const semiIdx = keyAndParams.indexOf(';');
+    const propName = (semiIdx >= 0 ? keyAndParams.slice(0, semiIdx) : keyAndParams).toUpperCase();
+    const params = semiIdx >= 0 ? keyAndParams.slice(semiIdx + 1) : '';
+
+    if (propName === 'EXDATE') {
+      current.exdates.push({ value, params });
+    } else {
+      current.props[propName] = { value, params };
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const discoveredBoardsMap = new Map<string, Board>();
+  if (embeddedBoards) {
+    embeddedBoards.forEach((b) => {
+      if (b?.id && b?.name) {
+        discoveredBoardsMap.set(b.id, b);
+      }
+    });
+  }
+
+  const palette = ['#2563eb', '#0d9488', '#6366f1', '#d97706', '#059669', '#e11d48'];
+  let paletteIdx = 0;
+
+  const tasks: TaskItem[] = [];
+
+  rawEvents.forEach((raw, idx) => {
+    const statusProp = (raw.props.STATUS?.value || '').trim().toUpperCase();
+    if (statusProp === 'CANCELLED') return;
+
+    const dtInfo = parseStartAndEnd(raw.props);
+    if (!dtInfo) return;
+
+    const fields = extractCommonEventFields(raw.props);
+    const extrasRaw = raw.props['X-KRONOTASK-EXTRAS']?.value;
+    const extras = extrasRaw
+      ? decodeUtf8Base64<{
+          recurrence?: RecurrenceRule;
+          recurrenceSeriesId?: string;
+          recurrenceIndex?: number;
+          recurrenceTotal?: number;
+          waitingSince?: string | null;
+          waitingDays?: number;
+          frictionPoints?: number;
+          reminders?: TaskReminder[];
+          notificationConfig?: TaskNotificationConfig;
+          createdAt?: string;
+          updatedAt?: string;
+        }>(extrasRaw)
+      : null;
+
+    const rawTaskId = unescapeIcsText(raw.props['X-KRONOTASK-TASK-ID']?.value || '');
+    const uidRaw = (raw.props.UID?.value || '').replace(/@kronotask\.app$/i, '').trim();
+    const taskId = rawTaskId || uidRaw || `task-ics-${Date.now()}-${idx}`;
+
+    const rawBoardId = fields.originBoardId;
+    const rawBoardName = fields.originBoardName || calTitle || fallbackBoardName;
+    const boardKey =
+      rawBoardId ||
+      `board-imp-${rawBoardName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28) || 'main'}`;
+
+    if (!discoveredBoardsMap.has(boardKey)) {
+      const color = palette[paletteIdx % palette.length];
+      paletteIdx += 1;
+      discoveredBoardsMap.set(boardKey, {
+        id: boardKey,
+        name: rawBoardName,
+        description: 'Tablero restaurado desde archivo .ics',
+        color,
+        includeInMaster: true,
+        createdAt: nowIso,
+      });
+    }
+
+    const status: TaskStatus = fields.kronoStatus || (statusProp === 'COMPLETED' ? 'done' : 'todo');
+
+    tasks.push({
+      id: taskId,
+      boardId: boardKey,
+      title: fields.title,
+      description: fields.description,
+      status,
+      waitingSince: extras?.waitingSince ?? null,
+      waitingDays: extras?.waitingDays,
+      frictionPoints: extras?.frictionPoints,
+      startDate: dtInfo.startDate.toISOString(),
+      endDate: dtInfo.endDate.toISOString(),
+      completedAt: status === 'done' ? fields.completedAt || dtInfo.endDate.toISOString() : null,
+      completionOutcome:
+        status === 'done' ? fields.completionOutcome || 'completed' : null,
+      priority: fields.priority || 'media',
+      type: fields.type || 'tarea',
+      tags: fields.tags || [],
+      recurrence: extras?.recurrence,
+      recurrenceSeriesId: extras?.recurrenceSeriesId,
+      recurrenceIndex: extras?.recurrenceIndex,
+      recurrenceTotal: extras?.recurrenceTotal,
+      attachments: [],
+      comments: [],
+      reminders: extras?.reminders || [],
+      notificationConfig: extras?.notificationConfig,
+      meetingUrl: fields.meetingUrl,
+      createdAt: extras?.createdAt || nowIso,
+      updatedAt: extras?.updatedAt || nowIso,
+    });
+  });
+
+  const boardsList = Array.from(discoveredBoardsMap.values());
+  if (boardsList.length === 0) {
+    boardsList.push({
+      id: `board-imp-${Date.now()}`,
+      name: calTitle || fallbackBoardName,
+      description: 'Tablero importado desde .ics',
+      color: '#2563eb',
+      includeInMaster: true,
+      createdAt: nowIso,
+    });
+  }
+
+  return {
+    format: boardsList.length > 1 ? 'kronotask-multi-v1' : 'kronotask-board-v1',
+    exportedAt: nowIso,
+    board: boardsList[0],
+    boards: boardsList,
+    tasks,
+    tags: embeddedTaxonomy?.tags,
+    types: embeddedTaxonomy?.types,
+    priorities: embeddedTaxonomy?.priorities,
+    extraConfig: embeddedTaxonomy?.extraConfig,
+  };
+}
+
 

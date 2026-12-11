@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Board, TaskItem } from '../types';
-import { FolderKanban, Plus, Check, X, Trash2, Pencil } from 'lucide-react';
+import { FolderKanban, Plus, Check, X, Trash2, Pencil, Share2, Link2 } from 'lucide-react';
 import { BoardModal } from './BoardModal';
 
 interface BoardSelectModalProps {
@@ -12,6 +12,8 @@ interface BoardSelectModalProps {
   onAddBoard: (name: string, description: string, color: string, includeInMaster: boolean) => void;
   onUpdateBoard: (boardId: string, name: string, description: string, color: string, includeInMaster: boolean) => void;
   onDeleteBoard: (boardId: string) => void;
+  onShareBoard?: (boardIdOrMaster: string) => void;
+  onOpenJoinOrImport?: () => void;
   allTasks: TaskItem[];
 }
 
@@ -24,6 +26,8 @@ export const BoardSelectModal: React.FC<BoardSelectModalProps> = ({
   onAddBoard,
   onUpdateBoard,
   onDeleteBoard,
+  onShareBoard,
+  onOpenJoinOrImport,
   allTasks,
 }) => {
   const [isBoardModalOpen, setIsBoardModalOpen] = useState(false);
@@ -124,7 +128,20 @@ export const BoardSelectModal: React.FC<BoardSelectModalProps> = ({
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
-                    <div className="text-right">
+                    {onShareBoard && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onShareBoard('master');
+                        }}
+                        className="p-2 text-indigo-600 hover:text-indigo-800 hover:bg-indigo-100/80 rounded-lg cursor-pointer transition-colors"
+                        title="Compartir Tablero Master"
+                      >
+                        <Share2 className="w-4 h-4" />
+                      </button>
+                    )}
+                    <div className="text-right tabular-nums">
                       <span className="text-xs font-black text-indigo-700">{totalActiveTasks}</span>
                       <span className="text-[10px] text-slate-400 block">totales</span>
                     </div>
@@ -205,7 +222,20 @@ export const BoardSelectModal: React.FC<BoardSelectModalProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0 ml-2">
+                  <div className="flex items-center gap-1.5 shrink-0 ml-2">
+                    {onShareBoard && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onShareBoard(b.id);
+                        }}
+                        className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg cursor-pointer transition-colors"
+                        title="Compartir este tablero (.ics o enlace en vivo)"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                     {/* Rename / Edit Button in Modal */}
                     <button
                       type="button"
@@ -230,7 +260,7 @@ export const BoardSelectModal: React.FC<BoardSelectModalProps> = ({
                       </button>
                     )}
 
-                    <div className="text-right">
+                    <div className="text-right tabular-nums">
                       <span className="text-xs font-black text-slate-800">{taskCount}</span>
                       <span className="text-[10px] text-slate-400 block">activas</span>
                     </div>
@@ -244,15 +274,30 @@ export const BoardSelectModal: React.FC<BoardSelectModalProps> = ({
               );
             })}
 
-            {/* New Board Modal Trigger */}
-            <button
-              type="button"
-              onClick={handleOpenCreateModal}
-              className="w-full py-3.5 px-4 border-2 border-dashed border-blue-300 hover:border-blue-500 hover:bg-blue-50/60 rounded-2xl text-xs font-bold text-blue-600 flex items-center justify-center gap-2 transition-all cursor-pointer shadow-2xs active:scale-98 mt-2"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Crear Nuevo Tablero</span>
-            </button>
+            {/* New Board & Import/Share Triggers */}
+            <div className="flex flex-col sm:flex-row gap-2 pt-2">
+              <button
+                type="button"
+                onClick={handleOpenCreateModal}
+                className="flex-1 py-3 px-4 border-2 border-dashed border-blue-300 hover:border-blue-500 hover:bg-blue-50/60 rounded-2xl text-xs font-bold text-blue-600 flex items-center justify-center gap-2 transition-all cursor-pointer shadow-2xs active:scale-98"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Crear Nuevo Tablero</span>
+              </button>
+              {onOpenJoinOrImport && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenJoinOrImport();
+                  }}
+                  className="py-3 px-4 border border-slate-200 hover:border-indigo-300 bg-slate-50 hover:bg-indigo-50/50 rounded-2xl text-xs font-bold text-slate-700 hover:text-indigo-700 flex items-center justify-center gap-1.5 transition-all cursor-pointer shrink-0"
+                >
+                  <Link2 className="w-4 h-4" />
+                  <span>Unirse / Importar .ics</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>

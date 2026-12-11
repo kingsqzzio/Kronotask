@@ -59,6 +59,12 @@ export interface TypeNotificationConfig {
   leadMinutes?: number;
 }
 
+export interface TaskNotificationConfig {
+  enabled: boolean;
+  toneMode: 'inherit_type' | 'custom';
+  tone?: NotificationToneSpec;
+}
+
 export interface CustomTypeDefinition {
   id: string;
   name: string;
@@ -117,14 +123,75 @@ export interface TaskItem {
   attachments: TaskAttachment[];
   comments: TaskComment[];
   reminders: TaskReminder[];
+  notificationConfig?: TaskNotificationConfig;
   externalSource?: ExternalCalendarSource;
   externalEventId?: string;
   externalCalendarId?: string;
   externalCalendarName?: string;
   meetingUrl?: string;
   lastSyncedAt?: string;
+  sharedSourceId?: string;
+  sharedOriginTaskId?: string;
+  sharedOriginBoardId?: string;
+  sharedOriginBoardName?: string;
+  sharedPermission?: SharedBoardPermission;
+  sharedLocalCompleted?: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export type SharedBoardPermission = 'view' | 'edit';
+export type SharedBoardScope = 'board' | 'master';
+export type SharedBoardSubscriptionTargetMode = 'single_board' | 'per_origin_board';
+
+export interface SharedBoardConfig {
+  shareId: string;
+  ownerKey: string;
+  ownerName: string;
+  scope: SharedBoardScope;
+  sourceBoardId: string;
+  sourceBoardName: string;
+  permission: SharedBoardPermission;
+  feedToken: string;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SharedTaskRecord {
+  id: string;
+  originBoardId: string;
+  originBoardName: string;
+  title: string;
+  description: string;
+  status: Exclude<TaskStatus, 'done'>;
+  startDate: string;
+  endDate: string;
+  priority: string;
+  type: string;
+  tags: string[];
+  recurrence?: RecurrenceRule;
+  recurrenceSeriesId?: string;
+  recurrenceIndex?: number;
+  recurrenceTotal?: number;
+  meetingUrl?: string;
+  updatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SharedBoardSubscription {
+  shareId: string;
+  title: string;
+  ownerName?: string;
+  scope: SharedBoardScope;
+  permission: SharedBoardPermission;
+  targetMode: SharedBoardSubscriptionTargetMode;
+  targetBoardId: string;
+  originBoardMap?: Record<string, string>;
+  enabled: boolean;
+  createdAt: string;
+  lastSyncedAt?: string;
 }
 
 export interface UserProfile {
@@ -170,7 +237,8 @@ export type ImportResolutionMode =
   | 'merge'
   | 'new_board'
   | 'multi_merge'
-  | 'multi_overwrite';
+  | 'multi_overwrite'
+  | 'multi_single_board';
 
 export interface ImportBoardAction {
   mode: ImportResolutionMode;
@@ -322,6 +390,8 @@ export interface CloudBackupSnapshot {
     planningPeriod?: PlanningPeriodConfig;
     notificationSchedule?: NotificationScheduleConfig;
     calendarSyncSettings?: CalendarSyncSettings;
+    sharedBoards?: SharedBoardConfig[];
+    sharedSubscriptions?: SharedBoardSubscription[];
     currentBoardId?: string;
   };
 }

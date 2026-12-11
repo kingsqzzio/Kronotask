@@ -3,6 +3,7 @@ import {
   Board,
   CalendarSyncSettings,
   IcsFeedSource,
+  SharedBoardSubscription,
   UserProfile,
 } from '../types';
 import {
@@ -12,15 +13,19 @@ import {
   getGoogleCalendarConnectedEmail,
 } from '../services/firebase';
 import { normalizeIcsUrl, resolveTeamsBoardId } from '../services/calendarSync';
+import { extractShareIdFromInput } from '../services/sharedBoards';
 import {
   AlertCircle,
   Calendar,
   CheckCircle2,
   Clock,
+  Link2,
   Plus,
   RefreshCw,
+  Share2,
   Trash2,
   Upload,
+  Users,
 } from 'lucide-react';
 
 interface AccountSyncSettingsTabProps {
@@ -34,6 +39,11 @@ interface AccountSyncSettingsTabProps {
   onImportLocalIcsFile: (content: string, fileName: string, targetBoardId: string) => void;
   onRequestIcsUrlImport?: (url: string, feedName?: string) => Promise<void>;
   onRequestIcsFileImport?: (content: string, fileName: string) => void;
+  sharedSubscriptions?: SharedBoardSubscription[];
+  onJoinShareByInput?: (shareId: string) => Promise<void>;
+  onToggleShareSubscription?: (shareId: string, enabled: boolean) => void;
+  onRemoveShareSubscription?: (shareId: string) => void;
+  onOpenShareBoardModal?: (boardIdOrMaster: string) => void;
 }
 
 export const AccountSyncSettingsTab: React.FC<AccountSyncSettingsTabProps> = ({
@@ -47,8 +57,16 @@ export const AccountSyncSettingsTab: React.FC<AccountSyncSettingsTabProps> = ({
   onImportLocalIcsFile,
   onRequestIcsUrlImport,
   onRequestIcsFileImport,
+  sharedSubscriptions = [],
+  onJoinShareByInput,
+  onToggleShareSubscription,
+  onRemoveShareSubscription,
+  onOpenShareBoardModal,
 }) => {
   const defaultTeamsBoardId = resolveTeamsBoardId(boards);
+  const [joinShareInput, setJoinShareInput] = useState('');
+  const [joiningShare, setJoiningShare] = useState(false);
+  const [joinShareMsg, setJoinShareMsg] = useState<{ text: string; isError?: boolean } | null>(null);
 
   // Google Calendar session state (in memory only)
   const [googleLoading, setGoogleLoading] = useState(false);
@@ -214,8 +232,148 @@ export const AccountSyncSettingsTab: React.FC<AccountSyncSettingsTabProps> = ({
     }
   };
 
+  const handleJoinShareSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onJoinShareByInput) return;
+    const shareId = extractShareIdFromInput(joinShareInput);
+    if (!shareId) {
+      setJoinShareMsg({
+        text: 'Pega un enlace ?share=... o código sh-... válido de KronoTask.',
+        isError: true,
+      });
+      return;
+    }
+    setJoiningShare(true);
+    setJoinShareMsg(null);
+    try {
+      await onJoinShareByInput(shareId);
+      setJoinShareInput('');
+    } catch (err: any) {
+      setJoinShareMsg({
+        text: err?.message || 'No se encontró ese tablero compartido.',
+        isError: true,
+      });
+    } finally {
+      setJoiningShare(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
+      {/* Live KronoTask Shared Boards Section */}
+      <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-3">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div className="space-y-0.5 min-w-0">
+            <div className="flex items-center gap-2">
+              <Users className="w-4 h-4 text-indigo-600 shrink-0" />
+              <h4 className="text-sm font-bold text-slate-900">
+                Tableros compartidos en vivo (KronoTask)
+              </h4>
+            </div>
+            <p className="text-xs text-slate-500">
+              Conecta tableros o Master de otras personas en tiempo real, o comparte los tuyos. Completar tareas afecta solo tu tablero local.
+            </p>
+          </div>
+
+          {onOpenShareBoardModal && (
+            <button
+              type="button"
+              onClick={() => onOpenShareBoardModal('master')}
+              className="min-h-[40px] px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <Share2 className="w-3.5 h-3.5" />
+              <span>Compartir mi tablero</span>
+            </button>
+          )}
+        </div>
+
+        {onJoinShareByInput && (
+          <form onSubmit={handleJoinShareSubmit} className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="text"
+              value={joinShareInput}
+              onChange={(e) => setJoinShareInput(e.target.value)}
+              placeholder="Pega enlace compartido https://.../?share=sh-... o código sh-..."
+              className="flex-1 min-h-[40px] px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden"
+            />
+            <button
+              type="submit"
+              disabled={!joinShareInput.trim() || joiningShare}
+              className="min-h-[40px] px-4 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              <span>{joiningShare ? 'Abriendo...' : 'Unirse al tablero'}</span>
+            </button>
+          </form>
+        )}
+
+        {joinShareMsg && (
+          <div
+            className={`p-2.5 rounded-xl text-xs font-semibold ${
+              joinShareMsg.isError
+                ? 'bg-rose-50 text-rose-800 border border-rose-200'
+                : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+            }`}
+          >
+            {joinShareMsg.text}
+          </div>
+        )}
+
+        {sharedSubscriptions.length > 0 && (
+          <div className="space-y-1.5 pt-1">
+            {sharedSubscriptions.map((sub) => {
+              const destName =
+                sub.targetMode === 'per_origin_board'
+                  ? 'Separado por tablero origen'
+                  : boards.find((b) => b.id === sub.targetBoardId)?.name || 'Tablero destino';
+              return (
+                <div
+                  key={sub.shareId}
+                  className="p-2.5 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900 truncate">{sub.title}</div>
+                    <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 tabular-nums">
+                      <span>{sub.ownerName || 'KronoTask'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{sub.permission === 'edit' ? 'Edición compartida' : 'Solo ver'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{destName}</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {onToggleShareSubscription && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleShareSubscription(sub.shareId, !sub.enabled)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                          sub.enabled
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-slate-200 text-slate-600'
+                        }`}
+                      >
+                        {sub.enabled ? 'En vivo' : 'Pausado'}
+                      </button>
+                    )}
+                    {onRemoveShareSubscription && (
+                      <button
+                        type="button"
+                        onClick={() => onRemoveShareSubscription(sub.shareId)}
+                        className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg cursor-pointer"
+                        title="Desvincular tablero compartido"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {/* Master Opt-In Gate Card */}
       <div
         className={`p-4 rounded-2xl border transition-colors ${

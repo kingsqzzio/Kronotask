@@ -20,7 +20,12 @@ import {
   CloudBackupSnapshot,
   PlanningPeriodConfig,
   NotificationScheduleConfig,
+  TaskNotificationConfig,
   CalendarSyncSettings,
+  SharedBoardConfig,
+  SharedBoardPermission,
+  SharedBoardSubscription,
+  SharedTaskRecord,
 } from './types';
 import {
   loadTasks,
@@ -47,9 +52,14 @@ import {
   saveNotificationSchedule,
   loadCalendarSyncSettings,
   saveCalendarSyncSettings,
+  loadSharedBoards,
+  saveSharedBoards,
+  loadSharedSubscriptions,
+  saveSharedSubscriptions,
 } from './services/storage';
 import {
   applyCalendarImportWithMode,
+  ExternalCalendarEvent,
   getLocalDateKey,
   isPastDailyScheduleTime,
   parseLocalIcsFileToEvents,
@@ -58,6 +68,16 @@ import {
   runCalendarSyncAllEnabled,
   upsertCalendarEventsIntoTasks,
 } from './services/calendarSync';
+import { parseIcsContentDetailed } from './utils/icsParser';
+import {
+  extractShareIdFromInput,
+  filterTasksForSharedConfig,
+  generateFeedToken,
+  generateShareId,
+  mergeCollaboratorEditsIntoOwnerTasks,
+  mergeIncomingSharedTasks,
+  toSharedTaskRecord,
+} from './services/sharedBoards';
 import { Capacitor } from '@capacitor/core';
 import {
   initAuth,
@@ -77,6 +97,15 @@ import {
   subscribeToCloudSettings,
   replaceCloudRealtimeStateWithSnapshot,
   loginWithEmail,
+  getCanonicalUserKey,
+  upsertSharedBoardConfig,
+  updateSharedBoardMetadata,
+  syncSharedBoardActiveTasksDiff,
+  upsertSingleSharedTask,
+  revokeAndDeleteSharedBoard,
+  fetchSharedBoardPreview,
+  subscribeToSharedBoardMeta,
+  subscribeToSharedBoardTasks,
 } from './services/firebase';
 import { verifyKingsHubSession } from './services/kingsAuth';
 import { getBiometricRecord, isVaultLocked, setVaultLocked } from './services/biometrics';
@@ -115,6 +144,7 @@ import { BoardSelectModal } from './components/BoardSelectModal';
 import { TaskModal } from './components/TaskModal';
 import { ReportsModal } from './components/ReportsModal';
 import { SettingsModal } from './components/SettingsModal';
+import { ShareBoardModal } from './components/ShareBoardModal';
 import { BiometricLockScreen } from './components/BiometricLockScreen';
 import { NotificationsModal } from './components/NotificationsModal';
 import { SemaforoFilterModal } from './components/SemaforoFilterModal';
@@ -409,11 +439,57 @@ export default function App() {
     isError?: boolean;
   } | null>(null);
   const [pendingIcsImport, setPendingIcsImport] = useState<PendingIcsImport | null>(null);
+  const [sharedBoards, setSharedBoards] = useState<SharedBoardConfig[]>(() => loadSharedBoards());
+  const [sharedSubscriptions, setSharedSubscriptions] = useState<SharedBoardSubscription[]>(() =>
+    loadSharedSubscriptions()
+  );
+  const [isShareModalOpen, setIsShareModalOpen] = useState(false);
+  const [shareModalTarget, setShareModalTarget] = useState<string>('master');
+
   const calendarSyncSettingsRef = useRef(calendarSyncSettings);
   calendarSyncSettingsRef.current = calendarSyncSettings;
   const boardsRef = useRef(boards);
   boardsRef.current = boards;
+  const sharedBoardsRef = useRef(sharedBoards);
+  sharedBoardsRef.current = sharedBoards;
+  const sharedSubscriptionsRef = useRef(sharedSubscriptions);
+  sharedSubscriptionsRef.current = sharedSubscriptions;
+  const lastSyncedSharedFingerprintRef = useRef<Record<string, string>>({});
+  const pendingShareTasksRef = useRef<Record<string, SharedTaskRecord[]>>({});
   const isCalendarSyncingRef = useRef(false);
+
+  const updateSharedBoardsState = (next: SharedBoardConfig[]) => {
+    sharedBoardsRef.current = next;
+    setSharedBoards(next);
+    saveSharedBoards(next);
+    if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+      syncSettingsToCloud(currentUserRef.current, { sharedBoards: next });
+    }
+  };
+
+  const updateSharedSubscriptionsState = (next: SharedBoardSubscription[]) => {
+    sharedSubscriptionsRef.current = next;
+    setSharedSubscriptions(next);
+    saveSharedSubscriptions(next);
+    if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+      syncSettingsToCloud(currentUserRef.current, { sharedSubscriptions: next });
+    }
+  };
+
+  const getOwnerIdentityKey = (): string => {
+    if (currentUserRef.current) {
+      return getCanonicalUserKey(currentUserRef.current);
+    }
+    try {
+      const existing = localStorage.getItem('kronotask_local_owner_key');
+      if (existing) return existing;
+      const created = `local_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      localStorage.setItem('kronotask_local_owner_key', created);
+      return created;
+    } catch {
+      return 'local_owner';
+    }
+  };
 
   const handleCalendarSyncSettingsChange = (next: CalendarSyncSettings) => {
     calendarSyncSettingsRef.current = next;
@@ -598,6 +674,16 @@ export default function App() {
             setCalendarSyncSettings(cloudSettings.calendarSyncSettings);
             saveCalendarSyncSettings(cloudSettings.calendarSyncSettings);
           }
+          if (Array.isArray(cloudSettings.sharedBoards)) {
+            sharedBoardsRef.current = cloudSettings.sharedBoards;
+            setSharedBoards(cloudSettings.sharedBoards);
+            saveSharedBoards(cloudSettings.sharedBoards);
+          }
+          if (Array.isArray(cloudSettings.sharedSubscriptions)) {
+            sharedSubscriptionsRef.current = cloudSettings.sharedSubscriptions;
+            setSharedSubscriptions(cloudSettings.sharedSubscriptions);
+            saveSharedSubscriptions(cloudSettings.sharedSubscriptions);
+          }
         });
       }
     };
@@ -634,6 +720,8 @@ export default function App() {
           planningPeriod,
           notificationSchedule: notificationScheduleRef.current,
           calendarSyncSettings: calendarSyncSettingsRef.current,
+          sharedBoards: sharedBoardsRef.current,
+          sharedSubscriptions: sharedSubscriptionsRef.current,
         });
       } catch (e) {
         console.warn('[Realtime Sync] Background seed error:', e);
@@ -701,6 +789,8 @@ export default function App() {
         planningPeriod,
         notificationSchedule: notificationScheduleRef.current,
         calendarSyncSettings: calendarSyncSettingsRef.current,
+        sharedBoards: sharedBoardsRef.current,
+        sharedSubscriptions: sharedSubscriptionsRef.current,
         currentBoardId,
       });
       setCloudBackups(updatedList);
@@ -834,6 +924,18 @@ export default function App() {
           saveCalendarSyncSettings(data.calendarSyncSettings);
         }
 
+        if (Array.isArray(data.sharedBoards)) {
+          sharedBoardsRef.current = data.sharedBoards;
+          setSharedBoards(data.sharedBoards);
+          saveSharedBoards(data.sharedBoards);
+        }
+
+        if (Array.isArray(data.sharedSubscriptions)) {
+          sharedSubscriptionsRef.current = data.sharedSubscriptions;
+          setSharedSubscriptions(data.sharedSubscriptions);
+          saveSharedSubscriptions(data.sharedSubscriptions);
+        }
+
         if (
           data.currentBoardId &&
           (data.currentBoardId === 'master' ||
@@ -876,6 +978,10 @@ export default function App() {
             planningPeriod: data.planningPeriod || planningPeriod,
             notificationSchedule: restoredNotificationSchedule,
             calendarSyncSettings: data.calendarSyncSettings || calendarSyncSettingsRef.current,
+            sharedBoards: Array.isArray(data.sharedBoards) ? data.sharedBoards : sharedBoardsRef.current,
+            sharedSubscriptions: Array.isArray(data.sharedSubscriptions)
+              ? data.sharedSubscriptions
+              : sharedSubscriptionsRef.current,
           });
         }
 
@@ -1099,6 +1205,402 @@ export default function App() {
     }
   };
 
+  // Live Shared Boards: Owner Push, Owner Edit Merge, Recipient Subscriptions & URL ?share= Auto-Join
+  const handleCreateOrActivateShare = async (params: {
+    scope: 'board' | 'master';
+    sourceBoardId: string;
+    sourceBoardName: string;
+    permission: SharedBoardPermission;
+  }): Promise<SharedBoardConfig> => {
+    const ownerKey = getOwnerIdentityKey();
+    const ownerName =
+      currentUserRef.current?.displayName ||
+      currentUserRef.current?.email?.split('@')[0] ||
+      'Usuario KronoTask';
+    const existing = sharedBoardsRef.current.find((s) =>
+      params.scope === 'master'
+        ? s.scope === 'master'
+        : s.scope === 'board' && s.sourceBoardId === params.sourceBoardId
+    );
+    const nowIso = new Date().toISOString();
+    const config: SharedBoardConfig = existing
+      ? {
+          ...existing,
+          ownerKey,
+          ownerName,
+          sourceBoardName: params.sourceBoardName,
+          permission: params.permission,
+          active: true,
+          updatedAt: nowIso,
+        }
+      : {
+          shareId: generateShareId(),
+          ownerKey,
+          ownerName,
+          scope: params.scope,
+          sourceBoardId: params.sourceBoardId,
+          sourceBoardName: params.sourceBoardName,
+          permission: params.permission,
+          feedToken: generateFeedToken(),
+          active: true,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+    await upsertSharedBoardConfig(config);
+    const desiredTasks = filterTasksForSharedConfig(
+      config,
+      tasksRef.current,
+      boardsRef.current,
+      config.ownerKey
+    );
+    await syncSharedBoardActiveTasksDiff(config.shareId, desiredTasks);
+    lastSyncedSharedFingerprintRef.current[config.shareId] = JSON.stringify(desiredTasks);
+
+    const nextList = existing
+      ? sharedBoardsRef.current.map((s) => (s.shareId === config.shareId ? config : s))
+      : [...sharedBoardsRef.current, config];
+    updateSharedBoardsState(nextList);
+    return config;
+  };
+
+  const handleUpdateSharePermission = async (
+    shareId: string,
+    permission: SharedBoardPermission
+  ): Promise<void> => {
+    const existing = sharedBoardsRef.current.find((s) => s.shareId === shareId);
+    if (!existing) return;
+    const updated = await updateSharedBoardMetadata(existing, { permission });
+    updateSharedBoardsState(
+      sharedBoardsRef.current.map((s) => (s.shareId === shareId ? updated : s))
+    );
+  };
+
+  const handleRegenerateFeedToken = async (shareId: string): Promise<void> => {
+    const existing = sharedBoardsRef.current.find((s) => s.shareId === shareId);
+    if (!existing) return;
+    const updated = await updateSharedBoardMetadata(existing, { feedToken: generateFeedToken() });
+    updateSharedBoardsState(
+      sharedBoardsRef.current.map((s) => (s.shareId === shareId ? updated : s))
+    );
+  };
+
+  const handleRevokeShare = async (shareId: string): Promise<void> => {
+    await revokeAndDeleteSharedBoard(shareId);
+    delete lastSyncedSharedFingerprintRef.current[shareId];
+    updateSharedBoardsState(sharedBoardsRef.current.filter((s) => s.shareId !== shareId));
+  };
+
+  const handleJoinShareByInput = async (rawInput: string): Promise<void> => {
+    const shareId = extractShareIdFromInput(rawInput) || rawInput.trim();
+    if (!shareId) {
+      throw new Error('Ingresa un enlace en vivo de KronoTask o un código sh-...');
+    }
+    const preview = await fetchSharedBoardPreview(shareId);
+    if (!preview) {
+      throw new Error('No se encontró ese tablero compartido o fue desactivado por su creador.');
+    }
+
+    pendingShareTasksRef.current[shareId] = preview.tasks;
+
+    const originMap = new Map<string, { id: string; name: string; count: number }>();
+    const events: ExternalCalendarEvent[] = preview.tasks.map((rt) => {
+      if (rt.originBoardName) {
+        const key = rt.originBoardId || rt.originBoardName;
+        const curr = originMap.get(key);
+        if (curr) curr.count += 1;
+        else originMap.set(key, { id: key, name: rt.originBoardName, count: 1 });
+      }
+      return {
+        source: 'ics',
+        externalEventId: rt.id,
+        externalCalendarId: shareId,
+        externalCalendarName: preview.config.sourceBoardName,
+        title: rt.title,
+        description: rt.description,
+        startDate: rt.startDate,
+        endDate: rt.endDate,
+        meetingUrl: rt.meetingUrl,
+        targetBoardId: boardsRef.current[0]?.id || 'board-work',
+        originBoardId: rt.originBoardId,
+        originBoardName: rt.originBoardName,
+        priority: rt.priority,
+        type: rt.type,
+        tags: rt.tags,
+      };
+    });
+
+    setPendingIcsImport({
+      sourceType: 'krono_share',
+      calendarName: preview.config.sourceBoardName || 'Tablero Compartido',
+      feedId: shareId,
+      events,
+      defaultBoardId: boardsRef.current[0]?.id || 'board-work',
+      defaultMode: 'merge',
+      originBoards: Array.from(originMap.values()),
+      shareMeta: {
+        shareId: preview.config.shareId,
+        ownerName: preview.config.ownerName,
+        permission: preview.config.permission,
+        scope: preview.config.scope,
+      },
+    });
+  };
+
+  const handleToggleShareSubscription = (shareId: string, enabled: boolean) => {
+    updateSharedSubscriptionsState(
+      sharedSubscriptionsRef.current.map((s) => (s.shareId === shareId ? { ...s, enabled } : s))
+    );
+  };
+
+  const handleRemoveShareSubscription = (shareId: string) => {
+    updateSharedSubscriptionsState(
+      sharedSubscriptionsRef.current.filter((s) => s.shareId !== shareId)
+    );
+  };
+
+  // Detect ?share=<shareId> on initial load
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const shareParam = params.get('share');
+    if (!shareParam) return;
+
+    params.delete('share');
+    const nextSearch = params.toString();
+    const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash || ''}`;
+    try {
+      window.history.replaceState({}, '', nextUrl);
+    } catch {
+      // ignore history errors
+    }
+
+    handleJoinShareByInput(shareParam).catch((err) => {
+      setConfirmModal({
+        isOpen: true,
+        title: 'Enlace Compartido No Disponible',
+        message: err?.message || 'No se pudo abrir el tablero compartido.',
+        confirmText: 'Entendido',
+        isDestructive: false,
+        onConfirm: () => setConfirmModal((prev) => ({ ...prev, isOpen: false })),
+      });
+    });
+  }, []);
+
+  // Owner Mirror Effect: automatically propagate active pending tasks to /shared_boards/{shareId}/tasks
+  useEffect(() => {
+    const activeShares = sharedBoards.filter((s) => s.active);
+    if (activeShares.length === 0) return;
+
+    const timer = setTimeout(() => {
+      activeShares.forEach(async (cfg) => {
+        try {
+          const desired = filterTasksForSharedConfig(
+            cfg,
+            tasksRef.current,
+            boardsRef.current,
+            cfg.ownerKey
+          );
+          const fp = JSON.stringify(desired);
+          if (lastSyncedSharedFingerprintRef.current[cfg.shareId] === fp) {
+            return;
+          }
+          await syncSharedBoardActiveTasksDiff(cfg.shareId, desired);
+          lastSyncedSharedFingerprintRef.current[cfg.shareId] = fp;
+        } catch (err) {
+          console.warn(`[SharedBoard] owner mirror error (${cfg.shareId}):`, err);
+        }
+      });
+    }, 550);
+
+    return () => clearTimeout(timer);
+  }, [tasks, boards, sharedBoards, currentUser]);
+
+  // Owner Editable Collaboration Listener: absorb collaborator edits (never completions)
+  const editableShareIdsKey = sharedBoards
+    .filter((s) => s.active && s.permission === 'edit')
+    .map((s) => s.shareId)
+    .sort()
+    .join('|');
+
+  useEffect(() => {
+    if (!editableShareIdsKey) return;
+    const shareIds = editableShareIdsKey.split('|').filter(Boolean);
+    const unsubs: (() => void)[] = [];
+
+    shareIds.forEach((shareId) => {
+      const unsub = subscribeToSharedBoardTasks(shareId, (remoteTasks) => {
+        const cfg = sharedBoardsRef.current.find((s) => s.shareId === shareId && s.active);
+        if (!cfg || cfg.permission !== 'edit') return;
+
+        const { nextTasks, changedTasks } = mergeCollaboratorEditsIntoOwnerTasks({
+          config: cfg,
+          remoteTasks,
+          ownerTasks: tasksRef.current,
+          ownerBoards: boardsRef.current,
+        });
+
+        if (changedTasks.length > 0) {
+          const desired = filterTasksForSharedConfig(
+            cfg,
+            nextTasks,
+            boardsRef.current,
+            cfg.ownerKey
+          );
+          lastSyncedSharedFingerprintRef.current[cfg.shareId] = JSON.stringify(desired);
+          updateTasks(nextTasks);
+          if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+            changedTasks.forEach((ct) => syncSingleTaskToCloud(currentUserRef.current!, ct));
+          }
+        }
+      });
+      unsubs.push(unsub);
+    });
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [editableShareIdsKey]);
+
+  // Recipient Live Subscriptions Effect: listen to metadata + active tasks of subscribed shared boards
+  const activeSubscriptionsKey = sharedSubscriptions
+    .filter((s) => s.enabled)
+    .map((s) => `${s.shareId}:${s.permission}:${s.targetMode}:${s.targetBoardId}`)
+    .sort()
+    .join('|');
+
+  useEffect(() => {
+    if (!activeSubscriptionsKey) return;
+    const enabledSubs = sharedSubscriptionsRef.current.filter((s) => s.enabled);
+    const unsubs: (() => void)[] = [];
+
+    enabledSubs.forEach((sub) => {
+      const unsubMeta = subscribeToSharedBoardMeta(
+        sub.shareId,
+        (remoteMeta) => {
+          const current = sharedSubscriptionsRef.current.find((s) => s.shareId === sub.shareId);
+          if (!current) return;
+          if (
+            current.permission !== remoteMeta.permission ||
+            current.title !== remoteMeta.sourceBoardName ||
+            current.ownerName !== remoteMeta.ownerName
+          ) {
+            const nextSubs = sharedSubscriptionsRef.current.map((s) =>
+              s.shareId === sub.shareId
+                ? {
+                    ...s,
+                    permission: remoteMeta.permission,
+                    title: remoteMeta.sourceBoardName,
+                    ownerName: remoteMeta.ownerName,
+                  }
+                : s
+            );
+            updateSharedSubscriptionsState(nextSubs);
+
+            const touchedTasks: TaskItem[] = [];
+            const nextTasks = tasksRef.current.map((t) => {
+              if (t.sharedSourceId === sub.shareId && t.sharedPermission !== remoteMeta.permission) {
+                const updatedTask = { ...t, sharedPermission: remoteMeta.permission };
+                touchedTasks.push(updatedTask);
+                return updatedTask;
+              }
+              return t;
+            });
+            if (touchedTasks.length > 0) {
+              updateTasks(nextTasks);
+              if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+                touchedTasks.forEach((tt) => syncSingleTaskToCloud(currentUserRef.current!, tt));
+              }
+            }
+          }
+        },
+        () => {
+          const current = sharedSubscriptionsRef.current.find((s) => s.shareId === sub.shareId);
+          if (!current || !current.enabled) return;
+          updateSharedSubscriptionsState(
+            sharedSubscriptionsRef.current.map((s) =>
+              s.shareId === sub.shareId ? { ...s, enabled: false } : s
+            )
+          );
+          setInAppNotifications((prev) => [
+            {
+              id: `share-revoked-${sub.shareId}-${Date.now()}`,
+              title: 'Enlace compartido desactivado',
+              body: `El creador revocó el acceso en vivo a "${sub.title}". Tus tareas completadas siguen en tu historial.`,
+              type: 'warning',
+              timestamp: new Date().toISOString(),
+            },
+            ...prev,
+          ]);
+        }
+      );
+
+      const unsubTasks = subscribeToSharedBoardTasks(sub.shareId, (remoteTasks) => {
+        const latestSub = sharedSubscriptionsRef.current.find((s) => s.shareId === sub.shareId);
+        if (!latestSub || !latestSub.enabled) return;
+
+        const merged = mergeIncomingSharedTasks({
+          subscription: latestSub,
+          permission: latestSub.permission,
+          remoteTasks,
+          existingTasks: tasksRef.current,
+          existingBoards: boardsRef.current,
+        });
+
+        if (merged.createdBoards.length > 0) {
+          boardsRef.current = merged.nextBoards;
+          setBoards(merged.nextBoards);
+          saveBoards(merged.nextBoards);
+          if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+            syncSettingsToCloud(currentUserRef.current, { boards: merged.nextBoards });
+          }
+        }
+
+        if (
+          JSON.stringify(merged.updatedOriginBoardMap) !==
+          JSON.stringify(latestSub.originBoardMap || {})
+        ) {
+          updateSharedSubscriptionsState(
+            sharedSubscriptionsRef.current.map((s) =>
+              s.shareId === latestSub.shareId
+                ? {
+                    ...s,
+                    originBoardMap: merged.updatedOriginBoardMap,
+                    lastSyncedAt: new Date().toISOString(),
+                  }
+                : s
+            )
+          );
+        }
+
+        if (
+          merged.createdTasks.length > 0 ||
+          merged.updatedTasks.length > 0 ||
+          merged.removedTaskIds.length > 0
+        ) {
+          updateTasks(merged.nextTasks);
+          if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+            merged.removedTaskIds.forEach((id) =>
+              deleteSingleTaskFromCloud(currentUserRef.current!, id)
+            );
+            merged.createdTasks.forEach((t) =>
+              syncSingleTaskToCloud(currentUserRef.current!, t)
+            );
+            merged.updatedTasks.forEach((t) =>
+              syncSingleTaskToCloud(currentUserRef.current!, t)
+            );
+          }
+        }
+      });
+
+      unsubs.push(unsubMeta, unsubTasks);
+    });
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [activeSubscriptionsKey]);
+
   const handleRequestIcsUrlImport = async (rawUrl: string, feedName?: string) => {
     const cfg = calendarSyncSettingsRef.current;
     const preview = await previewRemoteIcsFeed(
@@ -1109,7 +1611,7 @@ export default function App() {
     );
     const defaultBoardId = resolveTeamsBoardId(boardsRef.current);
     const feedId = `ics-${Date.now()}`;
-    const events = preview.events.map((ev) => ({
+    const events: ExternalCalendarEvent[] = preview.events.map((ev) => ({
       source: 'ics' as const,
       externalEventId: `${feedId}::${ev.externalEventId}`,
       externalCalendarId: feedId,
@@ -1120,6 +1622,11 @@ export default function App() {
       endDate: ev.endDate,
       meetingUrl: ev.meetingUrl,
       targetBoardId: defaultBoardId,
+      originBoardId: ev.originBoardId,
+      originBoardName: ev.originBoardName,
+      priority: ev.priority,
+      type: ev.type,
+      tags: ev.tags,
     }));
 
     setPendingIcsImport({
@@ -1130,6 +1637,7 @@ export default function App() {
       events,
       defaultBoardId,
       defaultMode: 'merge',
+      originBoards: preview.originBoards,
     });
   };
 
@@ -1138,23 +1646,37 @@ export default function App() {
     const defaultBoardId = resolveTeamsBoardId(boardsRef.current);
     const feedId = `local-${fileName.toLowerCase().replace(/[^a-z0-9]/g, '-')}`;
     const cleanName = fileName.replace(/\.ics$/i, '');
-    const events = parseLocalIcsFileToEvents(
-      content,
-      cleanName,
-      feedId,
-      defaultBoardId,
-      cfg.syncDaysBehind || 1,
-      cfg.syncDaysAhead || 30
-    );
+    const now = Date.now();
+    const windowStart = now - (cfg.syncDaysBehind || 1) * 24 * 60 * 60 * 1000;
+    const windowEnd = now + (cfg.syncDaysAhead || 30) * 24 * 60 * 60 * 1000;
+    const detailed = parseIcsContentDetailed(content, cleanName, windowStart, windowEnd);
+    const events: ExternalCalendarEvent[] = detailed.events.map((ev) => ({
+      source: 'ics' as const,
+      externalEventId: `${feedId}::${ev.externalEventId}`,
+      externalCalendarId: feedId,
+      externalCalendarName: ev.calendarName || cleanName,
+      title: ev.title,
+      description: ev.description,
+      startDate: ev.startDate,
+      endDate: ev.endDate,
+      meetingUrl: ev.meetingUrl,
+      targetBoardId: defaultBoardId,
+      originBoardId: ev.originBoardId,
+      originBoardName: ev.originBoardName,
+      priority: ev.priority,
+      type: ev.type,
+      tags: ev.tags,
+    }));
 
     setPendingIcsImport({
       sourceType: 'file',
-      calendarName: events[0]?.externalCalendarName || cleanName || 'Calendario ICS',
+      calendarName: detailed.calendarName || events[0]?.externalCalendarName || cleanName || 'Calendario ICS',
       fileName,
       feedId,
       events,
       defaultBoardId,
       defaultMode: 'merge',
+      originBoards: detailed.originBoards,
     });
   };
 
@@ -1163,12 +1685,15 @@ export default function App() {
     let finalBoardName =
       boardsRef.current.find((b) => b.id === finalBoardId)?.name || 'Tablero';
 
-    if (choice.boardChoice === 'new') {
+    if (choice.targetMode === 'single_board' && choice.boardChoice === 'new') {
       const newBoard: Board = {
         id: `board-${Date.now()}`,
         name: choice.newBoardName,
-        description: `Calendario importado (${choice.pending.calendarName})`,
-        color: '#0d9488',
+        description:
+          choice.pending.sourceType === 'krono_share'
+            ? `Tablero compartido (${choice.pending.calendarName})`
+            : `Calendario importado (${choice.pending.calendarName})`,
+        color: choice.pending.sourceType === 'krono_share' ? '#4f46e5' : '#0d9488',
         includeInMaster: true,
         createdAt: new Date().toISOString(),
       };
@@ -1184,6 +1709,183 @@ export default function App() {
       setCurrentBoardId(newBoard.id);
     }
 
+    // 1. Live KronoTask Share subscription
+    if (choice.pending.sourceType === 'krono_share' && choice.pending.shareMeta) {
+      const shareMeta = choice.pending.shareMeta;
+      const nowIso = new Date().toISOString();
+      const cachedRecords = pendingShareTasksRef.current[shareMeta.shareId];
+      const remoteTasks: SharedTaskRecord[] =
+        cachedRecords ||
+        choice.pending.events.map((ev) => ({
+          id: ev.externalEventId,
+          originBoardId: ev.originBoardId || 'board-work',
+          originBoardName: ev.originBoardName || choice.pending.calendarName,
+          title: ev.title,
+          description: ev.description,
+          status: 'todo',
+          startDate: ev.startDate,
+          endDate: ev.endDate,
+          priority: ev.priority || 'media',
+          type: ev.type || 'tarea',
+          tags: ev.tags || [],
+          meetingUrl: ev.meetingUrl,
+          updatedBy: shareMeta.ownerName,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        }));
+
+      const existingSub = sharedSubscriptionsRef.current.find(
+        (s) => s.shareId === shareMeta.shareId
+      );
+      const baseSub: SharedBoardSubscription = {
+        shareId: shareMeta.shareId,
+        title: choice.pending.calendarName,
+        ownerName: shareMeta.ownerName,
+        scope: shareMeta.scope,
+        permission: shareMeta.permission,
+        targetMode: choice.targetMode,
+        targetBoardId: finalBoardId,
+        originBoardMap: existingSub?.originBoardMap || {},
+        enabled: true,
+        lastSyncedAt: nowIso,
+        createdAt: existingSub?.createdAt || nowIso,
+      };
+
+      const merged = mergeIncomingSharedTasks({
+        subscription: baseSub,
+        permission: shareMeta.permission,
+        remoteTasks,
+        existingTasks: tasksRef.current,
+        existingBoards: boardsRef.current,
+      });
+
+      if (merged.createdBoards.length > 0) {
+        boardsRef.current = merged.nextBoards;
+        setBoards(merged.nextBoards);
+        saveBoards(merged.nextBoards);
+        if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+          syncSettingsToCloud(currentUserRef.current, { boards: merged.nextBoards });
+        }
+      }
+
+      const finalizedSub: SharedBoardSubscription = {
+        ...baseSub,
+        originBoardMap: merged.updatedOriginBoardMap,
+      };
+      const nextSubs = existingSub
+        ? sharedSubscriptionsRef.current.map((s) =>
+            s.shareId === finalizedSub.shareId ? finalizedSub : s
+          )
+        : [...sharedSubscriptionsRef.current, finalizedSub];
+      updateSharedSubscriptionsState(nextSubs);
+
+      if (
+        merged.createdTasks.length > 0 ||
+        merged.updatedTasks.length > 0 ||
+        merged.removedTaskIds.length > 0
+      ) {
+        updateTasks(merged.nextTasks);
+        if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+          merged.removedTaskIds.forEach((id) =>
+            deleteSingleTaskFromCloud(currentUserRef.current!, id)
+          );
+          merged.createdTasks.forEach((t) => syncSingleTaskToCloud(currentUserRef.current!, t));
+          merged.updatedTasks.forEach((t) => syncSingleTaskToCloud(currentUserRef.current!, t));
+        }
+      }
+
+      if (choice.targetMode === 'single_board') {
+        setCurrentBoardId(finalBoardId);
+      } else if (merged.createdBoards[0]) {
+        setCurrentBoardId(merged.createdBoards[0].id);
+      }
+
+      delete pendingShareTasksRef.current[shareMeta.shareId];
+      setCalendarSyncFeedback({
+        message: `Conectado en vivo a "${choice.pending.calendarName}": ${merged.createdTasks.length} agregadas · ${merged.updatedTasks.length} actualizadas.`,
+        isError: false,
+      });
+      setInAppNotifications((prev) => [
+        {
+          id: `share-joined-${shareMeta.shareId}-${Date.now()}`,
+          title: `Conectado a "${choice.pending.calendarName}"`,
+          body:
+            choice.targetMode === 'per_origin_board'
+              ? `Se sincronizarán los cambios en vivo separados por tablero de origen.`
+              : `Se sincronizarán los cambios en vivo en "${finalBoardName}".`,
+          type: 'success',
+          timestamp: nowIso,
+        },
+        ...prev,
+      ]);
+      setPendingIcsImport(null);
+      return;
+    }
+
+    // 2. Standard .ics URL or File with per_origin_board separation
+    if (choice.targetMode === 'per_origin_board') {
+      const workingBoards = [...boardsRef.current];
+      const originToBoardId = new Map<string, string>();
+      const palette = ['#2563eb', '#0d9488', '#6366f1', '#d97706', '#059669', '#e11d48'];
+      let boardsAdded = false;
+
+      const mappedEvents = choice.pending.events.map((ev) => {
+        const originName = (ev.originBoardName || '').trim();
+        if (!originName) {
+          return { ...ev, targetBoardId: finalBoardId };
+        }
+        const originKey = (ev.originBoardId || originName).toLowerCase();
+        let resolvedId = originToBoardId.get(originKey);
+        if (!resolvedId) {
+          const matchByName = workingBoards.find(
+            (b) => b.name.trim().toLowerCase() === originName.toLowerCase()
+          );
+          if (matchByName) {
+            resolvedId = matchByName.id;
+          } else {
+            resolvedId = `board-ics-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            workingBoards.push({
+              id: resolvedId,
+              name: originName,
+              description: `Importado desde ${choice.pending.calendarName}`,
+              color: palette[workingBoards.length % palette.length],
+              includeInMaster: true,
+              createdAt: new Date().toISOString(),
+            });
+            boardsAdded = true;
+          }
+          originToBoardId.set(originKey, resolvedId);
+        }
+        return { ...ev, targetBoardId: resolvedId };
+      });
+
+      if (boardsAdded) {
+        boardsRef.current = workingBoards;
+        setBoards(workingBoards);
+        saveBoards(workingBoards);
+        if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+          syncSettingsToCloud(currentUserRef.current, { boards: workingBoards });
+        }
+      }
+
+      const upsert = upsertCalendarEventsIntoTasks(tasksRef.current, mappedEvents, finalBoardId);
+      if (upsert.createdCount > 0 || upsert.updatedCount > 0) {
+        updateTasks(upsert.nextTasks);
+        if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+          upsert.changedTasks.forEach((t) => syncSingleTaskToCloud(currentUserRef.current!, t));
+        }
+      }
+
+      const summaryText = `${upsert.createdCount} creadas · ${upsert.updatedCount} actualizadas`;
+      setCalendarSyncFeedback({
+        message: `Importado por origen: ${summaryText}.`,
+        isError: false,
+      });
+      setPendingIcsImport(null);
+      return;
+    }
+
+    // 3. Standard single-board .ics import
     const result = applyCalendarImportWithMode({
       existingTasks: tasksRef.current,
       incomingEvents: choice.pending.events,
@@ -1720,6 +2422,9 @@ export default function App() {
           recurrence: updatedRecurrence,
           completedAt: newStatus === 'done' ? (completionDate || new Date().toISOString()) : null,
           completionOutcome: newStatus === 'done' ? (completionOutcome || 'completed') : null,
+          sharedLocalCompleted: t.sharedSourceId
+            ? newStatus === 'done'
+            : t.sharedLocalCompleted,
           updatedAt: new Date().toISOString(),
         };
       }
@@ -1911,10 +2616,34 @@ export default function App() {
     }
   };
 
-  const handleSaveTask = (taskToSave: TaskItem, options?: { editScope?: 'single' | 'series' }) => {
+  const areTaskNotifConfigsEqual = (a?: TaskNotificationConfig, b?: TaskNotificationConfig): boolean => {
+    const normalize = (cfg?: TaskNotificationConfig) => {
+      if (!cfg) return null;
+      const enabled = cfg.enabled !== false;
+      const toneMode = cfg.toneMode === 'custom' ? 'custom' : 'inherit_type';
+      if (enabled && toneMode === 'inherit_type') return null;
+      return {
+        enabled,
+        toneMode,
+        mode: toneMode === 'custom' ? cfg.tone?.mode || 'preset' : null,
+        presetId: toneMode === 'custom' && cfg.tone?.mode === 'preset' ? cfg.tone.presetId || 'crystal' : null,
+        deviceUri: toneMode === 'custom' && cfg.tone?.mode === 'device' ? cfg.tone.deviceUri || '' : null,
+      };
+    };
+    return JSON.stringify(normalize(a)) === JSON.stringify(normalize(b));
+  };
+
+  const handleSaveTask = (
+    taskToSave: TaskItem,
+    options?: { editScope?: 'single' | 'series'; applyNotificationToPendingSeries?: boolean }
+  ) => {
     const editScope = options?.editScope || 'series';
+    const applyNotifToSeries = options?.applyNotificationToPendingSeries !== false;
     const originalTask = tasks.find((t) => t.id === taskToSave.id);
     const exists = Boolean(originalTask);
+    const notifChanged = Boolean(
+      originalTask && !areTaskNotifConfigsEqual(originalTask.notificationConfig, taskToSave.notificationConfig)
+    );
 
     // Si estaba editando toda la serie y desactivó la periodicidad, consolidar la serie en una sola tarea
     if (
@@ -1929,6 +2658,7 @@ export default function App() {
         ? { ...consolidatedTask, startDate: taskToSave.startDate, endDate: taskToSave.endDate }
         : consolidatedTask;
 
+      clearTaskNotificationCache(finalConsolidated.id);
       const removedSet = new Set(removedTaskIds);
       const otherTasks = tasks.filter(
         (t) => t.id !== finalConsolidated.id && !removedSet.has(t.id)
@@ -2027,13 +2757,37 @@ export default function App() {
                 ? { ...c.recurrence, repeatCount: generatedSeries.length }
                 : taskToSave.recurrence,
             }));
-          const pendingGenerated = generatedSeries.filter(
-            (gen) => !completedFromSeries.some((c) => c.recurrenceIndex === gen.recurrenceIndex)
-          ).map((gen) =>
-            gen.recurrenceIndex === taskToSave.recurrenceIndex
-              ? { ...gen, id: taskToSave.id, status: taskToSave.status, completedAt: taskToSave.completedAt }
-              : gen
+          const existingByIndex = new Map<number, TaskItem>(
+            existingSeriesTasks
+              .filter((t) => typeof t.recurrenceIndex === 'number')
+              .map((t) => [t.recurrenceIndex as number, t])
           );
+          const pendingGenerated = generatedSeries
+            .filter(
+              (gen) => !completedFromSeries.some((c) => c.recurrenceIndex === gen.recurrenceIndex)
+            )
+            .map((gen) => {
+              const isEditedTarget = gen.recurrenceIndex === taskToSave.recurrenceIndex;
+              const prevCycle = typeof gen.recurrenceIndex === 'number'
+                ? existingByIndex.get(gen.recurrenceIndex)
+                : undefined;
+              const basePending: TaskItem = isEditedTarget
+                ? { ...gen, id: taskToSave.id, status: taskToSave.status, completedAt: taskToSave.completedAt }
+                : gen;
+              if (!isEditedTarget && !applyNotifToSeries && prevCycle) {
+                return {
+                  ...basePending,
+                  notificationConfig: prevCycle.notificationConfig,
+                };
+              }
+              return basePending;
+            });
+
+          pendingGenerated.forEach((p) => {
+            if (notifChanged || p.id === taskToSave.id) {
+              clearTaskNotificationCache(p.id);
+            }
+          });
 
           const keepIds = new Set([
             ...completedFromSeries.map((c) => c.id),
@@ -2062,19 +2816,77 @@ export default function App() {
       }
     }
 
-    // Guardado normal de tarea única o edición solo de esta ocurrencia
+    // Guardado normal de tarea única o edición de ciclo individual (propagando notificación a pendientes si aplica)
     let updated: TaskItem[];
+    const extraSyncedTasks: TaskItem[] = [];
     if (exists) {
       clearTaskNotificationCache(taskToSave.id);
-      updated = tasks.map((t) => (t.id === taskToSave.id ? taskToSave : t));
+      const shouldPropagateNotif = Boolean(
+        taskToSave.recurrenceSeriesId &&
+          applyNotifToSeries &&
+          (notifChanged || taskToSave.notificationConfig !== undefined)
+      );
+      const nowIso = new Date().toISOString();
+
+      updated = tasks.map((t) => {
+        if (t.id === taskToSave.id) return taskToSave;
+        if (
+          shouldPropagateNotif &&
+          t.recurrenceSeriesId === taskToSave.recurrenceSeriesId &&
+          t.status !== 'done' &&
+          !areTaskNotifConfigsEqual(t.notificationConfig, taskToSave.notificationConfig)
+        ) {
+          clearTaskNotificationCache(t.id);
+          const updatedSibling: TaskItem = {
+            ...t,
+            notificationConfig: taskToSave.notificationConfig
+              ? { ...taskToSave.notificationConfig }
+              : undefined,
+            updatedAt: nowIso,
+          };
+          extraSyncedTasks.push(updatedSibling);
+          return updatedSibling;
+        }
+        return t;
+      });
     } else {
       updated = [taskToSave, ...tasks];
     }
     updateTasks(updated);
 
-    // Fine-grained Realtime Cloud Sync: sync only the single saved task
+    // Fine-grained Realtime Cloud Sync: sync saved task and any updated pending series siblings
     if (currentUser && realtimeSyncEnabled) {
       syncSingleTaskToCloud(currentUser, taskToSave);
+      extraSyncedTasks.forEach((sibling) => syncSingleTaskToCloud(currentUser, sibling));
+    }
+
+    // If this is a collaborator-editable shared task and not completed locally, push content/date edits upstream
+    if (
+      taskToSave.sharedSourceId &&
+      taskToSave.sharedPermission === 'edit' &&
+      taskToSave.status !== 'done'
+    ) {
+      const contentChanged =
+        !originalTask ||
+        originalTask.title !== taskToSave.title ||
+        originalTask.description !== taskToSave.description ||
+        originalTask.status !== taskToSave.status ||
+        originalTask.startDate !== taskToSave.startDate ||
+        originalTask.endDate !== taskToSave.endDate ||
+        originalTask.priority !== taskToSave.priority ||
+        originalTask.type !== taskToSave.type ||
+        JSON.stringify(originalTask.tags || []) !== JSON.stringify(taskToSave.tags || []);
+
+      if (contentChanged) {
+        const record = toSharedTaskRecord(
+          taskToSave,
+          boardsRef.current,
+          getOwnerIdentityKey()
+        );
+        upsertSingleSharedTask(taskToSave.sharedSourceId, record).catch((err) =>
+          console.warn('[SharedBoard] Error syncing collaborator edit upstream:', err)
+        );
+      }
     }
   };
 
@@ -2369,7 +3181,84 @@ export default function App() {
       setConfirmModal({
         isOpen: true,
         title: 'Tableros Importados',
-        message: `Se agregaron ${newBoards.length} tableros y ${newTasks.length} tareas desde el código Base64.`,
+        message: `Se agregaron ${newBoards.length} tableros y ${newTasks.length} tareas correctamente.`,
+        confirmText: 'Ir al Tablero',
+        isDestructive: false,
+        onConfirm: () => setConfirmModal((prev) => ({ ...prev, isOpen: false })),
+      });
+      return;
+    }
+
+    if (action.mode === 'multi_single_board') {
+      const existingTarget = action.targetBoardId
+        ? boardsRef.current.find((b) => b.id === action.targetBoardId)
+        : undefined;
+      let targetBoardId = existingTarget?.id || '';
+      let targetBoardName = existingTarget?.name || '';
+      let updatedBoards = boardsRef.current;
+
+      if (!targetBoardId) {
+        const newId = `board-imp-${Date.now()}`;
+        const createdBoard: Board = {
+          id: newId,
+          name: action.newBoardName?.trim() || action.board.name || 'Respaldo Importado',
+          description: action.board.description || 'Consolidado desde respaldo .ics',
+          color: action.board.color || '#0d9488',
+          includeInMaster: true,
+          createdAt: new Date().toISOString(),
+        };
+        updatedBoards = [...boardsRef.current, createdBoard];
+        boardsRef.current = updatedBoards;
+        setBoards(updatedBoards);
+        saveBoards(updatedBoards);
+        targetBoardId = createdBoard.id;
+        targetBoardName = createdBoard.name;
+      }
+
+      const baseTs = Date.now();
+      const newTasks: TaskItem[] = (action.tasks || []).map((t, idx) => ({
+        ...t,
+        id: `task-single-${baseTs}-${idx}-${Math.random().toString(36).substring(2, 6)}`,
+        boardId: targetBoardId,
+        updatedAt: new Date().toISOString(),
+      }));
+
+      const finalTasks = [...tasksRef.current, ...newTasks];
+      tasksRef.current = finalTasks;
+      updateTasks(finalTasks);
+
+      const nextTags = mergeUniqueByIdOrName(tags, action.tags);
+      if (nextTags.length !== tags.length) {
+        setTags(nextTags);
+        saveTags(nextTags);
+      }
+      const nextTypes = mergeUniqueByIdOrName(types, action.types);
+      if (nextTypes.length !== types.length) {
+        setTypes(nextTypes);
+        saveCustomTypes(nextTypes);
+      }
+      const nextPriorities = mergeUniqueByIdOrName(priorities, action.priorities);
+      if (nextPriorities.length !== priorities.length) {
+        setPriorities(nextPriorities);
+        saveCustomPriorities(nextPriorities);
+      }
+
+      setCurrentBoardId(targetBoardId);
+
+      if (currentUser && realtimeSyncEnabled) {
+        syncSettingsToCloud(currentUser, {
+          boards: updatedBoards,
+          tags: nextTags,
+          customTypes: nextTypes,
+          customPriorities: nextPriorities,
+        });
+        newTasks.forEach((nt) => syncSingleTaskToCloud(currentUser, nt));
+      }
+
+      setConfirmModal({
+        isOpen: true,
+        title: 'Respaldo Consolidado',
+        message: `Se importaron ${newTasks.length} tareas en el tablero "${targetBoardName}".`,
         confirmText: 'Ir al Tablero',
         isDestructive: false,
         onConfirm: () => setConfirmModal((prev) => ({ ...prev, isOpen: false })),
@@ -3367,6 +4256,15 @@ export default function App() {
         onAddBoard={handleAddBoard}
         onUpdateBoard={handleUpdateBoard}
         onDeleteBoard={handleDeleteBoard}
+        onShareBoard={(boardOrMaster) => {
+          setIsBoardModalOpen(false);
+          setShareModalTarget(boardOrMaster);
+          setIsShareModalOpen(true);
+        }}
+        onOpenJoinOrImport={() => {
+          setShareModalTarget(currentBoardId || 'master');
+          setIsShareModalOpen(true);
+        }}
         allTasks={tasks}
       />
 
@@ -3381,6 +4279,7 @@ export default function App() {
         allTypes={types}
         allPriorities={priorities}
         allTags={tags}
+        notificationSchedule={notificationSchedule}
         currentUser={currentUser}
         allTasks={tasks}
         acceptedCollisions={acceptedCollisions}
@@ -3464,7 +4363,37 @@ export default function App() {
         onImportLocalIcsFile={handleImportLocalIcsFile}
         onRequestIcsUrlImport={handleRequestIcsUrlImport}
         onRequestIcsFileImport={handleRequestIcsFileImport}
+        sharedBoards={sharedBoards}
+        sharedSubscriptions={sharedSubscriptions}
+        onOpenShareBoardModal={(boardOrMaster) => {
+          setIsSettingsOpen(false);
+          setShareModalTarget(boardOrMaster);
+          setIsShareModalOpen(true);
+        }}
+        onJoinShareByInput={handleJoinShareByInput}
+        onToggleShareSubscription={handleToggleShareSubscription}
+        onRemoveShareSubscription={handleRemoveShareSubscription}
         initialTab={settingsInitialTab}
+      />
+
+      {/* Live Share & ICS Feed Modal */}
+      <ShareBoardModal
+        isOpen={isShareModalOpen}
+        initialScopeOrBoardId={shareModalTarget}
+        boards={boards}
+        allTasks={tasks}
+        sharedBoards={sharedBoards}
+        currentUser={currentUser}
+        onClose={() => setIsShareModalOpen(false)}
+        onCreateOrActivateShare={handleCreateOrActivateShare}
+        onUpdateSharePermission={handleUpdateSharePermission}
+        onRegenerateFeedToken={handleRegenerateFeedToken}
+        onRevokeShare={handleRevokeShare}
+        onJoinShareByInput={handleJoinShareByInput}
+        onOpenFullBackupExport={() => {
+          setSettingsInitialTab('transfer');
+          setIsSettingsOpen(true);
+        }}
       />
 
       {/* Notifications Modal Center */}

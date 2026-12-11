@@ -21,6 +21,7 @@ interface FirebaseAppletConfig {
   apiKey?: string;
   oAuthClientId?: string;
   projectId?: string;
+  firestoreDatabaseId?: string;
 }
 
 interface CachedTokenIdentity {
@@ -302,15 +303,241 @@ async function fetchExternalIcsSafely(rawUrl: string): Promise<{ content: string
   throw new Error('Demasiadas redirecciones al consultar el calendario .ics.');
 }
 
+function unwrapFirestoreValue(val: any): any {
+  if (!val || typeof val !== 'object') return undefined;
+  if ('stringValue' in val) return String(val.stringValue);
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('nullValue' in val) return null;
+  if ('timestampValue' in val) return String(val.timestampValue);
+  if ('arrayValue' in val) {
+    const values = Array.isArray(val.arrayValue?.values) ? val.arrayValue.values : [];
+    return values.map(unwrapFirestoreValue).filter((v: any) => v !== undefined);
+  }
+  if ('mapValue' in val) {
+    const fields = val.mapValue?.fields || {};
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(fields)) {
+      const unwrapped = unwrapFirestoreValue(v);
+      if (unwrapped !== undefined) out[k] = unwrapped;
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function unwrapFirestoreDoc(docJson: any): Record<string, any> | null {
+  if (!docJson || !docJson.fields || typeof docJson.fields !== 'object') return null;
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(docJson.fields)) {
+    const unwrapped = unwrapFirestoreValue(v);
+    if (unwrapped !== undefined) out[k] = unwrapped;
+  }
+  return out;
+}
+
+function escapeIcsTextServer(val: string): string {
+  return String(val || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\n/g, '\\n')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,');
+}
+
+function toIcsUtcServer(iso?: string): string {
+  const d = iso ? new Date(iso) : new Date();
+  const safe = Number.isNaN(d.getTime()) ? new Date() : d;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${safe.getUTCFullYear()}${pad(safe.getUTCMonth() + 1)}${pad(safe.getUTCDate())}T` +
+    `${pad(safe.getUTCHours())}${pad(safe.getUTCMinutes())}${pad(safe.getUTCSeconds())}Z`
+  );
+}
+
+function foldIcsLineServer(line: string): string {
+  if (line.length <= 74) return line;
+  const chunks: string[] = [line.slice(0, 74)];
+  let remaining = line.slice(74);
+  while (remaining.length > 0) {
+    chunks.push(' ' + remaining.slice(0, 73));
+    remaining = remaining.slice(73);
+  }
+  return chunks.join('\r\n');
+}
+
+function formatSharedRRuleServer(rule: any): string | null {
+  if (!rule || !rule.enabled) return null;
+  const map: Record<string, string> = {
+    hours: 'HOURLY',
+    days: 'DAILY',
+    workdays: 'DAILY',
+    weeks: 'WEEKLY',
+    months: 'MONTHLY',
+    years: 'YEARLY',
+  };
+  const freq = map[String(rule.unit || '')];
+  if (!freq) return null;
+  const interval = Math.max(1, Math.round(Number(rule.interval || 1)));
+  const parts = [`FREQ=${freq}`];
+  if (interval > 1) parts.push(`INTERVAL=${interval}`);
+  if (Array.isArray(rule.weekDays) && rule.weekDays.length > 0 && (freq === 'WEEKLY' || freq === 'DAILY')) {
+    const dayMap = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+    const byDay = rule.weekDays.map((d: number) => dayMap[d]).filter(Boolean);
+    if (byDay.length > 0) parts.push(`BYDAY=${byDay.join(',')}`);
+  }
+  if (rule.endCondition === 'count' && Number(rule.repeatCount) > 0) {
+    parts.push(`COUNT=${Math.round(Number(rule.repeatCount))}`);
+  } else if (rule.endCondition === 'until_date' && rule.repeatUntilDate) {
+    parts.push(`UNTIL=${toIcsUtcServer(String(rule.repeatUntilDate))}`);
+  }
+  return parts.join(';');
+}
+
 export function registerCalendarRoutes(app: Express): void {
   const registerBoth = (
-    method: 'post',
+    method: 'get' | 'post',
     subpath: string,
     handler: (req: Request, res: Response) => void | Promise<void>
   ) => {
     app[method](subpath, handler);
     app[method](`${BASE_PATH}${subpath}`, handler);
   };
+
+  // GET Public live .ics feed for a shared KronoTask board or Master board (active pending tasks only)
+  registerBoth('get', '/api/calendar/ics/shared/:shareId', async (req, res) => {
+    const shareId = String(req.params.shareId || '').trim();
+    const token = String(req.query.token || '').trim();
+
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(shareId) || !token) {
+      res.status(400).type('text/plain').send('Enlace de calendario compartido inválido.');
+      return;
+    }
+
+    const fbConfig = loadFirebaseAppletConfig();
+    if (!fbConfig.projectId || !fbConfig.apiKey) {
+      res.status(503).type('text/plain').send('Configuración de servidor no disponible.');
+      return;
+    }
+
+    const dbId = fbConfig.firestoreDatabaseId || '(default)';
+    const baseFirestore = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      fbConfig.projectId
+    )}/databases/${encodeURIComponent(dbId)}/documents`;
+
+    try {
+      const metaResp = await fetch(
+        `${baseFirestore}/shared_boards/${encodeURIComponent(shareId)}?key=${encodeURIComponent(fbConfig.apiKey)}`,
+        { headers: { Accept: 'application/json' } }
+      );
+      if (!metaResp.ok) {
+        res.status(404).type('text/plain').send('Calendario compartido no encontrado o revocado.');
+        return;
+      }
+
+      const metaDoc = unwrapFirestoreDoc(await metaResp.json());
+      if (!metaDoc || metaDoc.active !== true || String(metaDoc.feedToken || '') !== token) {
+        res.status(403).type('text/plain').send('Token inválido o calendario compartido desactivado.');
+        return;
+      }
+
+      const allTaskDocs: Record<string, any>[] = [];
+      let nextPageToken = '';
+      for (let page = 0; page < 4; page++) {
+        const pageParam = nextPageToken ? `&pageToken=${encodeURIComponent(nextPageToken)}` : '';
+        const tasksResp = await fetch(
+          `${baseFirestore}/shared_boards/${encodeURIComponent(shareId)}/tasks?pageSize=300${pageParam}&key=${encodeURIComponent(
+            fbConfig.apiKey
+          )}`,
+          { headers: { Accept: 'application/json' } }
+        );
+        if (!tasksResp.ok) break;
+        const tasksJson = (await tasksResp.json()) as { documents?: any[]; nextPageToken?: string };
+        for (const docItem of tasksJson.documents || []) {
+          const parsed = unwrapFirestoreDoc(docItem);
+          if (parsed && parsed.id && parsed.status !== 'done') {
+            allTaskDocs.push(parsed);
+          }
+        }
+        nextPageToken = tasksJson.nextPageToken || '';
+        if (!nextPageToken) break;
+      }
+
+      const boardTitle =
+        metaDoc.scope === 'master'
+          ? `KronoTask · Master (${metaDoc.ownerName || 'Compartido'})`
+          : `KronoTask · ${metaDoc.sourceBoardName || 'Tablero'}`;
+      const nowStamp = toIcsUtcServer();
+
+      const lines: string[] = [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'PRODID:-//KronoTask//Live Shared Feed 1.0//ES',
+        'CALSCALE:GREGORIAN',
+        'METHOD:PUBLISH',
+        `X-WR-CALNAME:${escapeIcsTextServer(boardTitle)}`,
+        `X-KRONOTASK-SCOPE:${metaDoc.scope === 'master' ? 'master' : 'board'}`,
+        `X-KRONOTASK-SHARE-ID:${escapeIcsTextServer(shareId)}`,
+        'REFRESH-INTERVAL;VALUE=DURATION:PT15M',
+        'X-PUBLISHED-TTL:PT15M',
+      ];
+
+      for (const task of allTaskDocs) {
+        const startDate = new Date(String(task.startDate || ''));
+        const endDate = new Date(String(task.endDate || ''));
+        const safeStart = Number.isNaN(startDate.getTime()) ? new Date() : startDate;
+        const safeEnd =
+          Number.isNaN(endDate.getTime()) || endDate.getTime() <= safeStart.getTime()
+            ? new Date(safeStart.getTime() + 30 * 60 * 1000)
+            : endDate;
+        const originBoardName = String(task.originBoardName || metaDoc.sourceBoardName || 'General');
+
+        lines.push('BEGIN:VEVENT');
+        lines.push(`UID:${escapeIcsTextServer(String(task.id))}@kronotask.app`);
+        lines.push(`DTSTAMP:${nowStamp}`);
+        lines.push(`DTSTART:${toIcsUtcServer(safeStart.toISOString())}`);
+        lines.push(`DTEND:${toIcsUtcServer(safeEnd.toISOString())}`);
+        lines.push(`SUMMARY:${escapeIcsTextServer(String(task.title || 'Tarea'))}`);
+        if (task.description) {
+          lines.push(`DESCRIPTION:${escapeIcsTextServer(String(task.description))}`);
+        }
+        if (task.meetingUrl) {
+          lines.push(`URL:${String(task.meetingUrl)}`);
+        }
+        lines.push('STATUS:CONFIRMED');
+        lines.push(`CATEGORIES:${escapeIcsTextServer(originBoardName)}`);
+        lines.push(`X-KRONOTASK-TASK-ID:${escapeIcsTextServer(String(task.id))}`);
+        lines.push(`X-KRONOTASK-BOARD-ID:${escapeIcsTextServer(String(task.originBoardId || 'board-work'))}`);
+        lines.push(`X-KRONOTASK-BOARD-NAME:${escapeIcsTextServer(originBoardName)}`);
+        lines.push(`X-KRONOTASK-STATUS:${escapeIcsTextServer(String(task.status || 'todo'))}`);
+        lines.push(`X-KRONOTASK-PRIORITY:${escapeIcsTextServer(String(task.priority || 'media'))}`);
+        lines.push(`X-KRONOTASK-TYPE:${escapeIcsTextServer(String(task.type || 'tarea'))}`);
+        if (Array.isArray(task.tags) && task.tags.length > 0) {
+          lines.push(`X-KRONOTASK-TAGS:${escapeIcsTextServer(JSON.stringify(task.tags))}`);
+        }
+        if (task.recurrence?.enabled && !task.recurrenceSeriesId) {
+          const rrule = formatSharedRRuleServer(task.recurrence);
+          if (rrule) lines.push(`RRULE:${rrule}`);
+        }
+        lines.push('END:VEVENT');
+      }
+
+      lines.push('END:VCALENDAR');
+      const icsBody = lines.map(foldIcsLineServer).join('\r\n') + '\r\n';
+
+      res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
+      res.setHeader('Content-Disposition', `inline; filename="kronotask-${shareId}.ics"`);
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.status(200).send(icsBody);
+    } catch (err) {
+      res
+        .status(500)
+        .type('text/plain')
+        .send(err instanceof Error ? err.message : 'Error generando el feed .ics.');
+    }
+  });
 
   // POST Safe external .ics feed proxy (supports http/https/webcal normalized URLs)
   registerBoth('post', '/api/calendar/ics/fetch', async (req, res) => {

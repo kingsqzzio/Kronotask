@@ -11,7 +11,7 @@ import {
   getGoogleCalendarAccessToken,
   getServerAuthToken,
 } from './firebase';
-import { parseIcsContent, parseIcsContentDetailed } from '../utils/icsParser';
+import { DetectedOriginBoard, parseIcsContent, parseIcsContentDetailed } from '../utils/icsParser';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { clearTaskNotificationCache } from './notifications';
 
@@ -26,6 +26,11 @@ export interface ExternalCalendarEvent {
   endDate: string;
   meetingUrl?: string;
   targetBoardId: string;
+  originBoardId?: string;
+  originBoardName?: string;
+  priority?: string;
+  type?: string;
+  tags?: string[];
 }
 
 export interface CalendarSyncRunResult {
@@ -219,6 +224,32 @@ async function fetchRawIcsFromUrl(normalizedUrl: string): Promise<string> {
     return text;
   }
 
+  // Allow direct fetch for same-origin KronoTask live .ics feeds (works on localhost & preview too)
+  if (
+    typeof window !== 'undefined' &&
+    (normalizedUrl.startsWith(window.location.origin) ||
+      normalizedUrl.startsWith('/api/calendar/ics/shared/') ||
+      normalizedUrl.includes('/api/calendar/ics/shared/'))
+  ) {
+    try {
+      const sameOriginUrl = normalizedUrl.startsWith(window.location.origin) || normalizedUrl.startsWith('/')
+        ? normalizedUrl
+        : normalizedUrl;
+      const directRes = await fetch(sameOriginUrl, {
+        headers: { Accept: 'text/calendar, text/plain, */*' },
+        cache: 'no-store',
+      });
+      if (directRes.ok) {
+        const text = await directRes.text();
+        if (text.includes('BEGIN:VCALENDAR')) {
+          return text;
+        }
+      }
+    } catch {
+      // Fallback to proxy below
+    }
+  }
+
   const res = await authenticatedServerFetch('/api/calendar/ics/fetch', {
     method: 'POST',
     body: JSON.stringify({ url: normalizedUrl }),
@@ -227,7 +258,7 @@ async function fetchRawIcsFromUrl(normalizedUrl: string): Promise<string> {
   if (!res.ok || !data.content) {
     throw new Error(
       data.error ||
-        'No se pudo descargar el calendario .ics desde esa URL. Verifica que sea un enlace público de Outlook o descarga el archivo .ics e impórtalo directamente.'
+        'No se pudo descargar el calendario .ics desde esa URL. Verifica que sea un enlace público o descarga el archivo .ics e impórtalo directamente.'
     );
   }
   return String(data.content);
@@ -235,7 +266,7 @@ async function fetchRawIcsFromUrl(normalizedUrl: string): Promise<string> {
 
 export async function previewRemoteIcsFeed(
   rawUrl: string,
-  fallbackName = 'Calendario Outlook',
+  fallbackName = 'Calendario .ics',
   daysBehind = 1,
   daysAhead = 30
 ): Promise<{
@@ -243,6 +274,7 @@ export async function previewRemoteIcsFeed(
   detectedCalendarName: string;
   rawContent: string;
   events: ReturnType<typeof parseIcsContent>;
+  originBoards: DetectedOriginBoard[];
 }> {
   const normalizedUrl = normalizeIcsUrl(rawUrl);
   const rawContent = await fetchRawIcsFromUrl(normalizedUrl);
@@ -258,6 +290,7 @@ export async function previewRemoteIcsFeed(
     detectedCalendarName,
     rawContent,
     events: parsed.events,
+    originBoards: parsed.originBoards,
   };
 }
 
@@ -265,6 +298,7 @@ export interface FetchedIcsFeedDetailed {
   events: ExternalCalendarEvent[];
   cancelledEventIds: string[];
   cancelledUidPrefixes: string[];
+  originBoards: DetectedOriginBoard[];
 }
 
 export async function fetchIcsFeedDetailed(
@@ -273,7 +307,7 @@ export async function fetchIcsFeedDetailed(
   endIso: string
 ): Promise<FetchedIcsFeedDetailed> {
   if (!feed.url) {
-    return { events: [], cancelledEventIds: [], cancelledUidPrefixes: [] };
+    return { events: [], cancelledEventIds: [], cancelledUidPrefixes: [], originBoards: [] };
   }
   const normalizedUrl = normalizeIcsUrl(feed.url);
   const rawContent = await fetchRawIcsFromUrl(normalizedUrl);
@@ -297,9 +331,15 @@ export async function fetchIcsFeedDetailed(
       endDate: ev.endDate,
       meetingUrl: ev.meetingUrl,
       targetBoardId: feed.boardId,
+      originBoardId: ev.originBoardId,
+      originBoardName: ev.originBoardName,
+      priority: ev.priority,
+      type: ev.type,
+      tags: ev.tags,
     })),
     cancelledEventIds: parsed.cancelledEventIds.map((id) => `${feed.id}::${id}`),
     cancelledUidPrefixes: parsed.cancelledUidPrefixes.map((p) => `${feed.id}::${p}`),
+    originBoards: parsed.originBoards,
   };
 }
 
@@ -335,6 +375,11 @@ export function parseLocalIcsFileToEvents(
     endDate: ev.endDate,
     meetingUrl: ev.meetingUrl,
     targetBoardId,
+    originBoardId: ev.originBoardId,
+    originBoardName: ev.originBoardName,
+    priority: ev.priority,
+    type: ev.type,
+    tags: ev.tags,
   }));
 }
 
@@ -440,21 +485,25 @@ export function upsertCalendarEventsIntoTasks(
 
       if (hasChanges) {
         const datesChanged = current.startDate !== ev.startDate || current.endDate !== ev.endDate;
+        const isLocallyCompleted =
+          current.status === 'done' || Boolean(current.sharedLocalCompleted);
         const updatedTask: TaskItem = {
           ...current,
           boardId: nextBoardId,
           title: ev.title,
           description: ev.description,
+          status: isLocallyCompleted ? 'done' : current.status,
           startDate: ev.startDate,
           endDate: ev.endDate,
           meetingUrl: ev.meetingUrl,
           externalCalendarId: ev.externalCalendarId,
           externalCalendarName: ev.externalCalendarName,
+          sharedLocalCompleted: isLocallyCompleted ? true : current.sharedLocalCompleted,
           lastSyncedAt: nowIso,
-          updatedAt: nowIso,
+          updatedAt: isLocallyCompleted ? current.updatedAt : nowIso,
         };
         nextTasks[existingIdx] = updatedTask;
-        if (datesChanged) {
+        if (datesChanged && !isLocallyCompleted) {
           clearTaskNotificationCache(updatedTask.id);
         }
         changedTasks.push(updatedTask);
@@ -472,9 +521,9 @@ export function upsertCalendarEventsIntoTasks(
         status: 'todo',
         startDate: ev.startDate,
         endDate: ev.endDate,
-        priority: 'media',
-        type: 'evento',
-        tags: [],
+        priority: ev.priority || 'media',
+        type: ev.type || 'evento',
+        tags: ev.tags || [],
         attachments: [],
         comments: [],
         reminders: [
@@ -662,8 +711,9 @@ export async function runCalendarSyncAllEnabled(params: {
           feedInfo.cancelledEventIds.has(extId) ||
           feedInfo.cancelledUidPrefixes.some((prefix) => extId.startsWith(prefix));
         const isMissingInWindow = !feedInfo.activeEventIds.has(extId) && overlapsSyncWindow(t);
+        const isLocallyCompleted = t.status === 'done' || Boolean(t.sharedLocalCompleted);
 
-        if (isExplicitlyCancelled || isMissingInWindow) {
+        if ((isExplicitlyCancelled || isMissingInWindow) && !isLocallyCompleted) {
           removedTaskIds.push(t.id);
           clearTaskNotificationCache(t.id);
           return false;
@@ -671,7 +721,8 @@ export async function runCalendarSyncAllEnabled(params: {
       }
     } else if (t.externalSource === 'google' && googleSucceeded) {
       const extId = t.externalEventId || '';
-      if (!activeGoogleEventIds.has(extId) && overlapsSyncWindow(t)) {
+      const isLocallyCompleted = t.status === 'done' || Boolean(t.sharedLocalCompleted);
+      if (!activeGoogleEventIds.has(extId) && overlapsSyncWindow(t) && !isLocallyCompleted) {
         removedTaskIds.push(t.id);
         clearTaskNotificationCache(t.id);
         return false;

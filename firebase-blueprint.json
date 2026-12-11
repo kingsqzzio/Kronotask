@@ -12,9 +12,84 @@
         "tags": { "type": "array" },
         "customTypes": { "type": "array" },
         "customPriorities": { "type": "array" },
-        "backups": { "type": "array" }
+        "backups": { "type": "array" },
+        "sharedBoards": { "type": "array" },
+        "sharedSubscriptions": { "type": "array" }
       },
       "required": ["uid", "updatedAt"]
+    },
+    "SharedBoard": {
+      "title": "SharedBoard",
+      "description": "Live shared board or Master board metadata, permission mode, and .ics feed token",
+      "type": "object",
+      "properties": {
+        "shareId": { "type": "string", "maxLength": 128 },
+        "ownerKey": { "type": "string", "maxLength": 200 },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "scope": { "type": "string", "enum": ["board", "master"] },
+        "sourceBoardId": { "type": "string", "maxLength": 128 },
+        "sourceBoardName": { "type": "string", "maxLength": 120 },
+        "permission": { "type": "string", "enum": ["view", "edit"] },
+        "feedToken": { "type": "string", "maxLength": 128 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": [
+        "shareId",
+        "ownerKey",
+        "ownerName",
+        "scope",
+        "sourceBoardId",
+        "sourceBoardName",
+        "permission",
+        "feedToken",
+        "active",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SharedTask": {
+      "title": "SharedTask",
+      "description": "Active pending task mirrored in a live shared board (completed state remains per-user)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "originBoardId": { "type": "string", "maxLength": 128 },
+        "originBoardName": { "type": "string", "maxLength": 120 },
+        "title": { "type": "string", "maxLength": 300 },
+        "description": { "type": "string", "maxLength": 10000 },
+        "status": { "type": "string", "enum": ["todo", "in_progress", "waiting", "in_review"] },
+        "startDate": { "type": "string", "maxLength": 64 },
+        "endDate": { "type": "string", "maxLength": 64 },
+        "priority": { "type": "string", "maxLength": 64 },
+        "type": { "type": "string", "maxLength": 64 },
+        "tags": { "type": "array" },
+        "recurrence": { "type": "object" },
+        "recurrenceSeriesId": { "type": "string" },
+        "recurrenceIndex": { "type": "number" },
+        "recurrenceTotal": { "type": "number" },
+        "meetingUrl": { "type": "string" },
+        "updatedBy": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": [
+        "id",
+        "originBoardId",
+        "originBoardName",
+        "title",
+        "description",
+        "status",
+        "startDate",
+        "endDate",
+        "priority",
+        "type",
+        "tags",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -25,6 +100,14 @@
     "/user_data/{userId}/tasks/{taskId}": {
       "schema": "TaskItem",
       "description": "Granular real-time task document"
+    },
+    "/shared_boards/{shareId}": {
+      "schema": "SharedBoard",
+      "description": "Shared board publication configuration and capability feed token"
+    },
+    "/shared_boards/{shareId}/tasks/{taskId}": {
+      "schema": "SharedTask",
+      "description": "Active pending task synced in a live shared board"
     }
   }
 }

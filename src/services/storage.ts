@@ -14,6 +14,8 @@ import {
   DEFAULT_NOTIFICATION_SCHEDULE,
   CalendarSyncSettings,
   DEFAULT_CALENDAR_SYNC_SETTINGS,
+  SharedBoardConfig,
+  SharedBoardSubscription,
 } from '../types';
 
 const STORAGE_BG_TONE_KEY = 'kronotask_bg_tone_v1';
@@ -483,3 +485,49 @@ export function saveCalendarSyncSettings(settings: CalendarSyncSettings) {
     console.error('Error saving calendar sync settings:', e);
   }
 }
+
+const STORAGE_SHARED_BOARDS_KEY = 'kronotask_shared_boards_v1';
+const STORAGE_SHARED_SUBSCRIPTIONS_KEY = 'kronotask_shared_subscriptions_v1';
+
+export function loadSharedBoards(): SharedBoardConfig[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_SHARED_BOARDS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch (e) {
+    console.error('Error loading shared boards:', e);
+  }
+  return [];
+}
+
+export function saveSharedBoards(sharedBoards: SharedBoardConfig[]) {
+  try {
+    localStorage.setItem(STORAGE_SHARED_BOARDS_KEY, JSON.stringify(sharedBoards));
+  } catch (e) {
+    console.error('Error saving shared boards:', e);
+  }
+}
+
+export function loadSharedSubscriptions(): SharedBoardSubscription[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_SHARED_SUBSCRIPTIONS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch (e) {
+    console.error('Error loading shared subscriptions:', e);
+  }
+  return [];
+}
+
+export function saveSharedSubscriptions(subs: SharedBoardSubscription[]) {
+  try {
+    localStorage.setItem(STORAGE_SHARED_SUBSCRIPTIONS_KEY, JSON.stringify(subs));
+  } catch (e) {
+    console.error('Error saving shared subscriptions:', e);
+  }
+}
+

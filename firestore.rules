@@ -1,6 +1,73 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidSharedBoardDoc(data) {
+      return data.keys().hasAll([
+        'shareId', 'ownerKey', 'ownerName', 'scope',
+        'sourceBoardId', 'sourceBoardName', 'permission',
+        'feedToken', 'active', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'shareId', 'ownerKey', 'ownerName', 'scope',
+        'sourceBoardId', 'sourceBoardName', 'permission',
+        'feedToken', 'active', 'createdAt', 'updatedAt'
+      ]) &&
+      data.shareId is string && data.shareId.size() <= 128 &&
+      data.ownerKey is string && data.ownerKey.size() >= 1 && data.ownerKey.size() <= 200 &&
+      data.ownerName is string && data.ownerName.size() <= 120 &&
+      data.scope in ['board', 'master'] &&
+      data.sourceBoardId is string && data.sourceBoardId.size() >= 1 && data.sourceBoardId.size() <= 128 &&
+      data.sourceBoardName is string && data.sourceBoardName.size() >= 1 && data.sourceBoardName.size() <= 120 &&
+      data.permission in ['view', 'edit'] &&
+      data.feedToken is string && data.feedToken.size() >= 12 && data.feedToken.size() <= 128 &&
+      data.active is bool &&
+      data.createdAt is string && data.createdAt.size() <= 64 &&
+      data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidSharedTaskDoc(data) {
+      return data.keys().hasAll([
+        'id', 'originBoardId', 'originBoardName', 'title',
+        'description', 'status', 'startDate', 'endDate',
+        'priority', 'type', 'tags', 'updatedBy',
+        'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'originBoardId', 'originBoardName', 'title',
+        'description', 'status', 'startDate', 'endDate',
+        'priority', 'type', 'tags', 'recurrence',
+        'recurrenceSeriesId', 'recurrenceIndex', 'recurrenceTotal',
+        'meetingUrl', 'updatedBy', 'createdAt', 'updatedAt'
+      ]) &&
+      data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
+      data.originBoardId is string && data.originBoardId.size() <= 128 &&
+      data.originBoardName is string && data.originBoardName.size() <= 120 &&
+      data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
+      data.description is string && data.description.size() <= 10000 &&
+      data.status in ['todo', 'in_progress', 'waiting', 'in_review'] &&
+      data.startDate is string && data.startDate.size() <= 64 &&
+      data.endDate is string && data.endDate.size() <= 64 &&
+      data.priority is string && data.priority.size() <= 64 &&
+      data.type is string && data.type.size() <= 64 &&
+      data.tags is list && data.tags.size() <= 30 &&
+      (data.tags.size() == 0 || data.tags[0] is string) &&
+      data.updatedBy is string && data.updatedBy.size() <= 200 &&
+      data.createdAt is string && data.createdAt.size() <= 64 &&
+      data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
     match /user_data/{docId} {
       allow read, write: if true;
 
@@ -12,6 +79,37 @@ service cloud.firestore {
         allow read, write: if true;
       }
     }
+
+    match /shared_boards/{shareId} {
+      allow get: if isValidId(shareId);
+      allow list: if false;
+      allow create: if isValidId(shareId) &&
+        isValidSharedBoardDoc(incoming()) &&
+        incoming().shareId == shareId;
+      allow update: if isValidId(shareId) &&
+        isValidSharedBoardDoc(incoming()) &&
+        incoming().shareId == existing().shareId &&
+        incoming().ownerKey == existing().ownerKey &&
+        incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(shareId);
+
+      match /tasks/{taskId} {
+        allow get, list: if isValidId(shareId) &&
+          get(/databases/$(database)/documents/shared_boards/$(shareId)).data.active == true;
+        allow create, update: if isValidId(shareId) &&
+          isValidId(taskId) &&
+          isValidSharedTaskDoc(incoming()) &&
+          get(/databases/$(database)/documents/shared_boards/$(shareId)).data.active == true &&
+          (
+            get(/databases/$(database)/documents/shared_boards/$(shareId)).data.permission == 'edit' ||
+            incoming().updatedBy == get(/databases/$(database)/documents/shared_boards/$(shareId)).data.ownerKey
+          );
+        allow delete: if isValidId(shareId) &&
+          isValidId(taskId) &&
+          exists(/databases/$(database)/documents/shared_boards/$(shareId));
+      }
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }

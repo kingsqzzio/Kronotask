@@ -10,6 +10,9 @@ import {
   Board,
   CustomTypeDefinition,
   CustomPriorityDefinition,
+  NotificationToneSpec,
+  TaskNotificationConfig,
+  NotificationScheduleConfig,
 } from '../types';
 import { calculateTimeLevel } from '../utils/timeColor';
 import { calculateAllOccurrences, getFuturePendingSeriesTasks } from '../utils/recurrence';
@@ -18,6 +21,13 @@ import { checkTaskCollisionWithExisting } from '../utils/collisionUtils';
 import { OptionPickerModal } from './OptionPickerModal';
 import { CustomDateTimePicker } from './CustomDateTimePicker';
 import { PriorityIcon } from './PriorityIcon';
+import { ToneSelector } from './ToneSelector';
+import {
+  DEFAULT_TONE_SPEC,
+  findTaskTypeDefinition,
+  formatToneLabel,
+  previewNotificationTone,
+} from '../services/notifications';
 import {
   X,
   Calendar,
@@ -38,6 +48,11 @@ import {
   Layers,
   ExternalLink,
   Video,
+  Bell,
+  BellOff,
+  Volume2,
+  Users,
+  CheckCircle2,
 } from 'lucide-react';
 
 const MICROTASK_HOURS_KEY = 'chronotask_microtask_hours';
@@ -71,12 +86,16 @@ interface TaskModalProps {
   allTypes: CustomTypeDefinition[];
   allPriorities: CustomPriorityDefinition[];
   allTags: CustomTag[];
+  notificationSchedule?: NotificationScheduleConfig;
   currentUser: UserProfile | null;
   allTasks?: TaskItem[];
   acceptedCollisions?: string[];
   onAcceptCollision?: (pairKey: string) => void;
   onClose: () => void;
-  onSave: (task: TaskItem, options?: { editScope?: 'single' | 'series' }) => void;
+  onSave: (
+    task: TaskItem,
+    options?: { editScope?: 'single' | 'series'; applyNotificationToPendingSeries?: boolean }
+  ) => void;
   onDelete: (taskId: string) => void;
   onAddTag: (name: string, color: string) => void;
   onExtendSeries?: (task: TaskItem, extraCycles: number) => void;
@@ -94,6 +113,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   allTypes,
   allPriorities,
   allTags,
+  notificationSchedule,
   currentUser,
   allTasks = [],
   acceptedCollisions = [],
@@ -107,6 +127,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   onConvertSeriesToSingle,
 }) => {
   const isEditing = Boolean(task);
+  const isSharedTask = Boolean(task?.sharedSourceId);
+  const isSharedReadOnly = Boolean(task?.sharedSourceId && task?.sharedPermission === 'view');
 
   // Form states
   const [boardId, setBoardId] = useState(currentBoardId);
@@ -139,9 +161,13 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const [untilDateTouchedManually, setUntilDateTouchedManually] = useState<boolean>(false);
   const prevOverTwoDaysRef = useRef<boolean>(false);
 
-  // Reminders
+  // Reminders & Per-task Notification Tone
   const [reminders, setReminders] = useState<{ id: string; offsetMinutes: number; label: string }[]>([]);
   const [newReminderMinutes, setNewReminderMinutes] = useState(30);
+  const [taskNotifEnabled, setTaskNotifEnabled] = useState<boolean>(true);
+  const [taskNotifToneMode, setTaskNotifToneMode] = useState<'inherit_type' | 'custom'>('inherit_type');
+  const [taskNotifTone, setTaskNotifTone] = useState<NotificationToneSpec>(DEFAULT_TONE_SPEC);
+  const [applyNotifToPendingSeries, setApplyNotifToPendingSeries] = useState<boolean>(true);
 
   // Attachments & Comments
   const [attachments, setAttachments] = useState<TaskAttachment[]>([]);
@@ -233,6 +259,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setGenerateInstances(task.recurrence?.generateInstances !== false);
       setSeriesEditScope(task.recurrenceSeriesId ? 'single' : 'series');
       setReminders(task.reminders || []);
+      const nCfg = task.notificationConfig;
+      setTaskNotifEnabled(nCfg ? nCfg.enabled !== false : true);
+      setTaskNotifToneMode(nCfg?.toneMode === 'custom' ? 'custom' : 'inherit_type');
+      setTaskNotifTone(nCfg?.tone || notificationSchedule?.defaultTone || DEFAULT_TONE_SPEC);
+      setApplyNotifToPendingSeries(true);
       setAttachments(task.attachments || []);
       setComments(task.comments || []);
       const existingSpanDays =
@@ -268,6 +299,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setGenerateInstances(true);
       setSeriesEditScope('series');
       setReminders([]);
+      setTaskNotifEnabled(true);
+      setTaskNotifToneMode('inherit_type');
+      setTaskNotifTone(notificationSchedule?.defaultTone || DEFAULT_TONE_SPEC);
+      setApplyNotifToPendingSeries(true);
       setAttachments([]);
       setComments([]);
       setAcceptedLocally([]);
@@ -280,6 +315,24 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     setMicroSessionHours(loadSavedMicroHours());
     setQuickExtendCycles(3);
   }, [task, initialStatus, initialBoardId, currentBoardId, isOpen]);
+
+  const selectedTypeDefForNotif = useMemo(
+    () => findTaskTypeDefinition(type, allTypes),
+    [type, allTypes]
+  );
+  const inheritedTypeCfg = selectedTypeDefForNotif?.notificationConfig;
+  const inheritedIsTypeMuted = inheritedTypeCfg?.enabled === false;
+  const globalDefaultTone = notificationSchedule?.defaultTone || DEFAULT_TONE_SPEC;
+  const inheritedEffectiveTone: NotificationToneSpec =
+    inheritedTypeCfg?.toneMode === 'custom' && inheritedTypeCfg.tone
+      ? inheritedTypeCfg.tone
+      : globalDefaultTone;
+  const pendingSeriesSiblingsCount = useMemo(() => {
+    if (!task?.recurrenceSeriesId) return 0;
+    return allTasks.filter(
+      (t) => t.recurrenceSeriesId === task.recurrenceSeriesId && t.id !== task.id && t.status !== 'done'
+    ).length;
+  }, [allTasks, task?.recurrenceSeriesId, task?.id]);
 
   const spanHours = useMemo(() => {
     if (!startDate || !endDate) return 0;
@@ -511,6 +564,15 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         }
       : undefined;
 
+    const nextNotificationConfig: TaskNotificationConfig | undefined =
+      !taskNotifEnabled || taskNotifToneMode === 'custom'
+        ? {
+            enabled: taskNotifEnabled,
+            toneMode: taskNotifToneMode,
+            ...(taskNotifToneMode === 'custom' ? { tone: taskNotifTone } : {}),
+          }
+        : undefined;
+
     const shouldClearSeries = !isSingleCycleEdit && !effectiveRecurrence;
     const updatedTask: TaskItem = {
       id: task ? task.id : `task-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
@@ -532,6 +594,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       recurrenceIndex: shouldClearSeries ? undefined : task?.recurrenceIndex,
       recurrenceTotal: shouldClearSeries ? undefined : task?.recurrenceTotal,
       reminders,
+      notificationConfig: nextNotificationConfig,
       attachments,
       comments,
       externalSource: task?.externalSource,
@@ -540,11 +603,24 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       externalCalendarName: task?.externalCalendarName,
       meetingUrl: task?.meetingUrl,
       lastSyncedAt: task?.lastSyncedAt,
+      sharedSourceId: task?.sharedSourceId,
+      sharedOriginTaskId: task?.sharedOriginTaskId,
+      sharedOriginBoardId: task?.sharedOriginBoardId,
+      sharedOriginBoardName: task?.sharedOriginBoardName,
+      sharedPermission: task?.sharedPermission,
+      sharedLocalCompleted: task?.sharedSourceId
+        ? status === 'done'
+          ? true
+          : false
+        : task?.sharedLocalCompleted,
       createdAt: task ? task.createdAt : new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
 
-    onSave(updatedTask, { editScope: isMicrotaskMode ? 'series' : seriesEditScope });
+    onSave(updatedTask, {
+      editScope: isMicrotaskMode ? 'series' : seriesEditScope,
+      applyNotificationToPendingSeries: task?.recurrenceSeriesId ? applyNotifToPendingSeries : true,
+    });
 
     if (onAcceptCollision && acceptedLocally.length > 0) {
       acceptedLocally.forEach((key) => {
@@ -653,7 +729,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
   const renderRecurrenceAndRemindersSection = () => (
     <div className="space-y-4 animate-in fade-in duration-200">
-      <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
+      <div className={`bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3 ${isSharedReadOnly ? 'opacity-75 pointer-events-none select-none' : ''}`}>
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <Repeat className="w-5 h-5 text-indigo-600 shrink-0" />
@@ -1341,13 +1417,152 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         )}
       </div>
 
+      {/* Per-Task Notification Tone & Mute Controls */}
+      <div className="bg-white p-4 rounded-xl border border-slate-200 space-y-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2 min-w-0">
+            {taskNotifEnabled ? (
+              <Bell className="w-5 h-5 text-indigo-600 shrink-0" />
+            ) : (
+              <BellOff className="w-5 h-5 text-slate-500 shrink-0" />
+            )}
+            <div className="min-w-0">
+              <h4 className="text-sm font-bold text-slate-900">Tono y Alerta de la Tarea</h4>
+              <p className="text-xs text-slate-500 truncate">
+                {!taskNotifEnabled
+                  ? 'Tarea silenciada · No emitirá notificaciones'
+                  : taskNotifToneMode === 'custom'
+                  ? `Tono propio: ${formatToneLabel(taskNotifTone)}`
+                  : inheritedIsTypeMuted
+                  ? `Heredado: Tipo "${selectedTypeDefForNotif?.name || type}" tiene alertas pausadas`
+                  : inheritedTypeCfg?.toneMode === 'custom'
+                  ? `Heredado de ${selectedTypeDefForNotif?.name || type}: ${formatToneLabel(inheritedEffectiveTone)}`
+                  : `Heredado (default): ${formatToneLabel(inheritedEffectiveTone)}`}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setTaskNotifEnabled((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              !taskNotifEnabled
+                ? 'bg-slate-800 text-white border-slate-800'
+                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            {taskNotifEnabled ? (
+              <>
+                <BellOff className="w-3.5 h-3.5 shrink-0" />
+                <span>Silenciar tarea</span>
+              </>
+            ) : (
+              <>
+                <Bell className="w-3.5 h-3.5 shrink-0" />
+                <span>Activar alertas</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        {taskNotifEnabled && (
+          <div className="pt-3 border-t border-slate-100 space-y-3">
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => setTaskNotifToneMode('inherit_type')}
+                className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold border text-center cursor-pointer transition-colors whitespace-nowrap truncate ${
+                  taskNotifToneMode !== 'custom'
+                    ? 'bg-indigo-600 text-white border-indigo-600'
+                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                Usar tono del tipo / default
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (taskNotifToneMode !== 'custom') {
+                    setTaskNotifTone((prev) => prev || inheritedEffectiveTone);
+                  }
+                  setTaskNotifToneMode('custom');
+                }}
+                className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold border text-center cursor-pointer transition-colors whitespace-nowrap truncate ${
+                  taskNotifToneMode === 'custom'
+                    ? 'bg-indigo-600 text-white border-indigo-600'
+                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                Tono personalizado
+              </button>
+            </div>
+
+            {taskNotifToneMode !== 'custom' ? (
+              <div className="flex items-center justify-between gap-2 pt-1 text-xs">
+                <span className="text-slate-600 truncate">
+                  {inheritedIsTypeMuted
+                    ? `Las alertas de "${selectedTypeDefForNotif?.name || type}" están pausadas en Ajustes.`
+                    : `Sonará con "${formatToneLabel(inheritedEffectiveTone)}".`}
+                </span>
+                {!inheritedIsTypeMuted && inheritedEffectiveTone.mode !== 'silent' && (
+                  <button
+                    type="button"
+                    onClick={() => previewNotificationTone(inheritedEffectiveTone).catch(() => {})}
+                    className="inline-flex items-center gap-1 min-h-[36px] px-2.5 py-1 rounded-lg text-[11px] font-bold bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Volume2 className="w-3.5 h-3.5" />
+                    <span>Probar</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="pt-1">
+                <ToneSelector
+                  compact
+                  allowSilent
+                  value={taskNotifTone}
+                  onChange={setTaskNotifTone}
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        {task?.recurrenceSeriesId && (
+          <div className="pt-3 border-t border-slate-100">
+            <label className="flex items-start justify-between gap-3 cursor-pointer select-none min-h-[40px]">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-slate-800">
+                  Aplicar tono y alerta a toda la serie pendiente
+                </div>
+                <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                  {pendingSeriesSiblingsCount > 0
+                    ? `Actualizará ${pendingSeriesSiblingsCount} repetición(es) pendiente(s); las completadas quedarán sin cambio.`
+                    : 'Solo hay ocurrencias completadas adicionales; se conservarán sin cambio.'}
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={applyNotifToPendingSeries}
+                onChange={(e) => setApplyNotifToPendingSeries(e.target.checked)}
+                className="w-4 h-4 mt-0.5 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer shrink-0"
+              />
+            </label>
+          </div>
+        )}
+      </div>
+
       {/* Reminders */}
       <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
         <div className="flex items-center gap-2">
           <Clock className="w-5 h-5 text-blue-600" />
           <div>
             <h4 className="text-sm font-bold text-slate-900">Recordatorios Push</h4>
-            <p className="text-xs text-slate-500">Avisos automáticos antes de vencer la fecha límite</p>
+            <p className="text-xs text-slate-500">
+              {taskNotifEnabled
+                ? 'Avisos automáticos antes de vencer la fecha límite'
+                : 'Desactivados temporalmente porque esta tarea está silenciada'}
+            </p>
           </div>
         </div>
 
@@ -1503,6 +1718,40 @@ export const TaskModal: React.FC<TaskModalProps> = ({
           <form onSubmit={handleSubmit} className="p-5 sm:p-6 max-h-[calc(80vh-120px)] overflow-y-auto space-y-4">
             {activeTab === 'details' && (
               <>
+                {/* Shared Board Banner & Personal Local Completion Toggle */}
+                {isSharedTask && (
+                  <div className="p-3 bg-blue-50/70 border border-blue-200 rounded-xl flex items-center justify-between gap-3 flex-wrap">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <Users className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-slate-900">
+                          {isSharedReadOnly
+                            ? 'Tarea compartida (Solo ver)'
+                            : 'Tarea compartida (Edición compartida)'}
+                          {task?.sharedOriginBoardName ? ` · ${task.sharedOriginBoardName}` : ''}
+                        </p>
+                        <p className="text-[11px] text-slate-600">
+                          {isSharedReadOnly
+                            ? 'El contenido lo gestiona el creador. Completarla afecta solo tu tablero local.'
+                            : 'Tus cambios de texto/fecha se sincronizan; completarla afecta solo tu tablero local.'}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setStatus((prev) => (prev === 'done' ? 'todo' : 'done'))}
+                      className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors shrink-0 ${
+                        status === 'done'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>{status === 'done' ? 'Completada (solo tú)' : 'Marcar completada'}</span>
+                    </button>
+                  </div>
+                )}
+
                 {/* External Calendar Sync Banner & Meeting Link */}
                 {(task?.externalSource || task?.meetingUrl) && (
                   <div className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-xl flex items-center justify-between gap-3 flex-wrap">
@@ -1547,8 +1796,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                   </label>
                   <button
                     type="button"
+                    disabled={isSharedReadOnly}
                     onClick={() => setIsBoardPickerOpen(true)}
-                    className="w-full flex items-center justify-between px-3.5 py-2.5 text-xs sm:text-sm bg-slate-50 hover:bg-slate-100/90 border border-slate-300 rounded-xl focus:bg-white text-slate-900 font-semibold cursor-pointer transition-colors"
+                    className="w-full flex items-center justify-between px-3.5 py-2.5 text-xs sm:text-sm bg-slate-50 hover:bg-slate-100/90 disabled:opacity-70 disabled:cursor-not-allowed border border-slate-300 rounded-xl focus:bg-white text-slate-900 font-semibold cursor-pointer transition-colors"
                   >
                     <div className="flex items-center gap-2 truncate">
                       <span
@@ -1569,10 +1819,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                   <input
                     type="text"
                     required
+                    disabled={isSharedReadOnly}
                     value={title}
                     onChange={(e) => setTitle(e.target.value)}
                     placeholder="Ej. Entregar proyecto final de arquitectura"
-                    className="w-full px-3.5 py-2 text-sm bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500 transition-all text-slate-900 font-medium"
+                    className="w-full px-3.5 py-2 text-sm bg-slate-50 disabled:opacity-75 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500 transition-all text-slate-900 font-medium"
                   />
                 </div>
 
@@ -1583,10 +1834,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                   </label>
                   <textarea
                     rows={2}
+                    disabled={isSharedReadOnly}
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
                     placeholder="Detalles, criterios de aceptación, links o requerimientos..."
-                    className="w-full px-3.5 py-2 text-sm bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500 transition-all text-slate-900 resize-none"
+                    className="w-full px-3.5 py-2 text-sm bg-slate-50 disabled:opacity-75 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500 transition-all text-slate-900 resize-none"
                   />
                 </div>
 
@@ -1598,8 +1850,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                     </label>
                     <button
                       type="button"
+                      disabled={isSharedReadOnly}
                       onClick={() => setIsPriorityPickerOpen(true)}
-                      className="w-full flex items-center justify-between px-3.5 py-2.5 text-xs sm:text-sm bg-slate-50 hover:bg-slate-100/90 border border-slate-300 rounded-xl focus:bg-white text-slate-900 font-medium cursor-pointer capitalize transition-colors"
+                      className="w-full flex items-center justify-between px-3.5 py-2.5 text-xs sm:text-sm bg-slate-50 hover:bg-slate-100/90 disabled:opacity-70 disabled:cursor-not-allowed border border-slate-300 rounded-xl focus:bg-white text-slate-900 font-medium cursor-pointer capitalize transition-colors"
                     >
                       <div className="flex items-center gap-2 truncate">
                         <PriorityIcon priorityId={priority} priorities={allPriorities} className="w-3.5 h-3.5 shrink-0" />
@@ -1615,8 +1868,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                     </label>
                     <button
                       type="button"
+                      disabled={isSharedReadOnly}
                       onClick={() => setIsTypePickerOpen(true)}
-                      className="w-full flex items-center justify-between px-3.5 py-2.5 text-xs sm:text-sm bg-slate-50 hover:bg-slate-100/90 border border-slate-300 rounded-xl focus:bg-white text-slate-900 font-medium cursor-pointer transition-colors"
+                      className="w-full flex items-center justify-between px-3.5 py-2.5 text-xs sm:text-sm bg-slate-50 hover:bg-slate-100/90 disabled:opacity-70 disabled:cursor-not-allowed border border-slate-300 rounded-xl focus:bg-white text-slate-900 font-medium cursor-pointer transition-colors"
                     >
                       <div className="flex items-center gap-2 truncate">
                         <Tag className="w-3.5 h-3.5 text-blue-500 shrink-0" />
@@ -1711,7 +1965,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 )}
 
                 {/* Dates & Duration: Start & End */}
-                <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-3">
+                <div className={`bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-3 ${isSharedReadOnly ? 'opacity-75 pointer-events-none select-none' : ''}`}>
                   <div className="flex items-center justify-between">
                     <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 uppercase tracking-wider">
                       <Calendar className="w-3.5 h-3.5 text-blue-600" />
@@ -1958,7 +2212,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 {renderRecurrenceAndRemindersSection()}
 
                 {/* Tags Selector & Add Tag */}
-                <div>
+                <div className={isSharedReadOnly ? 'opacity-75 pointer-events-none select-none' : ''}>
                   <div className="flex items-center justify-between mb-1.5">
                     <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 uppercase tracking-wider">
                       <Tag className="w-3.5 h-3.5 text-slate-500" />
@@ -2124,7 +2378,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
             {/* Footer Buttons */}
             <div className="pt-3 border-t border-slate-100 flex items-center justify-between">
-              {isEditing ? (
+              {isEditing && !isSharedTask ? (
                 <button
                   type="button"
                   onClick={handleDeleteTask}
