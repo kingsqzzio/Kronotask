@@ -480,7 +480,7 @@ export const AccountSyncSettingsTab: React.FC<AccountSyncSettingsTabProps> = ({
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-0.5 min-w-0">
               <div className="flex items-center gap-2">
-                <span className="w-2.5 h-2.5 rounded-full bg-teal-600 shrink-0" />
+                <Link2 className="w-4 h-4 text-teal-600 shrink-0" />
                 <h4 className="text-sm font-bold text-slate-900">
                   Calendarios .ics (Outlook, Teams o Archivo)
                 </h4>
@@ -678,7 +678,7 @@ export const AccountSyncSettingsTab: React.FC<AccountSyncSettingsTabProps> = ({
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-0.5 min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <span className="w-2.5 h-2.5 rounded-full bg-blue-600 shrink-0" />
+                <Calendar className="w-4 h-4 text-blue-600 shrink-0" />
                 <h4 className="text-sm font-bold text-slate-900">Google Calendar</h4>
                 {googleHasMemoryToken && (
                   <span className="text-[11px] font-semibold text-emerald-700">

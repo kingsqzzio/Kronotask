@@ -3022,7 +3022,7 @@ export default function App() {
     });
   };
 
-  // Base64 Import Board Action (supports multi-board merge/overwrite + single-board overwrite/merge/new)
+  // Backup Import Board Action (.ics / .chronotask — supports multi-board and single-board modes)
   const handleImportBoardAction = (action: ImportBoardAction) => {
     const mergeUniqueByIdOrName = <T extends { id: string; name: string }>(
       current: T[],
@@ -3106,7 +3106,7 @@ export default function App() {
 
       setConfirmModal({
         isOpen: true,
-        title: 'Respaldo Base64 Restaurado',
+        title: 'Respaldo Restaurado',
         message: `Se restauraron ${restoredBoards.length} tableros y ${restoredTasks.length} tareas en tu entorno.`,
         confirmText: 'Aceptar',
         isDestructive: false,
@@ -3345,7 +3345,7 @@ export default function App() {
       const newBoard: Board = {
         id: newBoardId,
         name: action.newBoardName?.trim() || `${action.board.name} (Importado)`,
-        description: action.board.description || 'Tablero importado vía Base64',
+        description: action.board.description || 'Tablero importado desde respaldo',
         color: action.board.color || '#4f46e5',
         createdAt: new Date().toISOString(),
       };
