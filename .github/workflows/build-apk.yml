@@ -35,6 +35,9 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Configurar caché de Gradle
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Configurar Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -70,7 +73,18 @@ jobs:
       - name: Compilar APK Firmado
         run: |
           cd android
-          ./gradlew assembleRelease -PversionCode=${{ env.VER_CODE }} -PversionName=${{ env.VER_NAME }} -PGITHUB_REPO=${{ github.repository }} -PreleaseKeyAlias=kronotask -PreleaseKeyPassword=kronotask -PreleaseStorePassword=kronotask --stacktrace
+          for attempt in 1 2 3; do
+            echo "Intento $attempt de compilación Gradle..."
+            if ./gradlew assembleRelease --no-daemon --max-workers=2 -PversionCode=${{ env.VER_CODE }} -PversionName=${{ env.VER_NAME }} -PGITHUB_REPO=${{ github.repository }} -PreleaseKeyAlias=kronotask -PreleaseKeyPassword=kronotask -PreleaseStorePassword=kronotask --stacktrace; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Gradle falló tras 3 intentos."
+              exit 1
+            fi
+            echo "Reintentando en 15s por posible error transitorio de red/repositorio..."
+            sleep 15
+          done
 
       - name: Renombrar y preparar APK
         run: |
