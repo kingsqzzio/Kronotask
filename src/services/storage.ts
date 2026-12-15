@@ -17,6 +17,7 @@ import {
   SharedBoardConfig,
   SharedBoardSubscription,
 } from '../types';
+import { deduplicateTaskList } from '../utils/taskDeduplication';
 
 const STORAGE_BG_TONE_KEY = 'kronotask_bg_tone_v1';
 
@@ -140,18 +141,8 @@ export function getInitialTasks(): TaskItem[] {
 }
 
 export function deduplicateStorageTasks(tasks: TaskItem[]): TaskItem[] {
-  const seen = new Set<string>();
-  const result: TaskItem[] = [];
-  tasks.forEach((t, idx) => {
-    if (!t) return;
-    let safeId = t.id || `task-${Date.now()}-${idx}`;
-    if (seen.has(safeId)) {
-      safeId = `${safeId}-dup-${idx}-${Math.random().toString(36).substring(2, 5)}`;
-    }
-    seen.add(safeId);
-    result.push({ ...t, id: safeId });
-  });
-  return result;
+  if (!Array.isArray(tasks) || tasks.length === 0) return [];
+  return deduplicateTaskList(tasks).cleanTasks;
 }
 
 export function loadTasks(): TaskItem[] {

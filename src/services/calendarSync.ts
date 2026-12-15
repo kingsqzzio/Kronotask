@@ -14,6 +14,12 @@ import {
 import { DetectedOriginBoard, parseIcsContent, parseIcsContentDetailed } from '../utils/icsParser';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { clearTaskNotificationCache } from './notifications';
+import {
+  deduplicateExternalEvents,
+  deduplicateTaskList,
+  getCoreExternalEventId,
+  getSemanticTaskFingerprint,
+} from '../utils/taskDeduplication';
 
 export interface ExternalCalendarEvent {
   source: ExternalCalendarSource;
@@ -364,7 +370,7 @@ export function parseLocalIcsFileToEvents(
   const windowStart = now - daysBehind * 24 * 60 * 60 * 1000;
   const windowEnd = now + daysAhead * 24 * 60 * 60 * 1000;
 
-  return parseIcsContentDetailed(icsContent, calendarName, windowStart, windowEnd).events.map((ev) => ({
+  const mapped = parseIcsContentDetailed(icsContent, calendarName, windowStart, windowEnd).events.map((ev) => ({
     source: 'ics' as const,
     externalEventId: `${feedId}::${ev.externalEventId}`,
     externalCalendarId: feedId,
@@ -381,6 +387,8 @@ export function parseLocalIcsFileToEvents(
     type: ev.type,
     tags: ev.tags,
   }));
+
+  return deduplicateExternalEvents(mapped);
 }
 
 export function applyCalendarImportWithMode(params: {
@@ -430,15 +438,16 @@ export function applyCalendarImportWithMode(params: {
   }));
 
   const upsert = upsertCalendarEventsIntoTasks(filteredBaseTasks, normalizedIncoming, targetBoardId);
+  const allRemovedIds = Array.from(new Set([...removedTaskIds, ...(upsert.removedTaskIds || [])]));
 
   return {
     nextTasks: upsert.nextTasks,
     createdCount: upsert.createdCount,
     updatedCount: upsert.updatedCount,
-    removedCount: removedTaskIds.length,
+    removedCount: allRemovedIds.length,
     unchangedCount: upsert.unchangedCount,
     changedTasks: upsert.changedTasks,
-    removedTaskIds,
+    removedTaskIds: allRemovedIds,
   };
 }
 
@@ -452,25 +461,71 @@ export function upsertCalendarEventsIntoTasks(
   updatedCount: number;
   unchangedCount: number;
   changedTasks: TaskItem[];
+  removedTaskIds: string[];
 } {
   const nowIso = new Date().toISOString();
-  const nextTasks = [...existingTasks];
-  const indexByKey = new Map<string, number>();
+  // Clean pre-existing duplicate tasks first
+  const { cleanTasks: baseTasks, removedTaskIds: baseRemovedIds } = deduplicateTaskList(existingTasks);
+  const nextTasks = [...baseTasks];
 
-  nextTasks.forEach((task, idx) => {
-    if (task.externalSource && task.externalEventId) {
-      indexByKey.set(`${task.externalSource}::${task.externalEventId}`, idx);
-    }
-  });
+  const buildIndexes = () => {
+    const exact = new Map<string, number>();
+    const core = new Map<string, number>();
+    const semantic = new Map<string, number>();
+
+    nextTasks.forEach((task, idx) => {
+      if (task.externalSource && task.externalEventId) {
+        exact.set(`${task.externalSource}::${task.externalEventId}`, idx);
+        const coreId = getCoreExternalEventId(task.externalEventId);
+        if (coreId) {
+          core.set(`${task.externalSource}::${coreId}`, idx);
+        }
+      }
+      semantic.set(getSemanticTaskFingerprint(task), idx);
+    });
+
+    return { exact, core, semantic };
+  };
+
+  let { exact: indexByExact, core: indexByCore, semantic: indexBySemantic } = buildIndexes();
 
   let createdCount = 0;
   let updatedCount = 0;
   let unchangedCount = 0;
   const changedTasks: TaskItem[] = [];
 
-  for (const ev of incomingEvents) {
-    const key = `${ev.source}::${ev.externalEventId}`;
-    const existingIdx = indexByKey.get(key);
+  const uniqueIncoming = deduplicateExternalEvents(incomingEvents);
+
+  for (const ev of uniqueIncoming) {
+    const exactKey = `${ev.source}::${ev.externalEventId}`;
+    const coreKey = `${ev.source}::${getCoreExternalEventId(ev.externalEventId)}`;
+    const syntheticTask: TaskItem = {
+      id: '',
+      boardId: ev.targetBoardId || fallbackBoardId,
+      title: ev.title,
+      description: ev.description,
+      status: 'todo',
+      startDate: ev.startDate,
+      endDate: ev.endDate,
+      priority: 'media',
+      type: 'evento',
+      tags: [],
+      attachments: [],
+      comments: [],
+      reminders: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const semanticKey = getSemanticTaskFingerprint(syntheticTask);
+
+    // Multi-tier lookup: Exact ID -> Core UID -> Semantic (board + title + start/end)
+    let existingIdx = indexByExact.get(exactKey);
+    if (existingIdx === undefined && getCoreExternalEventId(ev.externalEventId)) {
+      existingIdx = indexByCore.get(coreKey);
+    }
+    if (existingIdx === undefined) {
+      existingIdx = indexBySemantic.get(semanticKey);
+    }
 
     if (existingIdx !== undefined) {
       const current = nextTasks[existingIdx];
@@ -481,7 +536,8 @@ export function upsertCalendarEventsIntoTasks(
         current.startDate !== ev.startDate ||
         current.endDate !== ev.endDate ||
         (current.meetingUrl || '') !== (ev.meetingUrl || '') ||
-        (current.externalCalendarName || '') !== ev.externalCalendarName;
+        (current.externalCalendarName || '') !== ev.externalCalendarName ||
+        current.externalEventId !== ev.externalEventId;
 
       if (hasChanges) {
         const datesChanged = current.startDate !== ev.startDate || current.endDate !== ev.endDate;
@@ -495,9 +551,11 @@ export function upsertCalendarEventsIntoTasks(
           status: isLocallyCompleted ? 'done' : current.status,
           startDate: ev.startDate,
           endDate: ev.endDate,
-          meetingUrl: ev.meetingUrl,
-          externalCalendarId: ev.externalCalendarId,
-          externalCalendarName: ev.externalCalendarName,
+          meetingUrl: ev.meetingUrl || current.meetingUrl,
+          externalSource: ev.source,
+          externalEventId: ev.externalEventId,
+          externalCalendarId: ev.externalCalendarId || current.externalCalendarId,
+          externalCalendarName: ev.externalCalendarName || current.externalCalendarName,
           sharedLocalCompleted: isLocallyCompleted ? true : current.sharedLocalCompleted,
           lastSyncedAt: nowIso,
           updatedAt: isLocallyCompleted ? current.updatedAt : nowIso,
@@ -512,7 +570,7 @@ export function upsertCalendarEventsIntoTasks(
         unchangedCount++;
       }
     } else {
-      const safeSlug = ev.externalEventId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'evt';
+      const safeSlug = getCoreExternalEventId(ev.externalEventId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'evt';
       const newTask: TaskItem = {
         id: `task-cal-${ev.source}-${Date.now()}-${createdCount}-${safeSlug}`,
         boardId: ev.targetBoardId || fallbackBoardId,
@@ -543,24 +601,26 @@ export function upsertCalendarEventsIntoTasks(
         updatedAt: nowIso,
       };
       nextTasks.unshift(newTask);
-      // Re-index shifted entries or store at start; safer to rebuild or track properly:
-      indexByKey.clear();
-      nextTasks.forEach((t, i) => {
-        if (t.externalSource && t.externalEventId) {
-          indexByKey.set(`${t.externalSource}::${t.externalEventId}`, i);
-        }
-      });
+      const reindexed = buildIndexes();
+      indexByExact = reindexed.exact;
+      indexByCore = reindexed.core;
+      indexBySemantic = reindexed.semantic;
       changedTasks.push(newTask);
       createdCount++;
     }
   }
 
+  // Final deduplication pass to ensure absolute uniqueness
+  const { cleanTasks: finalTasks, removedTaskIds: finalRemovedIds } = deduplicateTaskList(nextTasks);
+  const removedTaskIds = Array.from(new Set([...baseRemovedIds, ...finalRemovedIds]));
+
   return {
-    nextTasks,
+    nextTasks: finalTasks,
     createdCount,
     updatedCount,
     unchangedCount,
     changedTasks,
+    removedTaskIds,
   };
 }
 
@@ -736,15 +796,16 @@ export async function runCalendarSyncAllEnabled(params: {
   });
 
   const upsert = upsertCalendarEventsIntoTasks(baseTasks, collectedEvents, fallbackBoardId);
+  const allRemovedIds = Array.from(new Set([...removedTaskIds, ...(upsert.removedTaskIds || [])]));
 
   return {
     createdCount: upsert.createdCount,
     updatedCount: upsert.updatedCount,
-    removedCount: removedTaskIds.length,
+    removedCount: allRemovedIds.length,
     unchangedCount: upsert.unchangedCount,
     nextTasks: upsert.nextTasks,
     changedTasks: upsert.changedTasks,
-    removedTaskIds,
+    removedTaskIds: allRemovedIds,
     providerMessages,
     errors,
     googleNeedsAuth,

@@ -69,6 +69,7 @@ import {
   upsertCalendarEventsIntoTasks,
 } from './services/calendarSync';
 import { parseIcsContentDetailed } from './utils/icsParser';
+import { deduplicateTaskList } from './utils/taskDeduplication';
 import {
   extractShareIdFromInput,
   filterTasksForSharedConfig,
@@ -183,18 +184,7 @@ import {
 
 export default function App() {
   const deduplicateInitialTasks = (rawList: TaskItem[]): TaskItem[] => {
-    const seen = new Set<string>();
-    const result: TaskItem[] = [];
-    rawList.forEach((t, idx) => {
-      if (!t) return;
-      let safeId = t.id || `task-${Date.now()}-${idx}`;
-      if (seen.has(safeId)) {
-        safeId = `${safeId}-dup-${idx}-${Math.random().toString(36).substring(2, 5)}`;
-      }
-      seen.add(safeId);
-      result.push({ ...t, id: safeId });
-    });
-    return result;
+    return deduplicateTaskList(rawList).cleanTasks;
   };
 
   // Persistence States
@@ -612,9 +602,10 @@ export default function App() {
                   next.unshift(incoming);
                 }
               });
-              tasksRef.current = next;
-              saveTasks(next);
-              return next;
+              const clean = deduplicateTasks(next);
+              tasksRef.current = clean;
+              saveTasks(clean);
+              return clean;
             });
           },
           (err) => {
@@ -1979,9 +1970,18 @@ export default function App() {
       events,
       targetBoardId || resolveTeamsBoardId(boardsRef.current)
     );
-    if (upsert.createdCount > 0 || upsert.updatedCount > 0) {
+    if (
+      upsert.createdCount > 0 ||
+      upsert.updatedCount > 0 ||
+      (upsert.removedTaskIds && upsert.removedTaskIds.length > 0)
+    ) {
       updateTasks(upsert.nextTasks);
       if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+        if (upsert.removedTaskIds && upsert.removedTaskIds.length > 0) {
+          upsert.removedTaskIds.forEach((id) =>
+            deleteSingleTaskFromCloud(currentUserRef.current!, id).catch(console.warn)
+          );
+        }
         upsert.changedTasks.forEach((t) => syncSingleTaskToCloud(currentUserRef.current!, t));
       }
     }
@@ -2211,6 +2211,21 @@ export default function App() {
     return cleanup;
   }, []);
 
+  // One-time startup sweep: prune and purge any historical duplicate tasks from local and cloud storage
+  useEffect(() => {
+    const { cleanTasks, removedTaskIds } = deduplicateTaskList(tasksRef.current);
+    if (removedTaskIds.length > 0) {
+      tasksRef.current = cleanTasks;
+      setTasks(cleanTasks);
+      saveTasks(cleanTasks);
+      if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+        removedTaskIds.forEach((id) => {
+          deleteSingleTaskFromCloud(currentUserRef.current!, id).catch(console.warn);
+        });
+      }
+    }
+  }, []);
+
   // Re-sync Android scheduled notifications whenever tasks, quadrant thresholds, schedule config, or task types change
   useEffect(() => {
     scheduleTaskOSNotifications(tasks, quadrantConfig, notificationSchedule, types);
@@ -2248,18 +2263,13 @@ export default function App() {
   }, [isNativeAndroid]);
 
   const deduplicateTasks = (taskList: TaskItem[]): TaskItem[] => {
-    const seen = new Set<string>();
-    const result: TaskItem[] = [];
-    taskList.forEach((t, idx) => {
-      if (!t) return;
-      let safeId = t.id || `task-${Date.now()}-${idx}`;
-      if (seen.has(safeId)) {
-        safeId = `${safeId}-dup-${idx}-${Math.random().toString(36).substring(2, 5)}`;
-      }
-      seen.add(safeId);
-      result.push({ ...t, id: safeId });
-    });
-    return result;
+    const { cleanTasks, removedTaskIds } = deduplicateTaskList(taskList);
+    if (removedTaskIds.length > 0 && currentUserRef.current && realtimeSyncEnabledRef.current) {
+      removedTaskIds.forEach((id) => {
+        deleteSingleTaskFromCloud(currentUserRef.current!, id).catch(console.warn);
+      });
+    }
+    return cleanTasks;
   };
 
   const updateTasks = (newTasks: TaskItem[]) => {
