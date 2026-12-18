@@ -677,15 +677,24 @@ public class AppUpdaterPlugin extends Plugin {
             return;
         }
 
-        String safeFileName = rawFileName == null ? "chronotask-export.ics" : rawFileName.trim();
-        safeFileName = safeFileName.replaceAll("[^a-zA-Z0-9._-]", "_");
-        if (safeFileName.isEmpty()) {
-            safeFileName = "chronotask-export.ics";
+        String cleanName = rawFileName == null ? "chronotask-export.ics" : rawFileName.trim();
+        cleanName = cleanName.replaceAll("[^a-zA-Z0-9._-]", "_");
+        if (cleanName.isEmpty()) {
+            cleanName = "chronotask-export.ics";
         }
+        final String finalFileName = cleanName;
 
-        String resolvedMime = (mimeType == null || mimeType.trim().isEmpty())
+        String cleanMime = (mimeType == null || mimeType.trim().isEmpty())
             ? "application/octet-stream"
             : mimeType.trim();
+        int semiIdx = cleanMime.indexOf(';');
+        if (semiIdx > 0) {
+            cleanMime = cleanMime.substring(0, semiIdx).trim();
+        }
+        if (cleanMime.isEmpty()) {
+            cleanMime = "application/octet-stream";
+        }
+        final String finalMimeType = cleanMime;
 
         new Thread(() -> {
             try {
@@ -697,7 +706,7 @@ public class AppUpdaterPlugin extends Plugin {
                 if (!exportCacheDir.exists()) {
                     exportCacheDir.mkdirs();
                 }
-                File cacheFile = new File(exportCacheDir, safeFileName);
+                File cacheFile = new File(exportCacheDir, finalFileName);
                 try (FileOutputStream fos = new FileOutputStream(cacheFile)) {
                     fos.write(bytes);
                     fos.flush();
@@ -707,14 +716,15 @@ public class AppUpdaterPlugin extends Plugin {
                 String savedLocation = "Descargas";
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    Uri itemUri = null;
                     try {
                         ContentValues values = new ContentValues();
-                        values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeFileName);
-                        values.put(MediaStore.MediaColumns.MIME_TYPE, resolvedMime);
+                        values.put(MediaStore.MediaColumns.DISPLAY_NAME, finalFileName);
+                        values.put(MediaStore.MediaColumns.MIME_TYPE, finalMimeType);
                         values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
                         values.put(MediaStore.MediaColumns.IS_PENDING, 1);
 
-                        Uri itemUri = context.getContentResolver().insert(
+                        itemUri = context.getContentResolver().insert(
                             MediaStore.Downloads.EXTERNAL_CONTENT_URI,
                             values
                         );
@@ -726,12 +736,21 @@ public class AppUpdaterPlugin extends Plugin {
                                     savedToPublicDownloads = true;
                                 }
                             }
-                            ContentValues doneValues = new ContentValues();
-                            doneValues.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                            context.getContentResolver().update(itemUri, doneValues, null, null);
+                            if (savedToPublicDownloads) {
+                                ContentValues doneValues = new ContentValues();
+                                doneValues.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                                context.getContentResolver().update(itemUri, doneValues, null, null);
+                            } else {
+                                context.getContentResolver().delete(itemUri, null, null);
+                            }
                         }
                     } catch (Exception mediaErr) {
                         savedToPublicDownloads = false;
+                        if (itemUri != null) {
+                            try {
+                                context.getContentResolver().delete(itemUri, null, null);
+                            } catch (Exception ignored) {}
+                        }
                     }
                 }
 
@@ -741,7 +760,7 @@ public class AppUpdaterPlugin extends Plugin {
                         if (!extDownloads.exists()) {
                             extDownloads.mkdirs();
                         }
-                        File fallbackFile = new File(extDownloads, safeFileName);
+                        File fallbackFile = new File(extDownloads, finalFileName);
                         try (FileOutputStream fos = new FileOutputStream(fallbackFile)) {
                             fos.write(bytes);
                             fos.flush();
@@ -757,19 +776,19 @@ public class AppUpdaterPlugin extends Plugin {
                         cacheFile
                     );
                     Intent shareIntent = new Intent(Intent.ACTION_SEND);
-                    shareIntent.setType(resolvedMime);
+                    shareIntent.setType(finalMimeType);
                     shareIntent.putExtra(Intent.EXTRA_STREAM, shareUri);
-                    shareIntent.putExtra(Intent.EXTRA_SUBJECT, safeFileName);
+                    shareIntent.putExtra(Intent.EXTRA_SUBJECT, finalFileName);
                     shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
 
-                    Intent chooser = Intent.createChooser(shareIntent, "Exportar " + safeFileName);
+                    Intent chooser = Intent.createChooser(shareIntent, "Exportar " + finalFileName);
                     chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     context.startActivity(chooser);
                 }
 
                 JSObject res = new JSObject();
                 res.put("success", true);
-                res.put("fileName", safeFileName);
+                res.put("fileName", finalFileName);
                 res.put("savedToDownloads", savedToPublicDownloads);
                 res.put("location", savedLocation);
                 call.resolve(res);
