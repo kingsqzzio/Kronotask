@@ -1,11 +1,13 @@
 package com.chronotask.app;
 
 import android.app.DownloadManager;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.JSObject;
@@ -21,6 +23,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -660,5 +663,119 @@ public class AppUpdaterPlugin extends Plugin {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
         context.startActivity(intent);
+    }
+
+    @PluginMethod
+    public void saveExportFile(PluginCall call) {
+        String content = call.getString("content");
+        String rawFileName = call.getString("fileName", "chronotask-export.ics");
+        String mimeType = call.getString("mimeType", "application/octet-stream");
+        boolean openShare = Boolean.TRUE.equals(call.getBoolean("share", false));
+
+        if (content == null || content.isEmpty()) {
+            call.reject("El contenido a exportar está vacío.");
+            return;
+        }
+
+        String safeFileName = rawFileName == null ? "chronotask-export.ics" : rawFileName.trim();
+        safeFileName = safeFileName.replaceAll("[^a-zA-Z0-9._-]", "_");
+        if (safeFileName.isEmpty()) {
+            safeFileName = "chronotask-export.ics";
+        }
+
+        String resolvedMime = (mimeType == null || mimeType.trim().isEmpty())
+            ? "application/octet-stream"
+            : mimeType.trim();
+
+        new Thread(() -> {
+            try {
+                Context context = getContext();
+                byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+
+                // Always prepare cache copy for FileProvider sharing/opening
+                File exportCacheDir = new File(context.getCacheDir(), "exports");
+                if (!exportCacheDir.exists()) {
+                    exportCacheDir.mkdirs();
+                }
+                File cacheFile = new File(exportCacheDir, safeFileName);
+                try (FileOutputStream fos = new FileOutputStream(cacheFile)) {
+                    fos.write(bytes);
+                    fos.flush();
+                }
+
+                boolean savedToPublicDownloads = false;
+                String savedLocation = "Descargas";
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    try {
+                        ContentValues values = new ContentValues();
+                        values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeFileName);
+                        values.put(MediaStore.MediaColumns.MIME_TYPE, resolvedMime);
+                        values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+                        Uri itemUri = context.getContentResolver().insert(
+                            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                            values
+                        );
+                        if (itemUri != null) {
+                            try (OutputStream os = context.getContentResolver().openOutputStream(itemUri)) {
+                                if (os != null) {
+                                    os.write(bytes);
+                                    os.flush();
+                                    savedToPublicDownloads = true;
+                                }
+                            }
+                            ContentValues doneValues = new ContentValues();
+                            doneValues.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                            context.getContentResolver().update(itemUri, doneValues, null, null);
+                        }
+                    } catch (Exception mediaErr) {
+                        savedToPublicDownloads = false;
+                    }
+                }
+
+                if (!savedToPublicDownloads) {
+                    File extDownloads = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                    if (extDownloads != null) {
+                        if (!extDownloads.exists()) {
+                            extDownloads.mkdirs();
+                        }
+                        File fallbackFile = new File(extDownloads, safeFileName);
+                        try (FileOutputStream fos = new FileOutputStream(fallbackFile)) {
+                            fos.write(bytes);
+                            fos.flush();
+                        }
+                        savedLocation = fallbackFile.getAbsolutePath();
+                    }
+                }
+
+                if (openShare || !savedToPublicDownloads) {
+                    Uri shareUri = FileProvider.getUriForFile(
+                        context,
+                        context.getPackageName() + ".fileprovider",
+                        cacheFile
+                    );
+                    Intent shareIntent = new Intent(Intent.ACTION_SEND);
+                    shareIntent.setType(resolvedMime);
+                    shareIntent.putExtra(Intent.EXTRA_STREAM, shareUri);
+                    shareIntent.putExtra(Intent.EXTRA_SUBJECT, safeFileName);
+                    shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+                    Intent chooser = Intent.createChooser(shareIntent, "Exportar " + safeFileName);
+                    chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    context.startActivity(chooser);
+                }
+
+                JSObject res = new JSObject();
+                res.put("success", true);
+                res.put("fileName", safeFileName);
+                res.put("savedToDownloads", savedToPublicDownloads);
+                res.put("location", savedLocation);
+                call.resolve(res);
+            } catch (Exception e) {
+                call.reject("No se pudo exportar el archivo: " + e.getMessage());
+            }
+        }).start();
     }
 }

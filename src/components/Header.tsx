@@ -421,7 +421,7 @@ export const Header: React.FC<HeaderProps> = ({
                     <div>
                       <p className="text-xs font-bold text-slate-800">Ajustes del Sistema</p>
                       <p className="text-[10px] text-slate-400">
-                        Tableros, Semáforo, Biometría, Tipos, Prioridades
+                        Tableros, Semáforo, Planificación, Tipos, Prioridades
                       </p>
                     </div>
                   </div>

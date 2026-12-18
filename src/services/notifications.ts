@@ -952,7 +952,7 @@ export function buildQuadrantSummaries(
             quadrant: 1,
             tasks: q1Tasks,
             taskIds: q1Tasks.map((t) => t.id),
-            title: `🔥 Q1 Urgente · ${q1Tasks.length} tarea${q1Tasks.length === 1 ? '' : 's'}`,
+            title: `🔥 Q1 Vencidas/En proceso · ${q1Tasks.length} tarea${q1Tasks.length === 1 ? '' : 's'}`,
             shortBody: `${q1Tasks[0].title} (${firstDue})${
               q1Tasks.length > 1 ? ` +${q1Tasks.length - 1} más` : ''
             }`,
@@ -966,14 +966,14 @@ export function buildQuadrantSummaries(
     q2Tasks.length > 0
       ? (() => {
           const lines = q2Tasks.map(
-            (t) => `• ${formatDueCompact(t.endDate, referenceMs)} · ${t.title}`
+            (t) => `• ${formatDueCompact(t.startDate, referenceMs)} (Inicio) · ${t.title}`
           );
-          const firstDue = formatDueCompact(q2Tasks[0].endDate, referenceMs);
+          const firstDue = formatDueCompact(q2Tasks[0].startDate, referenceMs);
           return {
             quadrant: 2,
             tasks: q2Tasks,
             taskIds: q2Tasks.map((t) => t.id),
-            title: `⚡ Q2 Esta Semana · ${q2Tasks.length} tarea${q2Tasks.length === 1 ? '' : 's'}`,
+            title: `⚡ Q2 Inician pronto · ${q2Tasks.length} tarea${q2Tasks.length === 1 ? '' : 's'}`,
             shortBody: `${q2Tasks[0].title} (${firstDue})${
               q2Tasks.length > 1 ? ` +${q2Tasks.length - 1} más` : ''
             }`,
@@ -1066,9 +1066,9 @@ export function buildQuadrantBriefing(
     q1Tasks.length > 0 && q2Tasks.length > 0
       ? `📋 Q1 (${q1Tasks.length}) y Q2 (${q2Tasks.length}) · Resumen`
       : q1Tasks.length > 0
-      ? `🔥 Q1 Urgente: ${q1Tasks.length} tarea(s)`
+      ? `🔥 Q1 Vencidas/En proceso: ${q1Tasks.length} tarea(s)`
       : q2Tasks.length > 0
-      ? `⚡ Q2 Esta Semana: ${q2Tasks.length} tarea(s)`
+      ? `⚡ Q2 Inician próximamente: ${q2Tasks.length} tarea(s)`
       : '✅ Sin tareas en Q1 ni Q2';
 
   const summaryText = `${q1Tasks.length} en Q1 · ${q2Tasks.length} en Q2`;
@@ -1082,17 +1082,17 @@ export function buildQuadrantBriefing(
       const overdueTag = !isNaN(endMs) && referenceMs >= endMs ? 'VENCIDA · ' : '';
       return `• [${overdueTag}${dueStr}] ${t.title}`;
     });
-    sections.push(`🔥 Q1 — Atender ahora (${q1Tasks.length}):\n${q1Lines.join('\n')}`);
+    sections.push(`🔥 Q1 — Vencidas y en proceso (${q1Tasks.length}):\n${q1Lines.join('\n')}`);
   }
 
   if (q2Tasks.length > 0) {
     const maxCompactQ2 = 8;
     const visibleQ2 = q2Tasks.slice(0, maxCompactQ2);
-    const q2Lines = visibleQ2.map((t) => `• ${formatDueCompact(t.endDate, referenceMs)} · ${t.title}`);
+    const q2Lines = visibleQ2.map((t) => `• Inicia ${formatDueCompact(t.startDate, referenceMs)} · ${t.title}`);
     if (q2Tasks.length > maxCompactQ2) {
       q2Lines.push(`• ... y ${q2Tasks.length - maxCompactQ2} más en Q2`);
     }
-    sections.push(`⚡ Q2 — Esta semana (${q2Tasks.length}):\n${q2Lines.join('\n')}`);
+    sections.push(`⚡ Q2 — Inician próximamente (${q2Tasks.length}):\n${q2Lines.join('\n')}`);
   }
 
   const largeBody =

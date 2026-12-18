@@ -5,7 +5,6 @@ import {
   CustomTag,
   CustomTypeDefinition,
   LightThemeConfig,
-  BiometricRecord,
   UserProfile,
   TaskItem,
   ImportBoardAction,
@@ -27,16 +26,9 @@ import { DEFAULT_TONE_SPEC, formatToneLabel } from '../services/notifications';
 import { LIGHT_THEMES } from '../services/storage';
 import { CustomDateTimePicker } from './CustomDateTimePicker';
 import {
-  registerBiometricCredential,
-  verifyBiometricCredential,
-  clearBiometrics,
-  setVaultLocked,
-  isBiometricsAvailable,
-} from '../services/biometrics';
-import {
   exportBoardToIcs,
   exportBoardToChronoTaskFile,
-  triggerChronoTaskDownload,
+  triggerCtskDownload,
   parseBoardFromFileContent,
   BoardExportPackage,
 } from '../utils/boardTransfer';
@@ -53,9 +45,6 @@ import {
   Palette,
   Trash2,
   Check,
-  Fingerprint,
-  ShieldCheck,
-  Lock,
   CheckCircle2,
   AlertCircle,
   Share2,
@@ -65,7 +54,8 @@ import {
   FileCode2,
   Calendar,
   ChevronDown,
-  ChevronUp,
+  ChevronLeft,
+  ChevronRight,
   Pencil,
   CloudUpload,
   RotateCcw,
@@ -76,6 +66,7 @@ import {
   Bell,
   BellOff,
   Star,
+  Search,
 } from 'lucide-react';
 
 export type SettingsTabId =
@@ -86,8 +77,7 @@ export type SettingsTabId =
   | 'types'
   | 'priorities'
   | 'tags'
-  | 'theme'
-  | 'security';
+  | 'theme';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -118,8 +108,6 @@ interface SettingsModalProps {
   onThemeChange: (theme: LightThemeConfig) => void;
   currentUser: UserProfile | null;
   isKingsHubDelegated?: boolean;
-  biometricRecord: BiometricRecord;
-  onBiometricStatusChange: () => void;
   allTasks: TaskItem[];
   onImportBoard: (action: ImportBoardAction) => void;
   onUploadCloudBackup?: () => Promise<boolean>;
@@ -148,6 +136,7 @@ interface SettingsModalProps {
   onToggleShareSubscription?: (shareId: string, enabled: boolean) => void;
   onRemoveShareSubscription?: (shareId: string) => void;
   initialTab?: SettingsTabId;
+  initialMobileView?: 'menu' | 'detail';
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -173,8 +162,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onThemeChange,
   currentUser,
   isKingsHubDelegated = false,
-  biometricRecord,
-  onBiometricStatusChange,
   allTasks,
   onImportBoard,
   onUploadCloudBackup,
@@ -203,17 +190,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onToggleShareSubscription,
   onRemoveShareSubscription,
   initialTab,
+  initialMobileView = 'menu',
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab || 'boards');
-  const [isMobileNavExpanded, setIsMobileNavExpanded] = useState(false);
+  const [mobileView, setMobileView] = useState<'menu' | 'detail'>(initialMobileView || 'menu');
+  const [settingsSearch, setSettingsSearch] = useState('');
   const [expandedTypeNotifId, setExpandedTypeNotifId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (isOpen && initialTab) {
+    if (!isOpen) return;
+    if (initialTab) {
       setActiveTab(initialTab);
-      setIsMobileNavExpanded(false);
     }
-  }, [isOpen, initialTab]);
+    setMobileView(initialMobileView || 'menu');
+    setExportFeedback(null);
+  }, [isOpen, initialTab, initialMobileView]);
 
   // Cloud Backups Confirmation States
   const [backupToRestoreConfirm, setBackupToRestoreConfirm] = useState<CloudBackupSnapshot | null>(null);
@@ -242,25 +233,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [newTagName, setNewTagName] = useState('');
   const [newTagColor, setNewTagColor] = useState('#3b82f6');
 
-  // Biometrics states
-  const [bioAvailable, setBioAvailable] = useState<boolean | null>(null);
-  const [bioLoading, setBioLoading] = useState(false);
-  const [bioMsg, setBioMsg] = useState<{ text: string; isError: boolean } | null>(null);
-
-  useEffect(() => {
-    if (!isOpen || activeTab !== 'security') return;
-    isBiometricsAvailable()
-      .then((ok) => setBioAvailable(ok))
-      .catch(() => setBioAvailable(false));
-  }, [isOpen, activeTab]);
-
-  // Transfer (Export / Import / Cloud) states — ONLY .ics and .chronotask (no Base64)
+  // Transfer (Export / Import / Cloud) states — ONLY .ics and .ctsk (no Base64)
   const [transferMode, setTransferMode] = useState<'export' | 'import' | 'cloud'>('export');
   const [selectedExportBoardId, setSelectedExportBoardId] = useState<string>('all');
   const [isExportBoardPickerOpen, setIsExportBoardPickerOpen] = useState(false);
   const [previewExportText, setPreviewExportText] = useState('');
   const [previewExportLabel, setPreviewExportLabel] = useState('');
   const [copiedPreview, setCopiedPreview] = useState(false);
+  const [exportFeedback, setExportFeedback] = useState<{
+    message: string;
+    isError?: boolean;
+    format: 'ics' | 'ctsk';
+  } | null>(null);
 
   // Import states
   const [importRawInput, setImportRawInput] = useState('');
@@ -338,45 +322,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setNewTagName('');
   };
 
-  const handleEnrollBio = async () => {
-    setBioLoading(true);
-    setBioMsg(null);
-    try {
-      await registerBiometricCredential(currentUser?.displayName || 'Usuario ChronoTask');
-      setBioMsg({ text: 'Huella / Face ID registrada correctamente.', isError: false });
-      onBiometricStatusChange();
-    } catch (err: any) {
-      setBioMsg({ text: err.message || 'Error al registrar biometría.', isError: true });
-    } finally {
-      setBioLoading(false);
-    }
-  };
-
-  const handleTestBio = async () => {
-    setBioLoading(true);
-    setBioMsg(null);
-    try {
-      await verifyBiometricCredential();
-      setBioMsg({ text: 'Identidad biométrica validada correctamente.', isError: false });
-    } catch (err: any) {
-      setBioMsg({ text: err.message || 'Error en la verificación.', isError: true });
-    } finally {
-      setBioLoading(false);
-    }
-  };
-
-  const handleLockNow = () => {
-    setVaultLocked(true);
-    onBiometricStatusChange();
-    onClose();
-  };
-
-  const handleRemoveBio = () => {
-    clearBiometrics();
-    setBioMsg({ text: 'Biometría eliminada de este equipo.', isError: false });
-    onBiometricStatusChange();
-  };
-
   const buildIcsExportContent = (): string => {
     if (selectedExportBoardId === 'all') {
       return exportBoardToIcs(
@@ -446,23 +391,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     return `chronotask-${slug || 'tablero'}-${new Date().toISOString().slice(0, 10)}`;
   };
 
-  const handleDownloadIcs = () => {
+  const handleDownloadIcs = async (share = false) => {
     const ics = buildIcsExportContent();
     if (!ics) return;
-    triggerIcsDownload(ics, `${getExportSlug()}.ics`);
+    setExportFeedback(null);
+    try {
+      const result = await triggerIcsDownload(ics, `${getExportSlug()}.ics`, { share });
+      if (result.success) {
+        setExportFeedback({
+          format: 'ics',
+          message:
+            result.method === 'android-downloads'
+              ? `Guardado en Descargas: ${result.fileName}`
+              : result.method === 'android-share' || result.method === 'web-share'
+              ? `Archivo listo para compartir: ${result.fileName}`
+              : `Descarga iniciada: ${result.fileName}`,
+        });
+      }
+    } catch (err: any) {
+      setExportFeedback({
+        format: 'ics',
+        isError: true,
+        message: err?.message || 'No se pudo exportar el archivo .ics.',
+      });
+    }
   };
 
-  const handleDownloadChronoTask = () => {
+  const handleDownloadCtsk = async (share = false) => {
     const json = buildChronoTaskExportContent();
     if (!json) return;
-    triggerChronoTaskDownload(json, `${getExportSlug()}.chronotask`);
+    setExportFeedback(null);
+    try {
+      const result = await triggerCtskDownload(json, `${getExportSlug()}.ctsk`, { share });
+      if (result.success) {
+        setExportFeedback({
+          format: 'ctsk',
+          message:
+            result.method === 'android-downloads'
+              ? `Guardado en Descargas: ${result.fileName}`
+              : result.method === 'android-share' || result.method === 'web-share'
+              ? `Archivo listo para compartir: ${result.fileName}`
+              : `Descarga iniciada: ${result.fileName}`,
+        });
+      }
+    } catch (err: any) {
+      setExportFeedback({
+        format: 'ctsk',
+        isError: true,
+        message: err?.message || 'No se pudo exportar el archivo .ctsk.',
+      });
+    }
   };
 
-  const handlePreviewExport = (format: 'ics' | 'chronotask') => {
+  const handlePreviewExport = (format: 'ics' | 'ctsk') => {
     const content = format === 'ics' ? buildIcsExportContent() : buildChronoTaskExportContent();
     if (!content) return;
     setPreviewExportText(content);
-    setPreviewExportLabel(format === 'ics' ? 'Vista previa .ics' : 'Vista previa .chronotask');
+    setPreviewExportLabel(format === 'ics' ? 'Vista previa .ics' : 'Vista previa .ctsk');
     setCopiedPreview(false);
   };
 
@@ -502,7 +487,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         setImportNewBoardName(`${targetName} (Importado)`);
       }
     } catch (e: any) {
-      setImportError(e.message || 'Archivo .ics o .chronotask no válido.');
+      setImportError(e.message || 'Archivo .ics o .ctsk no válido.');
       setParsedPackage(null);
     }
   };
@@ -604,6 +589,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     description: string;
     icon: React.FC<{ className?: string }>;
     accentClass: string;
+    iconBgClass: string;
     statusText?: string;
   };
 
@@ -615,6 +601,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       description: 'Crear, renombrar y definir qué tableros alimentan el Master',
       icon: FolderKanban,
       accentClass: 'text-blue-600',
+      iconBgClass: 'bg-blue-500/12 text-blue-600',
       statusText: `${boards.length}`,
     },
     {
@@ -624,6 +611,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       description: 'Horizonte temporal activo y arrastre automático de pendientes',
       icon: CalendarRange,
       accentClass: 'text-sky-600',
+      iconBgClass: 'bg-sky-500/12 text-sky-600',
       statusText: planningPeriod?.enabled ? 'Activo' : undefined,
     },
     {
@@ -633,6 +621,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       description: 'Categorías de tareas, tono predeterminado y avisos por tipo',
       icon: Layers,
       accentClass: 'text-cyan-600',
+      iconBgClass: 'bg-cyan-500/12 text-cyan-600',
       statusText: `${types.length}`,
     },
     {
@@ -642,6 +631,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       description: 'Niveles de criticidad e indicadores visuales',
       icon: Flame,
       accentClass: 'text-rose-600',
+      iconBgClass: 'bg-rose-500/12 text-rose-600',
       statusText: `${priorities.length}`,
     },
     {
@@ -651,15 +641,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       description: 'Etiquetas de clasificación rápida para tableros y filtros',
       icon: Tag,
       accentClass: 'text-teal-600',
+      iconBgClass: 'bg-teal-500/12 text-teal-600',
       statusText: `${tags.length}`,
     },
     {
       id: 'transfer',
       group: 'sync',
       label: 'Respaldo y Exportación',
-      description: 'Exportar o restaurar en formato .ics estándar, .chronotask o en la nube',
+      description: 'Exportar o restaurar en formato .ics estándar, .ctsk o en la nube',
       icon: Download,
       accentClass: 'text-indigo-600',
+      iconBgClass: 'bg-indigo-500/12 text-indigo-600',
     },
     {
       id: 'accounts',
@@ -667,7 +659,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       label: 'Cuentas y Enlaces',
       description: 'Tableros compartidos en vivo, feeds .ics y Google Calendar',
       icon: RefreshCw,
-      accentClass: 'text-indigo-600',
+      accentClass: 'text-emerald-600',
+      iconBgClass: 'bg-emerald-500/12 text-emerald-600',
       statusText:
         calendarSyncSettings?.masterEnabled ||
         sharedSubscriptions.some((s) => s.enabled) ||
@@ -682,15 +675,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       description: 'Tono de fondo anti-reflejo y densidad visual de la interfaz',
       icon: Palette,
       accentClass: 'text-violet-600',
-    },
-    {
-      id: 'security',
-      group: 'system',
-      label: 'Seguridad y Biometría',
-      description: 'Bloqueo biométrico con huella o Face ID para proteger tu bóveda local',
-      icon: ShieldCheck,
-      accentClass: 'text-emerald-600',
-      statusText: biometricRecord.registered ? 'Activo' : undefined,
+      iconBgClass: 'bg-violet-500/12 text-violet-600',
     },
   ];
 
@@ -702,10 +687,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const currentSection = SECTIONS.find((s) => s.id === activeTab) || SECTIONS[0];
   const ActiveIcon = currentSection.icon;
+  const searchQuery = settingsSearch.trim().toLowerCase();
+  const filteredNavSections = searchQuery
+    ? SECTIONS.filter(
+        (s) =>
+          s.label.toLowerCase().includes(searchQuery) ||
+          s.description.toLowerCase().includes(searchQuery)
+      )
+    : SECTIONS;
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 md:p-6 bg-slate-900/45 backdrop-blur-xs">
-      <div className="bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl max-w-4xl w-full border border-slate-200 overflow-hidden flex flex-col md:flex-row h-[92vh] sm:h-[min(86vh,760px)] animate-in fade-in zoom-in-95 duration-150">
+      <div className="bg-[#f4f5f7] md:bg-white rounded-t-[28px] sm:rounded-2xl shadow-2xl max-w-4xl w-full border border-slate-200 overflow-hidden flex flex-col md:flex-row h-[92vh] sm:h-[min(86vh,760px)] animate-in fade-in zoom-in-95 duration-150">
         {/* Desktop Left Navigation Rail */}
         <aside className="hidden md:flex md:flex-col w-64 shrink-0 border-r border-slate-200 bg-slate-50/80">
           <div className="px-5 py-4 border-b border-slate-200/80 flex items-center gap-2.5">
@@ -718,149 +711,239 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          {/* Quick Search in Settings */}
+          <div className="px-3 pt-3 pb-1">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={settingsSearch}
+                onChange={(e) => setSettingsSearch(e.target.value)}
+                placeholder="Buscar ajuste..."
+                className="w-full pl-8 pr-7 py-1.5 text-xs bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-1 focus:ring-blue-500 placeholder:text-slate-400 transition-all shadow-2xs"
+              />
+              {settingsSearch && (
+                <button
+                  type="button"
+                  onClick={() => setSettingsSearch('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer text-xs"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+          </div>
+
           <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-4" aria-label="Secciones de ajustes">
-            {NAV_GROUPS.map((grp) => {
-              const items = SECTIONS.filter((s) => s.group === grp.id);
-              return (
-                <div key={grp.id} className="space-y-1">
-                  <div className="px-2.5 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                    {grp.title}
-                  </div>
-                  {items.map((sec) => {
-                    const Icon = sec.icon;
-                    const isSelected = activeTab === sec.id;
-                    return (
-                      <button
-                        key={sec.id}
-                        type="button"
-                        onClick={() => setActiveTab(sec.id)}
-                        className={`w-full min-h-[40px] px-2.5 py-2 rounded-xl text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
-                          isSelected
-                            ? 'bg-white text-slate-900 shadow-2xs ring-1 ring-slate-200 font-bold'
-                            : 'text-slate-600 hover:bg-slate-200/50 hover:text-slate-900 font-medium'
-                        }`}
-                      >
-                        <span className="flex items-center gap-2.5 min-w-0">
-                          <Icon
-                            className={`w-4 h-4 shrink-0 ${
-                              isSelected ? sec.accentClass : 'text-slate-400'
-                            }`}
-                          />
-                          <span className="text-xs truncate">{sec.label}</span>
-                        </span>
-                        {sec.statusText && (
-                          <span
-                            className={`text-[11px] tabular-nums shrink-0 ${
-                              sec.statusText === 'Activo'
-                                ? 'text-emerald-700 font-semibold'
-                                : 'text-slate-400 font-medium'
-                            }`}
-                          >
-                            {sec.statusText}
+            {filteredNavSections.length === 0 ? (
+              <div className="p-4 text-center text-xs text-slate-400">
+                No se encontraron secciones para "{settingsSearch}"
+              </div>
+            ) : (
+              NAV_GROUPS.map((grp) => {
+                const items = filteredNavSections.filter((s) => s.group === grp.id);
+                if (items.length === 0) return null;
+                return (
+                  <div key={grp.id} className="space-y-1">
+                    <div className="px-2.5 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      {grp.title}
+                    </div>
+                    {items.map((sec) => {
+                      const Icon = sec.icon;
+                      const isSelected = activeTab === sec.id;
+                      return (
+                        <button
+                          key={sec.id}
+                          type="button"
+                          onClick={() => setActiveTab(sec.id)}
+                          className={`w-full min-h-[40px] px-2.5 py-2 rounded-xl text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-white text-slate-900 shadow-2xs ring-1 ring-slate-200 font-bold'
+                              : 'text-slate-600 hover:bg-slate-200/50 hover:text-slate-900 font-medium'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <Icon
+                              className={`w-4 h-4 shrink-0 ${
+                                isSelected ? sec.accentClass : 'text-slate-400'
+                              }`}
+                            />
+                            <span className="text-xs truncate">{sec.label}</span>
                           </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              );
-            })}
+                          {sec.statusText && (
+                            <span
+                              className={`text-[11px] tabular-nums shrink-0 ${
+                                sec.statusText === 'Activo'
+                                  ? 'text-emerald-700 font-semibold'
+                                  : 'text-slate-400 font-medium'
+                              }`}
+                            >
+                              {sec.statusText}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })
+            )}
           </nav>
         </aside>
 
-        {/* Mobile Header & Inline Section Switcher */}
-        <div className="md:hidden shrink-0 border-b border-slate-200 bg-slate-50/90">
-          <div className="flex items-center justify-between px-4 py-3 bg-white border-b border-slate-100">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center shrink-0">
-                <Settings className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <h2 className="text-sm font-bold text-slate-900 truncate">Ajustes Generales</h2>
-                <p className="text-[11px] text-slate-500 truncate">{currentSection.label}</p>
-              </div>
+        {/* Mobile One UI Main Menu (Level 1) */}
+        <div
+          className={`${
+            mobileView === 'menu' ? 'flex' : 'hidden'
+          } md:hidden flex-col flex-1 min-h-0 overflow-hidden bg-[#f4f5f7]`}
+        >
+          {/* One UI Expressive Title Header */}
+          <div className="px-5 pt-5 pb-3 flex items-start justify-between gap-3 shrink-0">
+            <div className="min-w-0">
+              <h2 className="text-2xl font-bold tracking-tight text-slate-900 leading-tight">
+                Ajustes Generales
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Selecciona una categoría para configurar
+              </p>
             </div>
             <button
               type="button"
               onClick={onClose}
               aria-label="Cerrar ajustes"
-              className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-500 hover:text-slate-800 rounded-xl hover:bg-slate-100 cursor-pointer"
+              className="min-h-[44px] min-w-[44px] -mt-1 -mr-1.5 flex items-center justify-center text-slate-500 hover:text-slate-900 bg-white/80 hover:bg-white rounded-full shadow-2xs cursor-pointer shrink-0 transition-colors"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
 
-          <div className="px-4 py-2.5">
-            <button
-              type="button"
-              onClick={() => setIsMobileNavExpanded((prev) => !prev)}
-              aria-expanded={isMobileNavExpanded}
-              className="w-full min-h-[44px] px-3 py-2 bg-white border border-slate-200 rounded-xl flex items-center justify-between gap-2 text-left cursor-pointer"
-            >
-              <span className="flex items-center gap-2.5 min-w-0">
-                <ActiveIcon className={`w-4 h-4 shrink-0 ${currentSection.accentClass}`} />
-                <span className="text-xs font-bold text-slate-900 truncate">
-                  {currentSection.label}
-                </span>
-              </span>
-              <span className="flex items-center gap-1 text-[11px] font-semibold text-blue-600 shrink-0 whitespace-nowrap">
-                <span>{isMobileNavExpanded ? 'Ocultar' : 'Cambiar'}</span>
-                {isMobileNavExpanded ? (
-                  <ChevronUp className="w-4 h-4" />
-                ) : (
-                  <ChevronDown className="w-4 h-4" />
-                )}
-              </span>
-            </button>
+          {/* One UI Pill Search */}
+          <div className="px-4 pb-3 shrink-0">
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={settingsSearch}
+                onChange={(e) => setSettingsSearch(e.target.value)}
+                placeholder="Buscar ajuste..."
+                className="w-full min-h-[44px] pl-10 pr-10 py-2 text-sm bg-white border border-slate-200/80 rounded-full focus:outline-none focus:ring-2 focus:ring-blue-500/30 placeholder:text-slate-400 shadow-2xs transition-all"
+              />
+              {settingsSearch && (
+                <button
+                  type="button"
+                  onClick={() => setSettingsSearch('')}
+                  aria-label="Limpiar búsqueda"
+                  className="min-h-[36px] min-w-[36px] flex items-center justify-center absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 rounded-full cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
 
-            {isMobileNavExpanded && (
-              <div className="mt-2 grid grid-cols-1 gap-1 max-h-64 overflow-y-auto pb-1">
-                {SECTIONS.map((sec) => {
-                  const Icon = sec.icon;
-                  const isSelected = activeTab === sec.id;
-                  return (
-                    <button
-                      key={sec.id}
-                      type="button"
-                      onClick={() => {
-                        setActiveTab(sec.id);
-                        setIsMobileNavExpanded(false);
-                      }}
-                      className={`min-h-[44px] px-3 py-2 rounded-xl flex items-center justify-between gap-2 text-left cursor-pointer border transition-colors ${
-                        isSelected
-                          ? 'bg-white border-blue-500 text-slate-900 font-bold'
-                          : 'bg-white/70 border-slate-200/80 text-slate-700 font-medium hover:bg-white'
-                      }`}
-                    >
-                      <span className="flex items-center gap-2.5 min-w-0">
-                        <Icon
-                          className={`w-4 h-4 shrink-0 ${
-                            isSelected ? sec.accentClass : 'text-slate-400'
-                          }`}
-                        />
-                        <span className="text-xs truncate">{sec.label}</span>
-                      </span>
-                      {sec.statusText && (
-                        <span
-                          className={`text-[11px] tabular-nums shrink-0 ${
-                            sec.statusText === 'Activo'
-                              ? 'text-emerald-700 font-semibold'
-                              : 'text-slate-400'
-                          }`}
-                        >
-                          {sec.statusText}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
+          {/* Grouped White Cards */}
+          <div className="flex-1 overflow-y-auto px-4 pb-7 space-y-5">
+            {filteredNavSections.length === 0 ? (
+              <div className="p-8 bg-white rounded-[24px] text-center text-sm text-slate-500 shadow-2xs">
+                No se encontraron ajustes para "{settingsSearch}"
               </div>
+            ) : (
+              NAV_GROUPS.map((grp) => {
+                const items = filteredNavSections.filter((s) => s.group === grp.id);
+                if (items.length === 0) return null;
+                return (
+                  <section key={grp.id} className="space-y-1.5">
+                    <h3 className="px-3 text-[13px] font-semibold text-slate-500">
+                      {grp.title}
+                    </h3>
+                    <div className="bg-white rounded-[24px] divide-y divide-slate-100 border border-slate-200/50 shadow-2xs overflow-hidden">
+                      {items.map((sec) => {
+                        const Icon = sec.icon;
+                        return (
+                          <button
+                            key={sec.id}
+                            type="button"
+                            onClick={() => {
+                              setActiveTab(sec.id);
+                              setMobileView('detail');
+                            }}
+                            className="w-full min-h-[64px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-50/80 active:bg-slate-100 transition-colors cursor-pointer"
+                          >
+                            <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                              <div
+                                className={`w-10 h-10 rounded-[14px] flex items-center justify-center shrink-0 ${sec.iconBgClass}`}
+                              >
+                                <Icon className="w-5 h-5" />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="text-[15px] font-semibold text-slate-900 leading-snug truncate">
+                                  {sec.label}
+                                </div>
+                                <div className="text-xs text-slate-500 truncate mt-0.5">
+                                  {sec.description}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0 ml-1">
+                              {sec.statusText && (
+                                <span
+                                  className={`text-xs font-semibold tabular-nums ${
+                                    sec.statusText === 'Activo'
+                                      ? 'text-emerald-600'
+                                      : 'text-slate-400'
+                                  }`}
+                                >
+                                  {sec.statusText}
+                                </span>
+                              )}
+                              <ChevronRight className="w-4 h-4 text-slate-400" />
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+                );
+              })
             )}
           </div>
         </div>
 
-        {/* Main Content Column */}
-        <div className="flex-1 flex flex-col min-w-0 bg-white overflow-hidden">
+        {/* Main Content Column (Desktop Detail + Mobile One UI Level 2 Detail) */}
+        <div
+          className={`${
+            mobileView === 'detail' ? 'flex' : 'hidden md:flex'
+          } flex-1 flex-col min-w-0 bg-white overflow-hidden`}
+        >
+          {/* Mobile Detail Header with Back to Menu */}
+          <div className="md:hidden flex items-center justify-between gap-2 px-2.5 py-2.5 border-b border-slate-200/80 bg-white shrink-0">
+            <button
+              type="button"
+              onClick={() => setMobileView('menu')}
+              className="min-h-[44px] px-2.5 rounded-full flex items-center gap-0.5 text-blue-600 hover:bg-blue-50 active:bg-blue-100 font-semibold text-sm cursor-pointer shrink-0 transition-colors"
+            >
+              <ChevronLeft className="w-5 h-5 -ml-1" />
+              <span>Ajustes</span>
+            </button>
+
+            <div className="flex items-center gap-2 min-w-0 flex-1 justify-center px-1">
+              <ActiveIcon className={`w-4 h-4 shrink-0 ${currentSection.accentClass}`} />
+              <h3 className="text-sm font-bold text-slate-900 truncate">
+                {currentSection.label}
+              </h3>
+            </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Cerrar ajustes"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-full cursor-pointer shrink-0 transition-colors"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
           {/* Desktop Section Header */}
           <div className="hidden md:flex items-center justify-between gap-4 px-6 py-4 border-b border-slate-200/80 shrink-0">
             <div className="flex items-center gap-3 min-w-0">
@@ -1120,7 +1203,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
-            {/* TAB: TRANSFER (RESPALDO .ICS, .CHRONOTASK Y NUBE) */}
+            {/* TAB: TRANSFER (RESPALDO .ICS, .CTSK Y NUBE) */}
             {activeTab === 'transfer' && (
               <div className="space-y-5">
                 {/* Sub-navigation: Exportar / Importar / Nube */}
@@ -1163,7 +1246,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
 
-                {/* SUBVIEW: EXPORT (.ics or .chronotask ONLY) */}
+                {/* SUBVIEW: EXPORT (.ics or .ctsk ONLY) */}
                 {transferMode === 'export' && (() => {
                   const scopedTasks =
                     selectedExportBoardId === 'all'
@@ -1203,7 +1286,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </button>
                       </div>
 
-                      {/* Two Format Cards: .ics and .chronotask */}
+                      {/* Two Format Cards: .ics and .ctsk */}
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         {/* Format 1: .ics Standard */}
                         <div className="p-4 rounded-2xl border border-slate-200 bg-white flex flex-col justify-between gap-4">
@@ -1229,7 +1312,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={handleDownloadIcs}
+                              onClick={() => handleDownloadIcs(false)}
                               className="flex-1 min-h-[42px] px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
                             >
                               <Download className="w-3.5 h-3.5" />
@@ -1245,7 +1328,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </div>
                         </div>
 
-                        {/* Format 2: Custom .chronotask */}
+                        {/* Format 2: Custom .ctsk */}
                         <div className="p-4 rounded-2xl border border-slate-200 bg-white flex flex-col justify-between gap-4">
                           <div className="space-y-2">
                             <div className="flex items-center gap-2.5">
@@ -1254,7 +1337,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               </div>
                               <div>
                                 <h4 className="text-xs font-bold text-slate-900">
-                                  Formato personalizado (.chronotask)
+                                  Formato personalizado (.ctsk)
                                 </h4>
                                 <p className="text-[11px] text-slate-500">
                                   Paquete completo nativo sin pérdidas
@@ -1262,22 +1345,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               </div>
                             </div>
                             <p className="text-[11px] text-slate-600 leading-relaxed">
-                              Guarda el respaldo integral en archivo <code className="font-mono">.chronotask</code> con tableros, tareas, prioridades, etiquetas, tonos y tema visual.
+                              Guarda el respaldo integral en archivo <code className="font-mono">.ctsk</code> con tableros, tareas, prioridades, etiquetas, tonos y tema visual.
                             </p>
                           </div>
 
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={handleDownloadChronoTask}
+                              onClick={() => handleDownloadCtsk(false)}
                               className="flex-1 min-h-[42px] px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
                             >
                               <Download className="w-3.5 h-3.5" />
-                              <span>Descargar .chronotask</span>
+                              <span>Descargar .ctsk</span>
                             </button>
                             <button
                               type="button"
-                              onClick={() => handlePreviewExport('chronotask')}
+                              onClick={() => handlePreviewExport('ctsk')}
                               className="min-h-[42px] px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors"
                             >
                               Ver
@@ -1285,6 +1368,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </div>
                         </div>
                       </div>
+
+                      {exportFeedback && (
+                        <div
+                          className={`p-3 rounded-2xl border text-xs font-semibold flex flex-wrap items-center justify-between gap-2 ${
+                            exportFeedback.isError
+                              ? 'bg-rose-50 border-rose-200 text-rose-800'
+                              : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            {exportFeedback.isError ? (
+                              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                            ) : (
+                              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                            )}
+                            <span className="truncate">{exportFeedback.message}</span>
+                          </div>
+                          {!exportFeedback.isError && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                exportFeedback.format === 'ics'
+                                  ? handleDownloadIcs(true)
+                                  : handleDownloadCtsk(true)
+                              }
+                              className="min-h-[34px] px-3 py-1 bg-white hover:bg-emerald-100 border border-emerald-300 text-emerald-800 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+                            >
+                              <Share2 className="w-3.5 h-3.5" />
+                              <span>Compartir / Abrir</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
 
                       {/* Optional Preview Drawer */}
                       {previewExportText && (
@@ -1353,7 +1469,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   );
                 })()}
 
-                {/* SUBVIEW: IMPORT (.ics or .chronotask ONLY) */}
+                {/* SUBVIEW: IMPORT (.ics or .ctsk ONLY) */}
                 {transferMode === 'import' && (
                   <div className="space-y-4">
                     {importSuccessMsg && (
@@ -1371,22 +1487,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <div className="space-y-1">
                         <div className="text-xs font-bold text-slate-900">
                           Selecciona un archivo <code className="font-mono">.ics</code> o{' '}
-                          <code className="font-mono">.chronotask</code>
+                          <code className="font-mono">.ctsk</code>
                         </div>
                         <p className="text-[11px] text-slate-500">
                           {importedFileName
                             ? `Archivo cargado: ${importedFileName}`
-                            : 'Admite respaldos completos de ChronoTask o calendarios externos estándar'}
+                            : 'Admite respaldos completos de ChronoTask (.ctsk) o calendarios externos estándar'}
                         </p>
                       </div>
 
                       <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                         <label className="min-h-[42px] px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap transition-colors">
                           <Upload className="w-3.5 h-3.5" />
-                          <span>Elegir archivo (.ics / .chronotask)</span>
+                          <span>Elegir archivo (.ics / .ctsk)</span>
                           <input
                             type="file"
-                            accept=".ics,.chronotask,.kronotask,.json,text/calendar,application/json"
+                            accept=".ics,.ctsk,.chronotask,.kronotask,.json,text/calendar,application/json"
                             onChange={handleFileUpload}
                             className="hidden"
                           />
@@ -1405,7 +1521,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {showManualPaste && (
                       <div className="p-3.5 rounded-2xl border border-slate-200 bg-white space-y-2.5">
                         <label className="text-xs font-bold text-slate-800 block">
-                          Pega el contenido <code className="font-mono">.ics</code> (BEGIN:VCALENDAR...) o JSON <code className="font-mono">.chronotask</code>
+                          Pega el contenido <code className="font-mono">.ics</code> (BEGIN:VCALENDAR...) o JSON <code className="font-mono">.ctsk</code>
                         </label>
                         <textarea
                           rows={4}
@@ -1907,258 +2023,332 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
 
             {/* TAB: PLANNING PERIOD */}
-            {activeTab === 'planning' && (
-              <div className="space-y-4">
-                <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <h4 className="text-xs font-bold text-slate-900">
-                      Activar filtro de período de planificación
-                    </h4>
-                    <p className="text-[11px] text-slate-500 mt-0.5">
-                      Enfoca el tablero en las fechas del plan actual y arrastra pendientes de períodos previos.
-                    </p>
-                  </div>
+            {activeTab === 'planning' && (() => {
+              const currentPlan = planningPeriod || {
+                enabled: false,
+                startDate: '',
+                endDate: '',
+                name: '',
+              };
 
-                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
-                    <input
-                      type="checkbox"
-                      checked={planningPeriod.enabled}
-                      onChange={(e) => {
-                        if (!onPlanningPeriodChange) return;
-                        const willEnable = e.target.checked;
-                        let start = planningPeriod.startDate;
-                        let end = planningPeriod.endDate;
-                        if (willEnable && (!start || !end)) {
-                          const now = new Date();
-                          const startD = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
-                          const endD = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
-                          start = startD.toISOString();
-                          end = endD.toISOString();
-                        }
-                        onPlanningPeriodChange({
-                          ...planningPeriod,
-                          enabled: willEnable,
-                          startDate: start,
-                          endDate: end,
-                        });
-                      }}
-                      className="sr-only peer"
-                    />
-                    <div className="w-11 h-6 bg-slate-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-sky-600" />
-                  </label>
-                </div>
-
-                <div className="p-4 rounded-2xl border border-slate-200 bg-white space-y-4">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                      Nombre del plan o sprint (opcional)
-                    </label>
-                    <input
-                      type="text"
-                      value={planningPeriod.name || ''}
-                      placeholder="Ej. Sprint Noviembre / Metas Q4"
-                      onChange={(e) => {
-                        onPlanningPeriodChange?.({
-                          ...planningPeriod,
-                          name: e.target.value,
-                        });
-                      }}
-                      className="w-full min-h-[42px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:ring-2 focus:ring-sky-500 focus:bg-white outline-none"
-                    />
-                  </div>
-
-                  <div>
-                    <span className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-2">
-                      Rangos rápidos
-                    </span>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!onPlanningPeriodChange) return;
-                          const now = new Date();
-                          const day = now.getDay();
-                          const diffToMonday = (day === 0 ? -6 : 1) - day;
-                          const monday = new Date(now);
-                          monday.setDate(now.getDate() + diffToMonday);
-                          monday.setHours(0, 0, 0, 0);
-                          const sunday = new Date(monday);
-                          sunday.setDate(monday.getDate() + 6);
-                          sunday.setHours(23, 59, 59, 999);
-                          onPlanningPeriodChange({
-                            ...planningPeriod,
-                            enabled: true,
-                            startDate: monday.toISOString(),
-                            endDate: sunday.toISOString(),
-                            name: planningPeriod.name || 'Esta Semana',
-                          });
-                        }}
-                        className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-sky-50 hover:border-sky-300 hover:text-sky-700 text-slate-700 font-semibold cursor-pointer text-[11px]"
-                      >
-                        Esta Semana
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!onPlanningPeriodChange) return;
-                          const now = new Date();
-                          now.setHours(0, 0, 0, 0);
-                          const end = new Date(now);
-                          end.setDate(now.getDate() + 14);
-                          end.setHours(23, 59, 59, 999);
-                          onPlanningPeriodChange({
-                            ...planningPeriod,
-                            enabled: true,
-                            startDate: now.toISOString(),
-                            endDate: end.toISOString(),
-                            name: planningPeriod.name || 'Próximos 15 Días',
-                          });
-                        }}
-                        className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-sky-50 hover:border-sky-300 hover:text-sky-700 text-slate-700 font-semibold cursor-pointer text-[11px]"
-                      >
-                        Próximos 15 Días
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!onPlanningPeriodChange) return;
-                          const now = new Date();
-                          const start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
-                          const end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
-                          onPlanningPeriodChange({
-                            ...planningPeriod,
-                            enabled: true,
-                            startDate: start.toISOString(),
-                            endDate: end.toISOString(),
-                            name: planningPeriod.name || 'Este Mes',
-                          });
-                        }}
-                        className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-sky-50 hover:border-sky-300 hover:text-sky-700 text-slate-700 font-semibold cursor-pointer text-[11px]"
-                      >
-                        Este Mes
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!onPlanningPeriodChange) return;
-                          const now = new Date();
-                          const start = new Date(now.getFullYear(), now.getMonth() + 1, 1, 0, 0, 0);
-                          const end = new Date(now.getFullYear(), now.getMonth() + 2, 0, 23, 59, 59);
-                          onPlanningPeriodChange({
-                            ...planningPeriod,
-                            enabled: true,
-                            startDate: start.toISOString(),
-                            endDate: end.toISOString(),
-                            name: planningPeriod.name || 'Próximo Mes',
-                          });
-                        }}
-                        className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-sky-50 hover:border-sky-300 hover:text-sky-700 text-slate-700 font-semibold cursor-pointer text-[11px]"
-                      >
-                        Próximo Mes
-                      </button>
+              return (
+                <div className="space-y-4">
+                  {/* Status Banner */}
+                  <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <h4 className="text-xs font-bold text-slate-900">
+                          Activar filtro de período de planificación
+                        </h4>
+                        {currentPlan.enabled && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-100 text-sky-800 border border-sky-200">
+                            Filtro Activo
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        Enfoca el tablero en las fechas del plan actual y arrastra automáticamente pendientes de períodos previos.
+                      </p>
                     </div>
-                  </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 mb-1">
-                        Inicio del plan
-                      </label>
-                      <CustomDateTimePicker
-                        value={planningPeriod.startDate || new Date().toISOString()}
-                        onChange={(newStart) => {
+                    <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(currentPlan.enabled)}
+                        onChange={(e) => {
                           if (!onPlanningPeriodChange) return;
-                          let end = planningPeriod.endDate;
-                          const startMs = new Date(newStart).getTime();
-                          const endMs = end ? new Date(end).getTime() : 0;
-                          if (!end || endMs <= startMs) {
-                            end = new Date(startMs + 14 * 24 * 60 * 60 * 1000).toISOString();
+                          const willEnable = e.target.checked;
+                          let start = currentPlan.startDate;
+                          let end = currentPlan.endDate;
+                          if (willEnable && (!start || !end)) {
+                            const now = new Date();
+                            const startD = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
+                            const endD = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
+                            start = startD.toISOString();
+                            end = endD.toISOString();
                           }
                           onPlanningPeriodChange({
-                            ...planningPeriod,
-                            startDate: newStart,
+                            ...currentPlan,
+                            enabled: willEnable,
+                            startDate: start,
                             endDate: end,
                           });
                         }}
+                        className="sr-only peer"
                       />
-                    </div>
+                      <div className="w-11 h-6 bg-slate-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-sky-600" />
+                    </label>
+                  </div>
+
+                  {/* Configuration Form */}
+                  <div className="p-4 rounded-2xl border border-slate-200 bg-white space-y-4">
                     <div>
-                      <label className="block text-xs font-bold text-slate-700 mb-1">
-                        Fin del plan
-                      </label>
-                      <CustomDateTimePicker
-                        value={
-                          planningPeriod.endDate ||
-                          new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString()
-                        }
-                        minDate={planningPeriod.startDate}
-                        onChange={(newEnd) => {
+                      <div className="flex items-center justify-between mb-1.5">
+                        <label className="block text-xs font-bold text-slate-700">
+                          Nombre del plan o sprint
+                        </label>
+                        {currentPlan.name && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onPlanningPeriodChange?.({
+                                ...currentPlan,
+                                name: '',
+                              });
+                            }}
+                            className="text-[11px] text-slate-400 hover:text-slate-600 cursor-pointer"
+                          >
+                            Limpiar nombre
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="text"
+                        value={currentPlan.name || ''}
+                        placeholder="Ej. Sprint Noviembre / Metas Q4"
+                        onChange={(e) => {
                           onPlanningPeriodChange?.({
-                            ...planningPeriod,
-                            endDate: newEnd,
+                            ...currentPlan,
+                            name: e.target.value,
                           });
                         }}
+                        className="w-full min-h-[42px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:ring-2 focus:ring-sky-500 focus:bg-white outline-none transition-all"
                       />
                     </div>
-                  </div>
-                </div>
 
-                {planningPeriod.startDate && planningPeriod.endDate && (() => {
-                  const startMs = new Date(planningPeriod.startDate).getTime();
-                  const endMs = new Date(planningPeriod.endDate).getTime();
-                  let inPeriod = 0;
-                  let carriedOver = 0;
-                  let archivedDone = 0;
-
-                  allTasks.forEach((t) => {
-                    const tStart = new Date(t.startDate).getTime();
-                    if (tStart >= startMs && tStart <= endMs) {
-                      inPeriod++;
-                    } else if (tStart < startMs) {
-                      if (t.status !== 'done') carriedOver++;
-                      else archivedDone++;
-                    }
-                  });
-
-                  const totalInCurrentPlan = inPeriod + carriedOver;
-
-                  return (
-                    <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-3">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-bold text-slate-900">Balance del período</span>
-                        <span
-                          className={`font-semibold ${
-                            planningPeriod.enabled ? 'text-sky-700' : 'text-slate-500'
+                    <div>
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                          Rangos rápidos predefinidos
+                        </span>
+                        {currentPlan.enabled && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onPlanningPeriodChange?.({
+                                ...currentPlan,
+                                enabled: false,
+                              });
+                            }}
+                            className="text-[11px] text-amber-700 hover:text-amber-800 font-semibold cursor-pointer"
+                          >
+                            Pausar filtro
+                          </button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!onPlanningPeriodChange) return;
+                            const now = new Date();
+                            const day = now.getDay();
+                            const diffToMonday = (day === 0 ? -6 : 1) - day;
+                            const monday = new Date(now);
+                            monday.setDate(now.getDate() + diffToMonday);
+                            monday.setHours(0, 0, 0, 0);
+                            const sunday = new Date(monday);
+                            sunday.setDate(monday.getDate() + 6);
+                            sunday.setHours(23, 59, 59, 999);
+                            onPlanningPeriodChange({
+                              enabled: true,
+                              startDate: monday.toISOString(),
+                              endDate: sunday.toISOString(),
+                              name: 'Esta Semana',
+                            });
+                          }}
+                          className={`min-h-[38px] px-2.5 py-1.5 rounded-xl border font-semibold cursor-pointer text-[11px] transition-all ${
+                            currentPlan.name === 'Esta Semana'
+                              ? 'bg-sky-50 border-sky-400 text-sky-800 ring-2 ring-sky-200'
+                              : 'border-slate-200 bg-slate-50 hover:bg-sky-50 hover:border-sky-300 hover:text-sky-700 text-slate-700'
                           }`}
                         >
-                          {planningPeriod.enabled ? 'Filtro activo' : 'Filtro pausado'}
-                        </span>
-                      </div>
-
-                      <div className="grid grid-cols-3 gap-2.5 text-center tabular-nums">
-                        <div className="p-3 bg-white rounded-xl border border-slate-200">
-                          <div className="text-lg font-black text-sky-700">{totalInCurrentPlan}</div>
-                          <div className="text-[10px] font-bold text-slate-700 uppercase">En plan</div>
-                          <div className="text-[10px] text-slate-400">
-                            {inPeriod} nuevas · {carriedOver} arr.
-                          </div>
-                        </div>
-                        <div className="p-3 bg-white rounded-xl border border-slate-200">
-                          <div className="text-lg font-black text-amber-700">{carriedOver}</div>
-                          <div className="text-[10px] font-bold text-slate-700 uppercase">Arrastradas</div>
-                          <div className="text-[10px] text-slate-400">Sin completar</div>
-                        </div>
-                        <div className="p-3 bg-white rounded-xl border border-slate-200">
-                          <div className="text-lg font-black text-slate-600">{archivedDone}</div>
-                          <div className="text-[10px] font-bold text-slate-700 uppercase">Archivadas</div>
-                          <div className="text-[10px] text-slate-400">Completadas</div>
-                        </div>
+                          Esta Semana
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!onPlanningPeriodChange) return;
+                            const now = new Date();
+                            now.setHours(0, 0, 0, 0);
+                            const end = new Date(now);
+                            end.setDate(now.getDate() + 14);
+                            end.setHours(23, 59, 59, 999);
+                            onPlanningPeriodChange({
+                              enabled: true,
+                              startDate: now.toISOString(),
+                              endDate: end.toISOString(),
+                              name: 'Próximos 15 Días',
+                            });
+                          }}
+                          className={`min-h-[38px] px-2.5 py-1.5 rounded-xl border font-semibold cursor-pointer text-[11px] transition-all ${
+                            currentPlan.name === 'Próximos 15 Días'
+                              ? 'bg-sky-50 border-sky-400 text-sky-800 ring-2 ring-sky-200'
+                              : 'border-slate-200 bg-slate-50 hover:bg-sky-50 hover:border-sky-300 hover:text-sky-700 text-slate-700'
+                          }`}
+                        >
+                          Próximos 15 Días
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!onPlanningPeriodChange) return;
+                            const now = new Date();
+                            const start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
+                            const end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
+                            onPlanningPeriodChange({
+                              enabled: true,
+                              startDate: start.toISOString(),
+                              endDate: end.toISOString(),
+                              name: 'Este Mes',
+                            });
+                          }}
+                          className={`min-h-[38px] px-2.5 py-1.5 rounded-xl border font-semibold cursor-pointer text-[11px] transition-all ${
+                            currentPlan.name === 'Este Mes'
+                              ? 'bg-sky-50 border-sky-400 text-sky-800 ring-2 ring-sky-200'
+                              : 'border-slate-200 bg-slate-50 hover:bg-sky-50 hover:border-sky-300 hover:text-sky-700 text-slate-700'
+                          }`}
+                        >
+                          Este Mes
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!onPlanningPeriodChange) return;
+                            const now = new Date();
+                            const start = new Date(now.getFullYear(), now.getMonth() + 1, 1, 0, 0, 0);
+                            const end = new Date(now.getFullYear(), now.getMonth() + 2, 0, 23, 59, 59);
+                            onPlanningPeriodChange({
+                              enabled: true,
+                              startDate: start.toISOString(),
+                              endDate: end.toISOString(),
+                              name: 'Próximo Mes',
+                            });
+                          }}
+                          className={`min-h-[38px] px-2.5 py-1.5 rounded-xl border font-semibold cursor-pointer text-[11px] transition-all ${
+                            currentPlan.name === 'Próximo Mes'
+                              ? 'bg-sky-50 border-sky-400 text-sky-800 ring-2 ring-sky-200'
+                              : 'border-slate-200 bg-slate-50 hover:bg-sky-50 hover:border-sky-300 hover:text-sky-700 text-slate-700'
+                          }`}
+                        >
+                          Próximo Mes
+                        </button>
                       </div>
                     </div>
-                  );
-                })()}
-              </div>
-            )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">
+                          Inicio del plan
+                        </label>
+                        <CustomDateTimePicker
+                          value={currentPlan.startDate || new Date().toISOString()}
+                          onChange={(newStart) => {
+                            if (!onPlanningPeriodChange) return;
+                            let end = currentPlan.endDate;
+                            const startMs = new Date(newStart).getTime();
+                            const endMs = end ? new Date(end).getTime() : 0;
+                            if (!end || endMs <= startMs) {
+                              end = new Date(startMs + 14 * 24 * 60 * 60 * 1000).toISOString();
+                            }
+                            onPlanningPeriodChange({
+                              ...currentPlan,
+                              startDate: newStart,
+                              endDate: end,
+                            });
+                          }}
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">
+                          Fin del plan
+                        </label>
+                        <CustomDateTimePicker
+                          value={
+                            currentPlan.endDate ||
+                            new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString()
+                          }
+                          minDate={currentPlan.startDate}
+                          onChange={(newEnd) => {
+                            onPlanningPeriodChange?.({
+                              ...currentPlan,
+                              endDate: newEnd,
+                            });
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {currentPlan.startDate && currentPlan.endDate && (() => {
+                    const startMs = new Date(currentPlan.startDate).getTime();
+                    const endMs = new Date(currentPlan.endDate).getTime();
+                    let inPeriod = 0;
+                    let carriedOver = 0;
+                    let archivedDone = 0;
+
+                    allTasks.forEach((t) => {
+                      const tStart = new Date(t.startDate).getTime();
+                      const tEnd = new Date(t.endDate).getTime();
+                      const tComp = t.completedAt ? new Date(t.completedAt).getTime() : null;
+
+                      // En el período por fecha fin, completado o solape
+                      if (
+                        (tComp && tComp >= startMs && tComp <= endMs) ||
+                        (tEnd >= startMs && tEnd <= endMs) ||
+                        (tStart >= startMs && tStart <= endMs) ||
+                        (tStart <= endMs && tEnd >= startMs)
+                      ) {
+                        inPeriod++;
+                      } else if (t.status !== 'done' && (tStart < startMs || tEnd < startMs)) {
+                        carriedOver++;
+                      } else {
+                        archivedDone++;
+                      }
+                    });
+
+                    const totalInCurrentPlan = inPeriod + carriedOver;
+
+                    return (
+                      <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-3">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-bold text-slate-900">
+                            Balance del período actual
+                          </span>
+                          <span
+                            className={`font-semibold ${
+                              currentPlan.enabled ? 'text-sky-700' : 'text-slate-500'
+                            }`}
+                          >
+                            {currentPlan.enabled ? 'Filtro activo' : 'Filtro pausado'}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2.5 text-center tabular-nums">
+                          <div className="p-3 bg-white rounded-xl border border-slate-200 shadow-2xs">
+                            <div className="text-lg font-black text-sky-700">{totalInCurrentPlan}</div>
+                            <div className="text-[10px] font-bold text-slate-700 uppercase">En plan</div>
+                            <div className="text-[10px] text-slate-400">
+                              {inPeriod} activas · {carriedOver} arrastradas
+                            </div>
+                          </div>
+                          <div className="p-3 bg-white rounded-xl border border-slate-200 shadow-2xs">
+                            <div className="text-lg font-black text-amber-700">{carriedOver}</div>
+                            <div className="text-[10px] font-bold text-slate-700 uppercase">Arrastradas</div>
+                            <div className="text-[10px] text-slate-400">Pendientes previas</div>
+                          </div>
+                          <div className="p-3 bg-white rounded-xl border border-slate-200 shadow-2xs">
+                            <div className="text-lg font-black text-slate-600">{archivedDone}</div>
+                            <div className="text-[10px] font-bold text-slate-700 uppercase">Archivadas</div>
+                            <div className="text-[10px] text-slate-400">Fuera de foco</div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+              );
+            })()}
 
             {/* TAB: TYPES & PER-TYPE NOTIFICATIONS */}
             {activeTab === 'types' && (
@@ -2662,103 +2852,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </button>
                       );
                     })}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* TAB: SECURITY & BIOMETRICS */}
-            {activeTab === 'security' && (
-              <div className="space-y-4">
-                <div className="p-4 rounded-2xl border border-slate-200 bg-white space-y-3">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-start gap-3 min-w-0">
-                      <div
-                        className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                          biometricRecord.registered
-                            ? 'bg-emerald-50 text-emerald-600'
-                            : 'bg-slate-100 text-slate-500'
-                        }`}
-                      >
-                        <Fingerprint className="w-5 h-5" />
-                      </div>
-                      <div className="min-w-0">
-                        <h4 className="text-xs font-bold text-slate-900">
-                          {biometricRecord.registered
-                            ? 'Protección biométrica activa'
-                            : 'Bóveda sin bloqueo biométrico'}
-                        </h4>
-                        <p className="text-[11px] text-slate-500 mt-0.5">
-                          {biometricRecord.registered
-                            ? 'Tu tablero requiere huella digital, Face ID o PIN del dispositivo al abrirse en modo móvil.'
-                            : 'Registra tu huella o Face ID para bloquear el acceso local a tus tareas.'}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-
-                  {bioAvailable === false && (
-                    <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 font-medium">
-                      Este navegador o equipo no reporta biometría hardware disponible; puedes intentar registrar de todas formas si tu sistema usa llave de acceso.
-                    </div>
-                  )}
-
-                  {bioMsg && (
-                    <div
-                      className={`p-2.5 rounded-xl text-xs font-semibold flex items-center gap-2 ${
-                        bioMsg.isError
-                          ? 'bg-rose-50 text-rose-800 border border-rose-200'
-                          : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                      }`}
-                    >
-                      {bioMsg.isError ? (
-                        <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-                      ) : (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                      )}
-                      <span>{bioMsg.text}</span>
-                    </div>
-                  )}
-
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    {!biometricRecord.registered ? (
-                      <button
-                        type="button"
-                        disabled={bioLoading}
-                        onClick={handleEnrollBio}
-                        className="min-h-[42px] px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center gap-2 cursor-pointer"
-                      >
-                        <Fingerprint className="w-4 h-4" />
-                        <span>{bioLoading ? 'Registrando...' : 'Activar huella / Face ID'}</span>
-                      </button>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          disabled={bioLoading}
-                          onClick={handleTestBio}
-                          className="min-h-[42px] px-3.5 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <ShieldCheck className="w-4 h-4" />
-                          <span>{bioLoading ? 'Verificando...' : 'Probar verificación'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleLockNow}
-                          className="min-h-[42px] px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <Lock className="w-3.5 h-3.5" />
-                          <span>Bloquear ahora</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleRemoveBio}
-                          className="min-h-[42px] px-3.5 py-2 text-rose-600 hover:bg-rose-50 rounded-xl text-xs font-semibold cursor-pointer"
-                        >
-                          Desactivar biometría
-                        </button>
-                      </>
-                    )}
                   </div>
                 </div>
               </div>

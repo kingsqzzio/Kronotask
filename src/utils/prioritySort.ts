@@ -121,38 +121,39 @@ export function getQuadrantForTask(
 
   // Started status is strictly determined by start date vs now (no artificial states)
   const isStarted = !isNaN(startMs) && nowMs >= startMs;
+  const isOverdue = !isNaN(endMs) && nowMs >= endMs;
 
-  const msInQ7 = (config.q7DaysPostSunday || 15) * 24 * 60 * 60 * 1000;
-  const msInQ8 = (config.q8DaysPostSunday || 30) * 24 * 60 * 60 * 1000;
+  // 1. Q1: Exclusivo para actividades vencidas y en proceso (aquellas cuya fecha/hora de inicio ya hayan pasado)
+  if (isOverdue || isStarted) {
+    return 1;
+  }
 
-  const daysUntilEnd = (endMs - nowMs) / (1000 * 60 * 60 * 24);
-  const isOverdue = nowMs >= endMs;
+  // 2. Tareas pendientes que aún NO han iniciado (startMs > nowMs):
+  // Q2: Tareas que inician en menos de config.q1Days (umbral configurable de inicio inminente, ej. < 3d o < 1d)
+  const q2HorizonMs = (config.q1Days || 3) * 24 * 60 * 60 * 1000;
+  const q2End = nowMs + q2HorizonMs;
 
-  const q2End = config.q2UseNextSunday
+  // Q3: Tareas que inician desde el fin de Q2 hasta el final de la semana (o días fijos configurados)
+  const q3End = config.q2UseNextSunday
     ? nextSundayEnd
     : nowMs + (config.q2CustomDays || 7) * 24 * 60 * 60 * 1000;
 
-  const q3End = config.q2UseNextSunday
+  // Q4: Siguiente horizonte de inicio (ej. +15d post domingo o días fijos)
+  const q4End = config.q2UseNextSunday
     ? nextSundayEnd + (config.q3DaysPostSunday || 15) * 24 * 60 * 60 * 1000
     : nowMs + (config.q3DaysPostSunday || 15) * 24 * 60 * 60 * 1000;
 
-  const q4End = config.q2UseNextSunday
+  // Q5: Horizonte de mediano plazo (ej. +30d)
+  const q5End = config.q2UseNextSunday
     ? nextSundayEnd + (config.q4DaysPostSunday || 30) * 24 * 60 * 60 * 1000
     : nowMs + (config.q4DaysPostSunday || 30) * 24 * 60 * 60 * 1000;
 
-  // 1. Evaluamos criterios de fecha de entrega (Q1 a Q4)
-  if (isOverdue || daysUntilEnd < (config.q1Days || 4)) return 1;
-  if (endMs <= q2End) return 2;
-  if (endMs <= q3End) return 3;
-  if (endMs <= q4End) return 4;
+  // Q6 a Q9: Planificación intermedia y a largo plazo
+  const msInQ7 = (config.q7DaysPostSunday || 15) * 24 * 60 * 60 * 1000;
+  const msInQ8 = (config.q8DaysPostSunday || 30) * 24 * 60 * 60 * 1000;
 
-  // 2. Si la entrega es a más largo plazo que Q4:
-  // Si ya inició o está en progreso -> Q5 (Ejecución a Largo Plazo)
-  if (isStarted) return 5;
-
-  // Si no ha iniciado, clasificamos por fecha de inicio (Planificación: Q6 a Q9)
   const q6End = config.q6UseNextSunday
-    ? nextSundayEnd
+    ? nextSundayEnd + (config.q6CustomDays || 7) * 24 * 60 * 60 * 1000
     : nowMs + (config.q6CustomDays || 7) * 24 * 60 * 60 * 1000;
 
   const q7End = config.q6UseNextSunday
@@ -163,9 +164,15 @@ export function getQuadrantForTask(
     ? nextSundayEnd + msInQ8
     : nowMs + msInQ8;
 
-  if (startMs <= q6End) return 6;
-  if (startMs <= q7End) return 7;
-  if (startMs <= q8End) return 8;
+  const effectiveTaskStart = !isNaN(startMs) ? startMs : endMs;
+
+  if (effectiveTaskStart <= q2End) return 2;
+  if (effectiveTaskStart <= Math.max(q2End, q3End)) return 3;
+  if (effectiveTaskStart <= Math.max(q3End, q4End)) return 4;
+  if (effectiveTaskStart <= Math.max(q4End, q5End)) return 5;
+  if (effectiveTaskStart <= Math.max(q5End, q6End)) return 6;
+  if (effectiveTaskStart <= Math.max(q6End, q7End)) return 7;
+  if (effectiveTaskStart <= Math.max(q7End, q8End)) return 8;
   return 9;
 }
 
@@ -319,9 +326,9 @@ export function calculateTaskUrgencyInfo(
   const quadrantNumber = getQuadrantForTask(task, now, config);
 
   // Target hours / remaining hours calculation
-  // En cuadrantes de ejecución (Q1 a Q5), el tiempo objetivo es hasta la fecha fin (entrega)
-  // En cuadrantes de planificación (Q6 a Q9), el tiempo objetivo es hasta la fecha inicio
-  const targetHours = quadrantNumber <= 5
+  // En Q1 (vencidas y en proceso), el tiempo objetivo es hasta la fecha límite de entrega (endMs)
+  // En cuadrantes ordenados por inicio (Q2 a Q9), el tiempo objetivo es hasta la fecha de inicio (startMs)
+  const targetHours = quadrantNumber === 1
     ? (endMs - now) / (1000 * 60 * 60)
     : (startMs - now) / (1000 * 60 * 60);
 

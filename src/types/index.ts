@@ -228,6 +228,10 @@ export interface ComplianceMetrics {
   completedLate: number;
   pendingOnTime: number;
   overdueTasks: number;
+  evaluatedTasks: number;
+  outOfDeadlineEvaluated: number;
+  closedMissedTasks: number;
+  activeOverdueTasks: number;
   complianceRate: number;
   averageCompletionHours: number;
 }

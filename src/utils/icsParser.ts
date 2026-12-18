@@ -9,6 +9,7 @@ import {
   TaskReminder,
   TaskStatus,
 } from '../types';
+import { exportTextFile, ExportDownloadResult } from './fileExport';
 
 export interface ParsedIcsEvent {
   externalEventId: string;
@@ -832,17 +833,13 @@ export function exportTasksToIcs(tasks: TaskItem[], options: ExportIcsOptions): 
   return lines.map(foldIcsLine).join('\r\n') + '\r\n';
 }
 
-export function triggerIcsDownload(icsContent: string, filename: string): void {
+export function triggerIcsDownload(
+  icsContent: string,
+  filename: string,
+  options?: { share?: boolean }
+): Promise<ExportDownloadResult> {
   const safeName = filename.toLowerCase().endsWith('.ics') ? filename : `${filename}.ics`;
-  const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = safeName;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  return exportTextFile(icsContent, safeName, 'text/calendar;charset=utf-8', options);
 }
 
 export interface ParsedIcsBackupPayload {

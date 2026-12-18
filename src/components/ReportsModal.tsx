@@ -1,6 +1,14 @@
 import React, { useState } from 'react';
 import { TaskItem } from '../types';
-import { calculateComplianceMetrics, exportTasksToExcel, printCompliancePDF } from '../services/reports';
+import {
+  calculateComplianceMetrics,
+  calculateWeeklyComplianceStats,
+  exportTasksToExcel,
+  filterTasksByDateRange,
+  printCompliancePDF,
+  ReportDateRange,
+  WeeklyComplianceStat,
+} from '../services/reports';
 import { calculateTimeLevel } from '../utils/timeColor';
 import {
   X,
@@ -15,10 +23,14 @@ import {
   Search,
   CheckCircle2,
   Calendar,
+  CalendarRange,
+  BarChart3,
+  RotateCcw,
   Layers,
   ArrowLeft,
   ExternalLink,
   XCircle,
+  Filter,
 } from 'lucide-react';
 
 interface ReportsModalProps {
@@ -54,9 +66,117 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
   const [completedFilter, setCompletedFilter] = useState<'all' | 'ontime' | 'late'>('all');
   const [searchFilter, setSearchFilter] = useState('');
 
+  // Date Range and Weekly Filter States
+  const [dateRange, setDateRange] = useState<ReportDateRange>({
+    preset: 'all',
+    startDate: null,
+    endDate: null,
+  });
+  const [customStart, setCustomStart] = useState('');
+  const [customEnd, setCustomEnd] = useState('');
+  const [selectedWeekFilter, setSelectedWeekFilter] = useState<WeeklyComplianceStat | null>(null);
+
   if (!isOpen) return null;
 
-  const metrics = calculateComplianceMetrics(tasks);
+  // 1. Date Range Filtering
+  const baseFilteredTasks = filterTasksByDateRange(tasks, dateRange);
+
+  // 2. Optional Week Drilldown Filter
+  const currentScopeTasks = selectedWeekFilter
+    ? baseFilteredTasks.filter((t) => {
+        const taskEnd = new Date(t.endDate).getTime();
+        const taskComp = t.completedAt ? new Date(t.completedAt).getTime() : null;
+        const startMs = new Date(selectedWeekFilter.startDate).getTime();
+        const endMs = new Date(selectedWeekFilter.endDate).getTime();
+        const eventTime = taskComp || taskEnd;
+        return eventTime >= startMs && eventTime <= endMs;
+      })
+    : baseFilteredTasks;
+
+  const metrics = calculateComplianceMetrics(currentScopeTasks);
+  const weeklyStats = calculateWeeklyComplianceStats(tasks, 8, dateRange);
+
+  const applyPreset = (preset: NonNullable<ReportDateRange['preset']>) => {
+    setSelectedWeekFilter(null);
+    const now = new Date();
+    if (preset === 'all') {
+      setDateRange({ preset: 'all', startDate: null, endDate: null });
+      setCustomStart('');
+      setCustomEnd('');
+      return;
+    }
+    if (preset === '7d') {
+      const start = new Date(now);
+      start.setDate(now.getDate() - 7);
+      start.setHours(0, 0, 0, 0);
+      const end = new Date(now);
+      end.setHours(23, 59, 59, 999);
+      setDateRange({ preset: '7d', startDate: start.toISOString(), endDate: end.toISOString() });
+      setCustomStart(start.toISOString().slice(0, 10));
+      setCustomEnd(end.toISOString().slice(0, 10));
+      return;
+    }
+    if (preset === '30d') {
+      const start = new Date(now);
+      start.setDate(now.getDate() - 30);
+      start.setHours(0, 0, 0, 0);
+      const end = new Date(now);
+      end.setHours(23, 59, 59, 999);
+      setDateRange({ preset: '30d', startDate: start.toISOString(), endDate: end.toISOString() });
+      setCustomStart(start.toISOString().slice(0, 10));
+      setCustomEnd(end.toISOString().slice(0, 10));
+      return;
+    }
+    if (preset === 'this_month') {
+      const start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
+      const end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+      setDateRange({ preset: 'this_month', startDate: start.toISOString(), endDate: end.toISOString() });
+      setCustomStart(start.toISOString().slice(0, 10));
+      setCustomEnd(end.toISOString().slice(0, 10));
+      return;
+    }
+    if (preset === 'last_month') {
+      const start = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0);
+      const end = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
+      setDateRange({ preset: 'last_month', startDate: start.toISOString(), endDate: end.toISOString() });
+      setCustomStart(start.toISOString().slice(0, 10));
+      setCustomEnd(end.toISOString().slice(0, 10));
+      return;
+    }
+    if (preset === 'custom') {
+      setDateRange((prev) => ({ ...prev, preset: 'custom' }));
+    }
+  };
+
+  const handleApplyCustomDates = () => {
+    setSelectedWeekFilter(null);
+    if (!customStart && !customEnd) return;
+    const s = customStart ? new Date(`${customStart}T00:00:00`).toISOString() : null;
+    const e = customEnd ? new Date(`${customEnd}T23:59:59.999`).toISOString() : null;
+    setDateRange({ preset: 'custom', startDate: s, endDate: e });
+  };
+
+  const handleResetDateRange = () => {
+    setSelectedWeekFilter(null);
+    setDateRange({ preset: 'all', startDate: null, endDate: null });
+    setCustomStart('');
+    setCustomEnd('');
+  };
+
+  const getDateRangeLabel = (): string => {
+    if (selectedWeekFilter) {
+      return `Semana ${selectedWeekFilter.shortLabel}`;
+    }
+    if (!dateRange || dateRange.preset === 'all') return 'Todas las fechas';
+    if (dateRange.preset === '7d') return 'Últimos 7 días';
+    if (dateRange.preset === '30d') return 'Últimos 30 días';
+    if (dateRange.preset === 'this_month') return 'Este mes';
+    if (dateRange.preset === 'last_month') return 'Mes anterior';
+    if (dateRange.startDate && dateRange.endDate) {
+      return `Desde ${dateRange.startDate.slice(0, 10)} hasta ${dateRange.endDate.slice(0, 10)}`;
+    }
+    return 'Rango personalizado';
+  };
 
   // Calculate breakdown by color level
   const colorCounts = {
@@ -70,8 +190,8 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
 
   const now = Date.now();
 
-  tasks.forEach((t) => {
-    const calc = calculateTimeLevel(t.startDate, t.endDate, now, t.status === 'done');
+  currentScopeTasks.forEach((t) => {
+    const calc = calculateTimeLevel(t.startDate, t.endDate, now, t.status === 'done', t.completionOutcome);
     colorCounts[calc.level]++;
   });
 
@@ -83,23 +203,23 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
       case 'all':
         return {
           title: 'Todas las Tareas',
-          subtitle: 'Listado completo de tareas evaluadas',
-          tasks,
+          subtitle: `${metrics.totalTasks} tareas (${getDateRangeLabel()}) · ${metrics.evaluatedTasks} evaluadas`,
+          tasks: currentScopeTasks,
         };
       case 'compliance': {
-        const evalTasks = tasks.filter((t) => {
+        const evalTasks = currentScopeTasks.filter((t) => {
           if (t.status === 'done') return true;
           const end = new Date(t.endDate).getTime();
           return now > end;
         });
         return {
           title: 'Tareas Evaluadas para Cumplimiento',
-          subtitle: `${metrics.completedOnTime} a tiempo de ${metrics.completedTasks + metrics.overdueTasks} evaluadas`,
+          subtitle: `${metrics.completedOnTime} a tiempo de ${metrics.evaluatedTasks} evaluadas (${metrics.complianceRate}% efectividad)`,
           tasks: evalTasks,
         };
       }
       case 'completed': {
-        const doneTasks = tasks.filter((t) => t.status === 'done' && t.completionOutcome !== 'missed');
+        const doneTasks = currentScopeTasks.filter((t) => t.status === 'done' && t.completionOutcome !== 'missed');
         let filtered = doneTasks;
         if (completedFilter === 'ontime') {
           filtered = doneTasks.filter((t) => {
@@ -120,22 +240,47 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
           tasks: filtered,
         };
       }
+      case 'completed_ontime': {
+        const onTimeTasks = currentScopeTasks.filter((t) => {
+          if (t.status !== 'done' || t.completionOutcome === 'missed') return false;
+          const end = new Date(t.endDate).getTime();
+          const comp = t.completedAt ? new Date(t.completedAt).getTime() : now;
+          return comp <= end;
+        });
+        return {
+          title: 'Tareas Completadas a Tiempo',
+          subtitle: `${metrics.completedOnTime} tareas entregadas dentro del plazo (${metrics.complianceRate}% de cumplimiento)`,
+          tasks: onTimeTasks,
+        };
+      }
+      case 'completed_late': {
+        const lateTasks = currentScopeTasks.filter((t) => {
+          if (t.status !== 'done' || t.completionOutcome === 'missed') return false;
+          const end = new Date(t.endDate).getTime();
+          const comp = t.completedAt ? new Date(t.completedAt).getTime() : now;
+          return comp > end;
+        });
+        return {
+          title: 'Tareas Completadas a Destiempo',
+          subtitle: `${metrics.completedLate} tareas entregadas con retraso`,
+          tasks: lateTasks,
+        };
+      }
       case 'overdue': {
-        const overdue = tasks.filter((t) => {
+        const overdue = currentScopeTasks.filter((t) => {
           if (t.status === 'done') {
             return t.completionOutcome === 'missed';
           }
           return now > new Date(t.endDate).getTime();
         });
-        const unfulfilledCount = tasks.filter((t) => t.status === 'done' && t.completionOutcome === 'missed').length;
         return {
           title: 'Tareas Vencidas / No Cumplidas',
-          subtitle: `${metrics.overdueTasks} tareas (${unfulfilledCount > 0 ? `${unfulfilledCount} cerradas sin ejecutar + ` : ''}${metrics.overdueTasks - unfulfilledCount} activas fuera de plazo)`,
+          subtitle: `${metrics.overdueTasks} tareas (${metrics.closedMissedTasks > 0 ? `${metrics.closedMissedTasks} cerradas sin ejecutar + ` : ''}${metrics.activeOverdueTasks} activas fuera de plazo)`,
           tasks: overdue,
         };
       }
       case 'pending_ontime': {
-        const pendingOnTimeTasks = tasks.filter((t) => {
+        const pendingOnTimeTasks = currentScopeTasks.filter((t) => {
           if (t.status === 'done') {
             const end = new Date(t.endDate).getTime();
             const comp = t.completedAt ? new Date(t.completedAt).getTime() : now;
@@ -150,8 +295,9 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
         };
       }
       case 'out_of_deadline': {
-        const outOfDeadlineTasks = tasks.filter((t) => {
+        const outOfDeadlineTasks = currentScopeTasks.filter((t) => {
           if (t.status === 'done') {
+            if (t.completionOutcome === 'missed') return true;
             const end = new Date(t.endDate).getTime();
             const comp = t.completedAt ? new Date(t.completedAt).getTime() : now;
             return comp > end;
@@ -159,8 +305,8 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
           return now > new Date(t.endDate).getTime();
         });
         return {
-          title: 'Tareas Fuera de Plazo',
-          subtitle: `${metrics.completedLate} completadas con retraso + ${metrics.overdueTasks} vencidas activas`,
+          title: 'Tareas Fuera de Plazo (Evaluadas)',
+          subtitle: `${metrics.outOfDeadlineEvaluated} tareas (${metrics.completedLate} completadas con retraso + ${metrics.overdueTasks} vencidas no cumplidas)`,
           tasks: outOfDeadlineTasks,
         };
       }
@@ -176,10 +322,10 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
           yellow: 'Semáforo Amarillo (50-74% consumido)',
           orange: 'Semáforo Naranja (75-89% consumido)',
           red: 'Semáforo Rojo (90-99% consumido)',
-          black: 'Semáforo Negro (100%+ Vencida)',
+          black: 'Semáforo Negro (Vencidas / No Cumplidas)',
         };
-        const matching = tasks.filter((t) => {
-          const calc = calculateTimeLevel(t.startDate, t.endDate, now, t.status === 'done');
+        const matching = currentScopeTasks.filter((t) => {
+          const calc = calculateTimeLevel(t.startDate, t.endDate, now, t.status === 'done', t.completionOutcome);
           return calc.level === selectedCategory;
         });
         return {
@@ -257,18 +403,18 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
               <>
                 <button
                   type="button"
-                  onClick={() => exportTasksToExcel(tasks)}
+                  onClick={() => exportTasksToExcel(currentScopeTasks, getDateRangeLabel())}
                   className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors cursor-pointer"
-                  title="Descargar reporte en formato Excel CSV"
+                  title="Descargar reporte en formato Excel CSV con el rango actual"
                 >
                   <FileSpreadsheet className="w-3.5 h-3.5" />
                   Excel
                 </button>
                 <button
                   type="button"
-                  onClick={() => printCompliancePDF(tasks)}
+                  onClick={() => printCompliancePDF(currentScopeTasks, getDateRangeLabel())}
                   className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg transition-colors cursor-pointer"
-                  title="Imprimir informe oficial o guardar en PDF"
+                  title="Imprimir informe oficial o guardar en PDF con el rango actual"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   PDF
@@ -516,6 +662,102 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
           ) : (
             /* =================== MAIN METRICS OVERVIEW =================== */
             <>
+              {/* Date Range Selector Toolbar */}
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 space-y-3 shadow-2xs">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <div className="p-1.5 bg-blue-100 text-blue-700 rounded-lg shrink-0">
+                      <CalendarRange className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-bold text-slate-800">
+                          Rango de Fechas del Reporte
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-white border border-slate-200 text-slate-700 tabular-nums">
+                          {currentScopeTasks.length} de {tasks.length} tareas
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        {getDateRangeLabel()}
+                      </p>
+                    </div>
+                  </div>
+
+                  {(dateRange.preset !== 'all' || selectedWeekFilter) && (
+                    <button
+                      type="button"
+                      onClick={handleResetDateRange}
+                      className="self-start sm:self-auto text-[11px] font-semibold text-slate-600 hover:text-slate-900 bg-white border border-slate-200 hover:border-slate-300 px-2.5 py-1 rounded-lg flex items-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
+                      title="Restablecer filtro a todas las tareas"
+                    >
+                      <RotateCcw className="w-3 h-3 text-slate-400" />
+                      Restablecer todo
+                    </button>
+                  )}
+                </div>
+
+                {/* Preset Chips */}
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {[
+                    { id: 'all', label: 'Todo' },
+                    { id: '7d', label: '7 días' },
+                    { id: '30d', label: '30 días' },
+                    { id: 'this_month', label: 'Este Mes' },
+                    { id: 'last_month', label: 'Mes Anterior' },
+                    { id: 'custom', label: 'Personalizado' },
+                  ].map((p) => {
+                    const isActive = dateRange.preset === p.id;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => applyPreset(p.id as any)}
+                        className={`px-3 py-1.5 text-xs font-semibold rounded-xl transition-all cursor-pointer ${
+                          isActive
+                            ? 'bg-blue-600 text-white shadow-xs font-bold ring-2 ring-blue-300/60'
+                            : 'bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-900 border border-slate-200'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Custom Date Pickers (Desde / Hasta) */}
+                {dateRange.preset === 'custom' && (
+                  <div className="pt-2 border-t border-slate-200/80 flex flex-wrap items-center gap-3 bg-white p-3 rounded-xl border border-slate-100">
+                    <div className="flex items-center gap-2">
+                      <label className="text-[11px] font-bold text-slate-600">Desde:</label>
+                      <input
+                        type="date"
+                        value={customStart}
+                        onChange={(e) => setCustomStart(e.target.value)}
+                        className="px-2.5 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500 font-medium"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <label className="text-[11px] font-bold text-slate-600">Hasta:</label>
+                      <input
+                        type="date"
+                        value={customEnd}
+                        onChange={(e) => setCustomEnd(e.target.value)}
+                        className="px-2.5 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500 font-medium"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleApplyCustomDates}
+                      disabled={!customStart && !customEnd}
+                      className="px-3.5 py-1.5 bg-slate-900 text-white text-xs font-bold rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer shadow-2xs transition-colors"
+                    >
+                      Filtrar período
+                    </button>
+                  </div>
+                )}
+              </div>
+
               {/* Click instruction banner */}
               <div className="bg-blue-50/70 border border-blue-200/80 rounded-xl px-3.5 py-2 flex items-center justify-between text-xs text-blue-900 font-medium">
                 <span className="flex items-center gap-1.5">
@@ -544,7 +786,9 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
                     <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-slate-700 group-hover:translate-x-0.5 transition-all" />
                   </div>
                   <p className="text-[11px] font-bold text-slate-500 uppercase mt-1">Total Tareas</p>
-                  <p className="text-[10px] text-slate-400 mt-1">Ver lista completa</p>
+                  <p className="text-[10px] text-slate-400 mt-1">
+                    {metrics.evaluatedTasks} evaluadas · {metrics.pendingOnTime} en plazo
+                  </p>
                 </div>
 
                 {/* Tasa Cumplimiento */}
@@ -562,7 +806,9 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
                     <ChevronRight className="w-4 h-4 text-emerald-500 group-hover:text-emerald-800 group-hover:translate-x-0.5 transition-all" />
                   </div>
                   <p className="text-[11px] font-bold text-emerald-800 uppercase mt-1">Tasa Cumplimiento</p>
-                  <p className="text-[10px] text-emerald-600 mt-1">{metrics.completedOnTime} a tiempo de {metrics.completedTasks + metrics.overdueTasks}</p>
+                  <p className="text-[10px] text-emerald-600 mt-1">
+                    {metrics.completedOnTime} a tiempo de {metrics.evaluatedTasks} evaluadas
+                  </p>
                 </div>
 
                 {/* Completadas (highlighting completed on time and completed late) */}
@@ -592,13 +838,13 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
                   </div>
                 </div>
 
-                {/* Vencidas (Nivel Negro) */}
+                {/* Vencidas / No Cumplidas */}
                 <div
                   onClick={() => setSelectedCategory('overdue')}
                   className="p-4 rounded-xl bg-rose-50/70 hover:bg-rose-100/80 border border-rose-200 hover:border-rose-300 transition-all text-center cursor-pointer group shadow-2xs hover:shadow-md"
                   role="button"
                   tabIndex={0}
-                  title="Ver tareas vencidas activas"
+                  title="Ver tareas vencidas o no cumplidas"
                 >
                   <div className="flex items-center justify-center gap-1">
                     <span className="text-2xl font-black text-rose-700 group-hover:scale-105 transition-transform">
@@ -607,49 +853,243 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
                     <ChevronRight className="w-4 h-4 text-rose-500 group-hover:text-rose-800 group-hover:translate-x-0.5 transition-all" />
                   </div>
                   <p className="text-[11px] font-bold text-rose-800 uppercase mt-1">
-                    Vencidas (Nivel Negro)
+                    Vencidas / No Cumplidas
                   </p>
-                  <p className="text-[10px] text-rose-600 mt-1">Plazo vencido</p>
+                  <p className="text-[10px] text-rose-600 mt-1">
+                    Plazo vencido (en las {metrics.evaluatedTasks} evaluadas)
+                  </p>
+                </div>
+              </div>
+
+              {/* Reconciliación Aritmética de Cumplimiento */}
+              <div className="bg-slate-50 border border-slate-200/90 rounded-xl p-3 text-xs text-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shadow-2xs">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-bold text-slate-800">Desglose de tareas evaluadas:</span>
+                  <span className="text-slate-600">
+                    <strong className="text-slate-900">{metrics.evaluatedTasks} evaluadas</strong> ={' '}
+                    <strong className="text-emerald-700">{metrics.completedOnTime} a tiempo</strong> +{' '}
+                    <strong className="text-amber-700">{metrics.completedLate} a destiempo</strong> +{' '}
+                    <strong className="text-rose-700">{metrics.overdueTasks} vencidas (no cumplidas)</strong>
+                  </span>
+                </div>
+                <div className="text-[11px] font-semibold text-slate-600 self-start sm:self-auto bg-white border border-slate-200 px-2.5 py-1 rounded-md">
+                  Efectividad: {metrics.completedOnTime} / {metrics.evaluatedTasks} = <span className="text-emerald-700 font-bold">{metrics.complianceRate}%</span>
                 </div>
               </div>
 
               {/* Compliance Bar */}
-              <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-2">
+              <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-2.5">
                 <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
-                  <span>Rendimiento Global de Entrega a Tiempo</span>
-                  <span className="text-blue-600 font-bold">{metrics.complianceRate}% Efectividad</span>
+                  <div className="flex items-center gap-1.5">
+                    <span>Rendimiento Global sobre Tareas Evaluadas</span>
+                    <span className="text-[11px] text-slate-400 font-normal">({metrics.evaluatedTasks} de {metrics.totalTasks})</span>
+                  </div>
+                  <span className="text-emerald-700 font-bold">{metrics.complianceRate}% Efectividad</span>
                 </div>
                 <div className="w-full bg-slate-200 rounded-full h-3 overflow-hidden flex">
                   <div
                     className="bg-emerald-500 h-full transition-all duration-500"
                     style={{ width: `${metrics.complianceRate}%` }}
-                    title={`A tiempo: ${metrics.complianceRate}%`}
+                    title={`A tiempo: ${metrics.complianceRate}% (${metrics.completedOnTime} tareas)`}
                   />
                   <div
                     className="bg-rose-500 h-full transition-all duration-500"
                     style={{ width: `${100 - metrics.complianceRate}%` }}
-                    title={`Con retraso / vencidas: ${100 - metrics.complianceRate}%`}
+                    title={`Fuera de plazo: ${100 - metrics.complianceRate}% (${metrics.outOfDeadlineEvaluated} tareas)`}
                   />
                 </div>
-                <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between text-[11px] text-slate-500 gap-1 pt-0.5">
                   <button
                     type="button"
-                    onClick={() => setSelectedCategory('pending_ontime')}
+                    onClick={() => setSelectedCategory('completed_ontime')}
                     className="flex items-center gap-1 text-emerald-700 font-semibold hover:underline cursor-pointer"
+                    title="Ver tareas completadas a tiempo"
                   >
                     <span className="w-2 h-2 rounded-full bg-emerald-500" />
-                    {metrics.completedOnTime + metrics.pendingOnTime} tareas en tiempo
+                    {metrics.completedOnTime} tareas a tiempo ({metrics.complianceRate}%)
                     <ChevronRight className="w-3 h-3" />
                   </button>
                   <button
                     type="button"
                     onClick={() => setSelectedCategory('out_of_deadline')}
                     className="flex items-center gap-1 text-rose-700 font-semibold hover:underline cursor-pointer"
+                    title="Ver tareas fuera de plazo (con retraso + vencidas)"
                   >
                     <span className="w-2 h-2 rounded-full bg-rose-500" />
-                    {metrics.overdueTasks + metrics.completedLate} tareas fuera de plazo
+                    {metrics.outOfDeadlineEvaluated} fuera de plazo ({100 - metrics.complianceRate}%: {metrics.completedLate} con retraso + {metrics.overdueTasks} vencidas)
                     <ChevronRight className="w-3 h-3" />
                   </button>
+                </div>
+                {metrics.pendingOnTime > 0 && (
+                  <div className="pt-1.5 border-t border-slate-200/70 text-[10px] text-slate-500 flex items-center justify-between">
+                    <span>Tareas activas en plazo (en curso hacia su fecha fin):</span>
+                    <span className="font-semibold text-slate-700">{metrics.pendingOnTime} tareas</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Estadísticas Semanales en Gráfica */}
+              <div className="bg-slate-50 p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-3.5 shadow-2xs">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <div className="p-1.5 bg-sky-100 text-sky-700 rounded-lg shrink-0">
+                      <BarChart3 className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                        Estadísticas Semanales en Gráfica
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        Evolución de cumplimiento por semana: entregas a tiempo vs fuera de plazo
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Chart Legend */}
+                  <div className="flex items-center gap-3 text-[11px] font-semibold text-slate-600 flex-wrap">
+                    <span className="flex items-center gap-1.5">
+                      <span className="w-2.5 h-2.5 rounded-xs bg-emerald-500 inline-block shadow-2xs" />
+                      A tiempo
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                      <span className="w-2.5 h-2.5 rounded-xs bg-amber-500 inline-block shadow-2xs" />
+                      A destiempo
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                      <span className="w-2.5 h-2.5 rounded-xs bg-rose-500 inline-block shadow-2xs" />
+                      Vencidas
+                    </span>
+                  </div>
+                </div>
+
+                {/* Bars Chart Container */}
+                <div className="pt-2 bg-white p-3.5 rounded-xl border border-slate-200/80">
+                  <div className="grid grid-cols-4 sm:grid-cols-8 gap-2 items-end min-h-[170px] pb-2 border-b border-slate-100">
+                    {weeklyStats.map((w) => {
+                      const maxTasksInAWeek = Math.max(...weeklyStats.map((item) => item.totalEvaluated), 1);
+                      const barHeightPercent = w.totalEvaluated > 0
+                        ? Math.max(Math.round((w.totalEvaluated / maxTasksInAWeek) * 100), 20)
+                        : 8;
+
+                      const onTimePct = w.totalEvaluated > 0 ? (w.completedOnTime / w.totalEvaluated) * 100 : 0;
+                      const latePct = w.totalEvaluated > 0 ? (w.completedLate / w.totalEvaluated) * 100 : 0;
+                      const overduePct = w.totalEvaluated > 0 ? (w.overdue / w.totalEvaluated) * 100 : 0;
+
+                      const isSelectedWeek = selectedWeekFilter?.weekKey === w.weekKey;
+
+                      return (
+                        <div
+                          key={w.weekKey}
+                          onClick={() => {
+                            if (isSelectedWeek) {
+                              setSelectedWeekFilter(null);
+                            } else {
+                              setSelectedWeekFilter(w);
+                            }
+                          }}
+                          className={`flex flex-col items-center justify-end h-full group cursor-pointer transition-all select-none ${
+                            isSelectedWeek ? 'scale-103' : 'hover:scale-102'
+                          }`}
+                          title={`${w.label}\n${w.totalEvaluated} evaluadas (${w.completedOnTime} a tiempo, ${w.completedLate} a destiempo, ${w.overdue} vencidas)\nEfectividad: ${w.complianceRate}%`}
+                        >
+                          {/* Compliance % Badge above bar */}
+                          <div className="mb-1.5 text-center">
+                            {w.totalEvaluated > 0 ? (
+                              <span
+                                className={`text-[10px] font-black px-1.5 py-0.5 rounded-md tabular-nums block shadow-2xs transition-transform group-hover:scale-110 ${
+                                  w.complianceRate >= 80
+                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                                    : w.complianceRate >= 50
+                                    ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                                    : 'bg-rose-100 text-rose-800 border border-rose-300'
+                                } ${isSelectedWeek ? 'ring-2 ring-blue-500' : ''}`}
+                              >
+                                {w.complianceRate}%
+                              </span>
+                            ) : (
+                              <span className="text-[10px] font-medium text-slate-400">0</span>
+                            )}
+                          </div>
+
+                          {/* Vertical Bar Stack */}
+                          <div
+                            className={`w-full max-w-[38px] flex flex-col justify-end rounded-t-lg overflow-hidden transition-all h-28 ${
+                              isSelectedWeek
+                                ? 'ring-2 ring-blue-500 shadow-md bg-slate-200'
+                                : 'bg-slate-100 group-hover:ring-1 group-hover:ring-slate-400 group-hover:bg-slate-200/70'
+                            }`}
+                          >
+                            {w.totalEvaluated > 0 ? (
+                              <div
+                                className="w-full flex flex-col justify-end transition-all duration-300"
+                                style={{ height: `${barHeightPercent}%` }}
+                              >
+                                {/* Overdue (Crimson / Rose) */}
+                                {w.overdue > 0 && (
+                                  <div
+                                    style={{ height: `${overduePct}%` }}
+                                    className="w-full bg-rose-500 transition-colors group-hover:bg-rose-600"
+                                  />
+                                )}
+                                {/* Late (Amber) */}
+                                {w.completedLate > 0 && (
+                                  <div
+                                    style={{ height: `${latePct}%` }}
+                                    className="w-full bg-amber-500 transition-colors group-hover:bg-amber-600"
+                                  />
+                                )}
+                                {/* On Time (Emerald) */}
+                                {w.completedOnTime > 0 && (
+                                  <div
+                                    style={{ height: `${onTimePct}%` }}
+                                    className="w-full bg-emerald-500 transition-colors group-hover:bg-emerald-600"
+                                  />
+                                )}
+                              </div>
+                            ) : (
+                              <div className="w-full h-1 bg-slate-300 rounded-t" />
+                            )}
+                          </div>
+
+                          {/* Week Date Label */}
+                          <div className="mt-2 text-center min-w-0 w-full">
+                            <span
+                              className={`text-[10px] truncate block leading-tight ${
+                                isSelectedWeek
+                                  ? 'font-black text-blue-700'
+                                  : 'font-semibold text-slate-700 group-hover:text-slate-900'
+                              }`}
+                            >
+                              {w.shortLabel}
+                            </span>
+                            <span className="text-[9px] text-slate-400 font-medium tabular-nums block mt-0.5">
+                              {w.totalEvaluated} {w.totalEvaluated === 1 ? 'eval.' : 'eval.'}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Active Week Filter indicator */}
+                  {selectedWeekFilter && (
+                    <div className="mt-3 p-2.5 bg-blue-50 border border-blue-200 rounded-xl flex items-center justify-between text-xs text-blue-900">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-bold">Filtro de semana activo:</span>
+                        <span>{selectedWeekFilter.label}</span>
+                        <span className="font-semibold text-blue-700">
+                          ({selectedWeekFilter.totalEvaluated} evaluadas: {selectedWeekFilter.completedOnTime} a tiempo · {selectedWeekFilter.completedLate} a destiempo · {selectedWeekFilter.overdue} vencidas)
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedWeekFilter(null)}
+                        className="text-[11px] font-bold text-blue-700 hover:text-blue-900 underline cursor-pointer shrink-0"
+                      >
+                        Ver todas las semanas
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
 

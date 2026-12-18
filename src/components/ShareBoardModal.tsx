@@ -197,7 +197,25 @@ export const ShareBoardModal: React.FC<ShareBoardModalProps> = ({
     const slug = (currentScope === 'master' ? 'master' : targetBoard?.name || 'tablero')
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-');
-    triggerIcsDownload(ics, `kronotask-${slug}-activas.ics`);
+    const fileName = `kronotask-${slug}-activas.ics`;
+    triggerIcsDownload(ics, fileName)
+      .then((res) => {
+        if (res.success) {
+          setFeedback({
+            text:
+              res.method === 'android-downloads'
+                ? `Archivo guardado en Descargas: ${res.fileName}`
+                : `Archivo exportado: ${res.fileName}`,
+            isError: false,
+          });
+        }
+      })
+      .catch((err: any) => {
+        setFeedback({
+          text: err?.message || 'No se pudo exportar el archivo .ics.',
+          isError: true,
+        });
+      });
   };
 
   const handleJoinSubmit = async (e: React.FormEvent) => {

@@ -129,12 +129,12 @@ export const QuadrantSettingsModal: React.FC<QuadrantSettingsModalProps> = ({
         </div>
 
         <form onSubmit={handleFormSubmit} className="mt-3 space-y-3.5 overflow-y-auto pr-1 flex-1 min-h-0">
-          {/* SECCIÓN 1: ZONA DE EJECUCIÓN (Q1 A Q5) */}
+          {/* SECCIÓN 1: ZONA DE IMPACTO INMEDIATO Y EJECUCIÓN (Q1 A Q5) */}
           <div className="p-3 sm:p-4 rounded-xl bg-rose-50/50 border border-rose-200 space-y-2.5">
             <div className="flex items-center gap-2">
               <Flame className="w-4 h-4 text-rose-600 shrink-0" />
               <h3 className="text-xs font-black uppercase tracking-wider text-rose-900">
-                Zona de Ejecución: Tareas por Fecha de Entrega (Q1 a Q5)
+                Zona de Impacto Inmediato y Ejecución (Q1 a Q5)
               </h3>
             </div>
 
@@ -144,10 +144,29 @@ export const QuadrantSettingsModal: React.FC<QuadrantSettingsModalProps> = ({
                 <div>
                   <div className="flex items-center gap-1.5 mb-1">
                     <span className="px-1.5 py-0.2 rounded bg-rose-600 text-white text-[10px] font-black">Q1</span>
-                    <label className="text-xs font-bold text-slate-900">1. Urgencia Extrema</label>
+                    <label className="text-xs font-bold text-slate-900">1. Vencidas y en Proceso</label>
+                  </div>
+                  <p className="text-[11px] text-slate-600 font-medium leading-relaxed mb-2">
+                    Regla automática: Agrupa todas las actividades vencidas y en proceso (aquellas cuya hora de inicio ya haya pasado).
+                  </p>
+                  <div className="text-[10px] text-slate-500 bg-slate-50 border border-slate-200 p-2 rounded-lg">
+                    Sin umbral manual: las tareas con inicio transcurrido o plazo vencido entran de inmediato aquí.
+                  </div>
+                </div>
+                <div className="pt-2 border-t border-slate-100 text-[10px] font-bold text-rose-700 bg-rose-50/50 p-1.5 rounded-md">
+                  Q1: Vencidas y en proceso (Iniciadas)
+                </div>
+              </div>
+
+              {/* Q2 Card */}
+              <div className="bg-white p-3 sm:p-3.5 rounded-xl border border-amber-200 shadow-2xs space-y-2 flex flex-col justify-between">
+                <div>
+                  <div className="flex items-center gap-1.5 mb-1">
+                    <span className="px-1.5 py-0.2 rounded bg-amber-600 text-white text-[10px] font-black">Q2</span>
+                    <label className="text-xs font-bold text-slate-900">2. Inician Próximamente</label>
                   </div>
                   <p className="text-[11px] text-slate-600 font-semibold mb-1.5">
-                    Vencidas o límite máximo de entrega:
+                    Tareas que aún no inician pero arrancan en:
                   </p>
                   <div className="flex items-center gap-2">
                     <span className="text-[11px] text-slate-500 font-bold">&lt;</span>
@@ -157,25 +176,25 @@ export const QuadrantSettingsModal: React.FC<QuadrantSettingsModalProps> = ({
                       max={30}
                       value={formData.q1Days}
                       onChange={(e) => handleQ1DaysChange(parseInt(e.target.value, 10))}
-                      className="w-16 px-2 py-1 rounded-lg border border-slate-300 text-xs font-black text-center focus:ring-2 focus:ring-rose-500 focus:outline-hidden"
+                      className="w-16 px-2 py-1 rounded-lg border border-slate-300 text-xs font-black text-center focus:ring-2 focus:ring-amber-500 focus:outline-hidden"
                     />
                     <span className="text-[11px] text-slate-500 font-bold">días</span>
                   </div>
                 </div>
-                <div className="pt-2 border-t border-slate-100 text-[10px] font-bold text-rose-700 bg-rose-50/50 p-1.5 rounded-md">
-                  Q1: Vencidas y &lt; {formData.q1Days}d
+                <div className="pt-2 border-t border-slate-100 text-[10px] font-bold text-amber-800 bg-amber-50/50 p-1.5 rounded-md">
+                  Q2: Inician en &lt; {formData.q1Days}d
                 </div>
               </div>
 
-              {/* Q2 Card */}
-              <div className="bg-white p-3 sm:p-3.5 rounded-xl border border-rose-200 shadow-2xs space-y-2 flex flex-col justify-between">
+              {/* Q3 Card */}
+              <div className="bg-white p-3 sm:p-3.5 rounded-xl border border-blue-200 shadow-2xs space-y-2 flex flex-col justify-between">
                 <div>
                   <div className="flex items-center gap-1.5 mb-1">
-                    <span className="px-1.5 py-0.2 rounded bg-amber-600 text-white text-[10px] font-black">Q2</span>
-                    <label className="text-xs font-bold text-slate-900">2. Entrega Corta</label>
+                    <span className="px-1.5 py-0.2 rounded bg-blue-600 text-white text-[10px] font-black">Q3</span>
+                    <label className="text-xs font-bold text-slate-900">3. Inician a Continuación</label>
                   </div>
                   <p className="text-[10px] font-semibold text-slate-500 mb-1">
-                    Desde {formData.q1Days}d (Fin de Q1) hasta:
+                    Desde {formData.q1Days}d (Fin de Q2) hasta:
                   </p>
                   <div className="space-y-1 my-1">
                     <label className="flex items-center gap-1.5 text-[11px] font-medium cursor-pointer">
@@ -184,7 +203,7 @@ export const QuadrantSettingsModal: React.FC<QuadrantSettingsModalProps> = ({
                         name="q2Mode"
                         checked={formData.q2UseNextSunday}
                         onChange={() => setFormData((prev) => ({ ...prev, q2UseNextSunday: true }))}
-                        className="text-rose-600 focus:ring-rose-500"
+                        className="text-blue-600 focus:ring-blue-500"
                       />
                       <span>Fin del Siguiente Domingo</span>
                     </label>
@@ -194,7 +213,7 @@ export const QuadrantSettingsModal: React.FC<QuadrantSettingsModalProps> = ({
                         name="q2Mode"
                         checked={!formData.q2UseNextSunday}
                         onChange={() => setFormData((prev) => ({ ...prev, q2UseNextSunday: false }))}
-                        className="text-rose-600 focus:ring-rose-500"
+                        className="text-blue-600 focus:ring-blue-500"
                       />
                       <span>Días fijos (&gt; {formData.q1Days}d)</span>
                     </label>
@@ -202,33 +221,33 @@ export const QuadrantSettingsModal: React.FC<QuadrantSettingsModalProps> = ({
 
                   {!formData.q2UseNextSunday && (
                     <div className="flex items-center gap-2 pt-1">
-                      <span className="text-[11px] text-slate-500 font-semibold">Entrega en &lt;</span>
+                      <span className="text-[11px] text-slate-500 font-semibold">Inicia en &lt;</span>
                       <input
                         type="number"
                         min={formData.q1Days + 1}
                         max={60}
                         value={formData.q2CustomDays}
                         onChange={(e) => handleQ2CustomDaysChange(parseInt(e.target.value, 10))}
-                        className="w-16 px-2 py-1 rounded-lg border border-slate-300 text-xs font-black text-center focus:ring-2 focus:ring-rose-500 focus:outline-hidden"
+                        className="w-16 px-2 py-1 rounded-lg border border-slate-300 text-xs font-black text-center focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
                       />
                       <span className="text-[11px] text-slate-500 font-semibold">días</span>
                     </div>
                   )}
                 </div>
-                <div className="pt-2 border-t border-slate-100 text-[10px] font-bold text-amber-800 bg-amber-50/50 p-1.5 rounded-md">
-                  Q2: Desde {formData.q1Days}d hasta {q2EndText}
+                <div className="pt-2 border-t border-slate-100 text-[10px] font-bold text-blue-800 bg-blue-50/50 p-1.5 rounded-md">
+                  Q3: Desde {formData.q1Days}d hasta {q2EndText}
                 </div>
               </div>
 
-              {/* Q3 Card */}
-              <div className="bg-white p-3 sm:p-3.5 rounded-xl border border-rose-200 shadow-2xs space-y-2 flex flex-col justify-between">
+              {/* Q4 Card */}
+              <div className="bg-white p-3 sm:p-3.5 rounded-xl border border-orange-200 shadow-2xs space-y-2 flex flex-col justify-between">
                 <div>
                   <div className="flex items-center gap-1.5 mb-1">
-                    <span className="px-1.5 py-0.2 rounded bg-blue-600 text-white text-[10px] font-black">Q3</span>
-                    <label className="text-xs font-bold text-slate-900">3. Recta Final</label>
+                    <span className="px-1.5 py-0.2 rounded bg-orange-500 text-white text-[10px] font-black">Q4</span>
+                    <label className="text-xs font-bold text-slate-900">4. Inician en Quincena</label>
                   </div>
                   <p className="text-[10px] font-semibold text-slate-500 mb-1">
-                    Desde {q2EndText} (Fin de Q2) hasta:
+                    Desde {q2EndText} (Fin de Q3) hasta:
                   </p>
                   <div className="flex items-center gap-2 pt-1">
                     <input
@@ -237,25 +256,25 @@ export const QuadrantSettingsModal: React.FC<QuadrantSettingsModalProps> = ({
                       max={45}
                       value={formData.q3DaysPostSunday}
                       onChange={(e) => handleQ3DaysChange(parseInt(e.target.value, 10))}
-                      className="w-16 px-2 py-1 rounded-lg border border-slate-300 text-xs font-black text-center focus:ring-2 focus:ring-rose-500 focus:outline-hidden"
+                      className="w-16 px-2 py-1 rounded-lg border border-slate-300 text-xs font-black text-center focus:ring-2 focus:ring-orange-500 focus:outline-hidden"
                     />
                     <span className="text-[11px] text-slate-500 font-semibold">días{q3Suffix}</span>
                   </div>
                 </div>
-                <div className="pt-2 border-t border-slate-100 text-[10px] font-bold text-blue-800 bg-blue-50/50 p-1.5 rounded-md">
-                  Q3: Desde {q2EndText} hasta {formData.q3DaysPostSunday}d{q3Suffix}
+                <div className="pt-2 border-t border-slate-100 text-[10px] font-bold text-orange-800 bg-orange-50/50 p-1.5 rounded-md">
+                  Q4: Desde {q2EndText} hasta {formData.q3DaysPostSunday}d{q3Suffix}
                 </div>
               </div>
 
-              {/* Q4 Card */}
-              <div className="bg-white p-3 sm:p-3.5 rounded-xl border border-rose-200 shadow-2xs space-y-2 flex flex-col justify-between">
+              {/* Q5 Card */}
+              <div className="bg-white p-3 sm:p-3.5 rounded-xl border border-yellow-200 shadow-2xs space-y-2 flex flex-col justify-between sm:col-span-2 lg:col-span-2">
                 <div>
                   <div className="flex items-center gap-1.5 mb-1">
-                    <span className="px-1.5 py-0.2 rounded bg-orange-500 text-white text-[10px] font-black">Q4</span>
-                    <label className="text-xs font-bold text-slate-900">4. Entrega Intermedia</label>
+                    <span className="px-1.5 py-0.2 rounded bg-yellow-500 text-white text-[10px] font-black">Q5</span>
+                    <label className="text-xs font-bold text-slate-900">5. Inician en Mes Próximo</label>
                   </div>
-                  <p className="text-[10px] font-semibold text-slate-500 mb-1">
-                    Desde {formData.q3DaysPostSunday}d{q3Suffix} (Fin de Q3) hasta:
+                  <p className="text-[11px] text-slate-600 font-medium leading-relaxed">
+                    Desde {formData.q3DaysPostSunday}d{q3Suffix} (Fin de Q4) hasta el horizonte de mediano plazo:
                   </p>
                   <div className="flex items-center gap-2 pt-1">
                     <input
@@ -264,29 +283,13 @@ export const QuadrantSettingsModal: React.FC<QuadrantSettingsModalProps> = ({
                       max={90}
                       value={formData.q4DaysPostSunday}
                       onChange={(e) => handleQ4DaysChange(parseInt(e.target.value, 10))}
-                      className="w-16 px-2 py-1 rounded-lg border border-slate-300 text-xs font-black text-center focus:ring-2 focus:ring-rose-500 focus:outline-hidden"
+                      className="w-16 px-2 py-1 rounded-lg border border-slate-300 text-xs font-black text-center focus:ring-2 focus:ring-yellow-500 focus:outline-hidden"
                     />
                     <span className="text-[11px] text-slate-500 font-semibold">días{q3Suffix}</span>
                   </div>
                 </div>
-                <div className="pt-2 border-t border-slate-100 text-[10px] font-bold text-orange-800 bg-orange-50/50 p-1.5 rounded-md">
-                  Q4: Desde {formData.q3DaysPostSunday}d hasta {formData.q4DaysPostSunday}d{q3Suffix}
-                </div>
-              </div>
-
-              {/* Q5 Card */}
-              <div className="bg-white p-3 sm:p-3.5 rounded-xl border border-rose-200 shadow-2xs space-y-2 flex flex-col justify-between sm:col-span-2 lg:col-span-2">
-                <div>
-                  <div className="flex items-center gap-1.5 mb-1">
-                    <span className="px-1.5 py-0.2 rounded bg-yellow-500 text-white text-[10px] font-black">Q5</span>
-                    <label className="text-xs font-bold text-slate-900">5. Entrega a Largo Plazo</label>
-                  </div>
-                  <p className="text-[11px] text-slate-600 font-medium leading-relaxed">
-                    Depende directamente del límite de Q4. Agrupa automáticamente todas las tareas activas cuya fecha de entrega sea superior a {formData.q4DaysPostSunday} días{q3Suffix}.
-                  </p>
-                </div>
                 <div className="pt-2 border-t border-slate-100 text-[10px] font-bold text-yellow-900 bg-yellow-50/80 p-1.5 rounded-md">
-                  Q5: Más de {formData.q4DaysPostSunday}d{q3Suffix} (Fin de Q4 en adelante)
+                  Q5: Desde {formData.q3DaysPostSunday}d hasta {formData.q4DaysPostSunday}d{q3Suffix}
                 </div>
               </div>
             </div>

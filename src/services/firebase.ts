@@ -45,6 +45,7 @@ import {
   SharedTaskRecord,
   SharedBoardSubscription,
 } from '../types';
+import { deduplicateTaskList } from '../utils/taskDeduplication';
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
@@ -657,8 +658,8 @@ export async function deleteSingleTaskFromCloud(
 }
 
 /**
- * Seeds local tasks to the cloud subcollection if the subcollection is completely empty.
- * Runs only once so that existing tasks are available for granular sync.
+ * Seeds local tasks to the cloud subcollection if the subcollection is completely empty
+ * and the account has not yet completed subcollection migration.
  */
 export async function seedInitialCloudTasksIfEmpty(
   userKeyOrProfile: string | { uid?: string; email?: string },
@@ -674,9 +675,12 @@ export async function seedInitialCloudTasksIfEmpty(
       getDocs(query(tasksCol, limit(1))),
     ]);
 
-    // Never re-seed local tasks if this account already has cloud metadata
+    const alreadyMigrated =
+      metaSnap.exists() && metaSnap.data()?.tasksMigratedToSubcollection === true;
+
+    // Never re-seed local tasks if this account already completed subcollection migration
     // (an empty tasks collection then means tasks were intentionally deleted elsewhere).
-    if (snap.empty && !metaSnap.exists()) {
+    if (snap.empty && !alreadyMigrated) {
       const BATCH_LIMIT = 400;
       for (let i = 0; i < localTasks.length; i += BATCH_LIMIT) {
         const chunk = localTasks.slice(i, i + BATCH_LIMIT);
@@ -687,11 +691,230 @@ export async function seedInitialCloudTasksIfEmpty(
         });
         await batch.commit();
       }
+      await setDoc(
+        metaRef,
+        {
+          tasksMigratedToSubcollection: true,
+          tasksMigratedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
       console.log(`[Realtime Sync] Seeded ${localTasks.length} initial tasks to cloud.`);
     }
   } catch (e) {
     console.warn('[Realtime Sync] Error seeding initial tasks:', e);
   }
+}
+
+/**
+ * Fetches legacy top-level user_data tasks/boards and backup snapshots for one-time
+ * migration into the granular /tasks subcollection.
+ */
+async function fetchLegacyCloudRecoveryData(
+  userKeyOrProfile: string | { uid?: string; email?: string }
+): Promise<{ tasks: TaskItem[]; boards: Board[] }> {
+  let uid = '';
+  let email = '';
+
+  if (typeof userKeyOrProfile === 'object' && userKeyOrProfile !== null) {
+    uid = userKeyOrProfile.uid || '';
+    email = userKeyOrProfile.email || '';
+  } else {
+    const s = String(userKeyOrProfile || '');
+    if (s.includes('@')) {
+      email = s;
+      uid = s;
+    } else {
+      uid = s;
+    }
+  }
+
+  const docKeys: string[] = [getCanonicalUserKey(userKeyOrProfile)];
+  if (email) {
+    docKeys.push(getEmailDocKey(email));
+    docKeys.push(email.toLowerCase().trim());
+  }
+  if (uid && uid !== email) {
+    docKeys.push(uid);
+  }
+  if (email.toLowerCase().includes('lissandro545')) {
+    docKeys.push('lissandro-google-uid-545');
+  }
+
+  const uniqueKeys = Array.from(new Set(docKeys.filter(Boolean)));
+  let bestTopTasks: TaskItem[] = [];
+  let bestTopBoards: Board[] = [];
+  let bestTopManualCount = -1;
+  let bestTopUpdatedMs = 0;
+
+  const docs = await Promise.all(
+    uniqueKeys.map(async (key) => {
+      try {
+        return await getDoc(doc(db, 'user_data', key));
+      } catch (e) {
+        console.warn(`[Realtime Sync] Legacy read skip for ${key}:`, e);
+        return null;
+      }
+    })
+  );
+
+  for (const snap of docs) {
+    if (!snap || !snap.exists()) continue;
+    const data = snap.data() as Partial<CloudUserData>;
+    const topTasks = Array.isArray(data.tasks) ? data.tasks : [];
+    const topBoards = Array.isArray(data.boards) ? data.boards : [];
+    const manualCount = topTasks.filter((t) => !t?.externalSource).length;
+    const updatedMs = data.updatedAt ? new Date(data.updatedAt).getTime() || 0 : 0;
+
+    if (
+      topTasks.length > 0 &&
+      (manualCount > bestTopManualCount ||
+        (manualCount === bestTopManualCount && updatedMs > bestTopUpdatedMs) ||
+        (bestTopTasks.length === 0 && topTasks.length > 0))
+    ) {
+      bestTopTasks = topTasks;
+      bestTopBoards = topBoards;
+      bestTopManualCount = manualCount;
+      bestTopUpdatedMs = updatedMs;
+    } else if (bestTopBoards.length === 0 && topBoards.length > 0) {
+      bestTopBoards = topBoards;
+    }
+  }
+
+  const backups = await fetchCloudBackupsList(userKeyOrProfile).catch(() => []);
+  const latestBackup = backups[0];
+  const backupTasks = Array.isArray(latestBackup?.data?.tasks) ? latestBackup.data.tasks : [];
+  const backupBoards = Array.isArray(latestBackup?.data?.boards) ? latestBackup.data.boards : [];
+  const backupManualCount = backupTasks.filter((t) => !t?.externalSource).length;
+  const backupUpdatedMs = latestBackup?.createdAt ? new Date(latestBackup.createdAt).getTime() || 0 : 0;
+
+  let chosenTasks = bestTopTasks;
+  if (
+    backupTasks.length > 0 &&
+    (bestTopTasks.length === 0 ||
+      backupManualCount > bestTopManualCount ||
+      (backupManualCount === bestTopManualCount && backupUpdatedMs > bestTopUpdatedMs))
+  ) {
+    chosenTasks = backupTasks;
+  }
+
+  const chosenBoards = bestTopBoards.length >= backupBoards.length ? bestTopBoards : backupBoards;
+  return { tasks: chosenTasks, boards: chosenBoards };
+}
+
+/**
+ * Reconciles initial authoritative subcollection snapshot against legacy top-level cloud docs,
+ * backups, and local tasks if this account hasn't yet completed subcollection migration.
+ * Ensures existing boards/tasks are never wiped by an empty or ICS-only subcollection.
+ */
+export async function reconcileAndMigrateCloudTasks(
+  userKeyOrProfile: string | { uid?: string; email?: string },
+  subcollectionTasks: TaskItem[],
+  localTasks: TaskItem[],
+  currentBoards: Board[] = []
+): Promise<{ tasks: TaskItem[]; recoveredBoards?: Board[]; didMigrate: boolean }> {
+  const userDocKey = getCanonicalUserKey(userKeyOrProfile);
+  if (!userDocKey) {
+    return { tasks: deduplicateTaskList(subcollectionTasks).cleanTasks, didMigrate: false };
+  }
+
+  const metaRef = doc(db, 'user_data', userDocKey, 'meta', 'config');
+  const metaSnap = await getDoc(metaRef);
+  const metaData = metaSnap.exists() ? (metaSnap.data() as Record<string, any>) : {};
+  const alreadyMigrated = metaData?.tasksMigratedToSubcollection === true;
+
+  if (alreadyMigrated) {
+    return {
+      tasks: deduplicateTaskList(subcollectionTasks).cleanTasks,
+      didMigrate: false,
+    };
+  }
+
+  // Account has NOT been migrated to /tasks subcollection yet:
+  // Merge subcollection tasks (e.g. recent ICS) + local tasks + legacy top-level/backup cloud tasks.
+  const legacy = await fetchLegacyCloudRecoveryData(userKeyOrProfile);
+  const combined = [...subcollectionTasks, ...localTasks, ...legacy.tasks];
+  const { cleanTasks, removedTaskIds } = deduplicateTaskList(combined);
+
+  const subById = new Map<string, TaskItem>();
+  subcollectionTasks.forEach((t) => {
+    if (t?.id) subById.set(t.id, t);
+  });
+
+  const cleanIds = new Set(cleanTasks.map((t) => t.id));
+  const idsToDelete = Array.from(
+    new Set(removedTaskIds.filter((id) => id && !cleanIds.has(id) && subById.has(id)))
+  );
+
+  const tasksToWrite = cleanTasks.filter((t) => {
+    const existing = subById.get(t.id);
+    if (!existing) return true;
+    return JSON.stringify(existing) !== JSON.stringify(t);
+  });
+
+  type BatchOp =
+    | { kind: 'set'; id: string; payload: Record<string, any> }
+    | { kind: 'delete'; id: string };
+  const ops: BatchOp[] = [
+    ...idsToDelete.map((id) => ({ kind: 'delete' as const, id })),
+    ...tasksToWrite.map((t) => ({
+      kind: 'set' as const,
+      id: t.id,
+      payload: JSON.parse(JSON.stringify(t)),
+    })),
+  ];
+
+  const BATCH_LIMIT = 400;
+  for (let i = 0; i < ops.length; i += BATCH_LIMIT) {
+    const chunk = ops.slice(i, i + BATCH_LIMIT);
+    const batch = writeBatch(db);
+    chunk.forEach((op) => {
+      const ref = doc(db, 'user_data', userDocKey, 'tasks', op.id);
+      if (op.kind === 'delete') {
+        batch.delete(ref);
+      } else {
+        batch.set(ref, op.payload);
+      }
+    });
+    await batch.commit();
+  }
+
+  const existingMetaBoards: Board[] = Array.isArray(metaData?.boards)
+    ? metaData.boards
+    : currentBoards;
+  const boardMap = new Map<string, Board>();
+  existingMetaBoards.forEach((b) => {
+    if (b?.id) boardMap.set(b.id, b);
+  });
+  let boardsChanged = false;
+  legacy.boards.forEach((b) => {
+    if (b?.id && !boardMap.has(b.id)) {
+      boardMap.set(b.id, b);
+      boardsChanged = true;
+    }
+  });
+  const mergedBoards = Array.from(boardMap.values());
+
+  if (metaSnap.exists() || cleanTasks.length > 0 || boardsChanged) {
+    const metaPatch: Record<string, any> = {
+      tasksMigratedToSubcollection: true,
+      tasksMigratedAt: new Date().toISOString(),
+    };
+    if (boardsChanged && mergedBoards.length > 0) {
+      metaPatch.boards = mergedBoards;
+    }
+    await setDoc(metaRef, JSON.parse(JSON.stringify(metaPatch)), { merge: true });
+  }
+
+  console.log(
+    `[Realtime Sync] Migrated/reconciled ${cleanTasks.length} tasks (${tasksToWrite.length} written) to subcollection.`
+  );
+
+  return {
+    tasks: cleanTasks,
+    recoveredBoards: boardsChanged ? mergedBoards : undefined,
+    didMigrate: tasksToWrite.length > 0 || legacy.tasks.length > 0,
+  };
 }
 
 /**
@@ -948,6 +1171,8 @@ export async function replaceCloudRealtimeStateWithSnapshot(
         calendarSyncSettings: snapshotData.calendarSyncSettings,
         sharedBoards: snapshotData.sharedBoards,
         sharedSubscriptions: snapshotData.sharedSubscriptions,
+        tasksMigratedToSubcollection: true,
+        tasksMigratedAt: new Date().toISOString(),
       })
     );
     await setDoc(metaRef, cleanMetaPayload);

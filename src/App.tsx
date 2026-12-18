@@ -11,7 +11,6 @@ import {
   LightThemeConfig,
   UserProfile,
   TimeColorLevel,
-  BiometricRecord,
   Board,
   CustomTypeDefinition,
   CustomPriorityDefinition,
@@ -91,7 +90,7 @@ import {
   deleteCloudBackupSnapshot,
   syncSingleTaskToCloud,
   deleteSingleTaskFromCloud,
-  seedInitialCloudTasksIfEmpty,
+  reconcileAndMigrateCloudTasks,
   seedInitialCloudSettingsIfMissing,
   subscribeToCloudTasks,
   syncSettingsToCloud,
@@ -109,7 +108,6 @@ import {
   subscribeToSharedBoardTasks,
 } from './services/firebase';
 import { verifyKingsHubSession } from './services/kingsAuth';
-import { getBiometricRecord, isVaultLocked, setVaultLocked } from './services/biometrics';
 import {
   InAppNotification,
   buildQuadrantSummaries,
@@ -146,7 +144,6 @@ import { TaskModal } from './components/TaskModal';
 import { ReportsModal } from './components/ReportsModal';
 import { SettingsModal } from './components/SettingsModal';
 import { ShareBoardModal } from './components/ShareBoardModal';
-import { BiometricLockScreen } from './components/BiometricLockScreen';
 import { NotificationsModal } from './components/NotificationsModal';
 import { SemaforoFilterModal } from './components/SemaforoFilterModal';
 import { AppUpdateModal } from './components/AppUpdateModal';
@@ -223,14 +220,10 @@ export default function App() {
     }
   };
 
-  // User Auth (Kings Hub delegated when opened from Kings Hub; Google Sign-In otherwise) & Native Biometrics
+  // User Auth (Kings Hub delegated when opened from Kings Hub; Google Sign-In otherwise)
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => getStoredUserProfile());
   const [isKingsHubDelegated, setIsKingsHubDelegated] = useState<boolean>(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
-  const [biometricRecord, setBiometricRecord] = useState<BiometricRecord>(() => getBiometricRecord());
-  const [isLocked, setIsLocked] = useState<boolean>(() =>
-    Capacitor.isNativePlatform() ? isVaultLocked() : false
-  );
 
   // Views order requested by user:
   // tablero (modal trigger), kanban, tabla, calendario, gantt, eisenhower, historial (plus global dashboard)
@@ -344,13 +337,31 @@ export default function App() {
 
   // Auth: Kings Hub Delegated when opened from Kings Hub; otherwise Google Sign-In (Web & Native Android)
   useEffect(() => {
+    const applyUserIfChanged = (nextUser: UserProfile | null) => {
+      setCurrentUser((prev) => {
+        if (!prev && !nextUser) return prev;
+        if (
+          prev &&
+          nextUser &&
+          prev.uid === nextUser.uid &&
+          prev.email === nextUser.email &&
+          prev.displayName === nextUser.displayName &&
+          prev.photoURL === nextUser.photoURL &&
+          prev.authProvider === nextUser.authProvider
+        ) {
+          return prev;
+        }
+        return nextUser;
+      });
+    };
+
     const startGoogleAuthListener = () =>
       initAuth(
         (user, _token, profile) => {
           if (profile) {
-            setCurrentUser({ ...profile, authProvider: 'google' });
+            applyUserIfChanged({ ...profile, authProvider: 'google' });
           } else if (user) {
-            setCurrentUser({
+            applyUserIfChanged({
               uid: user.uid,
               displayName: user.displayName || user.email?.split('@')[0] || 'Usuario',
               email: user.email || '',
@@ -360,7 +371,7 @@ export default function App() {
           }
         },
         () => {
-          setCurrentUser(null);
+          applyUserIfChanged(null);
         }
       );
 
@@ -420,6 +431,7 @@ export default function App() {
   const [settingsInitialTab, setSettingsInitialTab] = useState<
     'boards' | 'accounts' | 'transfer' | 'planning' | 'types' | 'priorities' | 'tags' | 'theme'
   >('boards');
+  const [settingsInitialMobileView, setSettingsInitialMobileView] = useState<'menu' | 'detail'>('menu');
   const [calendarSyncSettings, setCalendarSyncSettings] = useState<CalendarSyncSettings>(() =>
     loadCalendarSyncSettings()
   );
@@ -447,6 +459,8 @@ export default function App() {
   const lastSyncedSharedFingerprintRef = useRef<Record<string, string>>({});
   const pendingShareTasksRef = useRef<Record<string, SharedTaskRecord[]>>({});
   const isCalendarSyncingRef = useRef(false);
+  const cloudHydrationSettledRef = useRef<boolean>(!getStoredUserProfile());
+  const triggerPendingCalendarSyncRef = useRef<(() => void) | null>(null);
 
   const updateSharedBoardsState = (next: SharedBoardConfig[]) => {
     sharedBoardsRef.current = next;
@@ -559,32 +573,79 @@ export default function App() {
     });
   };
 
+  const currentUserKey = currentUser ? getCanonicalUserKey(currentUser) : '';
+
   useEffect(() => {
-    if (!currentUser || !realtimeSyncEnabled) {
+    const activeUser = currentUserRef.current;
+    if (!activeUser || !realtimeSyncEnabled) {
+      cloudHydrationSettledRef.current = true;
       setRealtimeStatus('paused');
       return;
     }
 
+    cloudHydrationSettledRef.current = false;
     let unsubscribeTasks: (() => void) | null = null;
     let unsubscribeSettings: (() => void) | null = null;
     let cancelled = false;
 
+    const hydrationFallbackTimer = setTimeout(() => {
+      if (!cancelled && !cloudHydrationSettledRef.current) {
+        cloudHydrationSettledRef.current = true;
+      }
+    }, 12000);
+
     const startListening = () => {
       if (cancelled) return;
+      const syncUser = currentUserRef.current || activeUser;
       setRealtimeStatus('connected');
       if (!unsubscribeTasks) {
         unsubscribeTasks = subscribeToCloudTasks(
-          currentUser,
-          (changedTasks, removedIds, isAuthoritativeSnapshot) => {
+          syncUser,
+          async (changedTasks, removedIds, isAuthoritativeSnapshot) => {
+            if (cancelled) return;
             if (isAuthoritativeSnapshot) {
-              if (changedTasks.length > 0) {
-                const clean = deduplicateTasks(changedTasks);
-                tasksRef.current = clean;
-                saveTasks(clean);
-                setTasks(clean);
-              } else if (tasksRef.current.length > 0) {
-                // Initial cloud tasks collection empty, seed local tasks in background
-                seedInitialCloudTasksIfEmpty(currentUser, tasksRef.current).catch(console.warn);
+              try {
+                const result = await reconcileAndMigrateCloudTasks(
+                  syncUser,
+                  changedTasks,
+                  tasksRef.current,
+                  boardsRef.current
+                );
+                if (cancelled) return;
+
+                if (result.recoveredBoards && result.recoveredBoards.length > 0) {
+                  boardsRef.current = result.recoveredBoards;
+                  setBoards(result.recoveredBoards);
+                  saveBoards(result.recoveredBoards);
+                }
+
+                if (result.didMigrate || result.tasks.length > 0 || changedTasks.length > 0) {
+                  const clean = deduplicateTasks(result.tasks);
+                  tasksRef.current = clean;
+                  saveTasks(clean);
+                  setTasks(clean);
+                }
+
+                if (result.didMigrate) {
+                  setCloudSyncStatus((prev) => ({
+                    ...prev,
+                    msg: `✓ Tableros recuperados y sincronizados (${result.tasks.length} tareas)`,
+                    isError: false,
+                  }));
+                }
+              } catch (err) {
+                console.warn('[Realtime Sync] Error reconciling initial cloud tasks:', err);
+                if (!cancelled && changedTasks.length > 0) {
+                  const combined = deduplicateTasks([...changedTasks, ...tasksRef.current]);
+                  tasksRef.current = combined;
+                  saveTasks(combined);
+                  setTasks(combined);
+                }
+              } finally {
+                if (!cancelled) {
+                  cloudHydrationSettledRef.current = true;
+                  triggerPendingCalendarSyncRef.current?.();
+                }
               }
               return;
             }
@@ -610,12 +671,15 @@ export default function App() {
           },
           (err) => {
             console.warn('[Realtime Sync] Tasks listener notice:', err);
+            if (!cancelled) {
+              cloudHydrationSettledRef.current = true;
+            }
           }
         );
       }
 
       if (!unsubscribeSettings) {
-        unsubscribeSettings = subscribeToCloudSettings(currentUser, (cloudSettings) => {
+        unsubscribeSettings = subscribeToCloudSettings(syncUser, (cloudSettings) => {
           if (cloudSettings.boards && Array.isArray(cloudSettings.boards) && cloudSettings.boards.length > 0) {
             boardsRef.current = cloudSettings.boards;
             setBoards(cloudSettings.boards);
@@ -694,12 +758,11 @@ export default function App() {
     // 1. Start listening immediately on mount / login
     startListening();
 
-    // 2. Background seed initial local tasks & missing settings (never blocks connection)
+    // 2. Background seed missing settings only (tasks are reconciled safely on initial snapshot)
     (async () => {
       try {
-        await seedInitialCloudTasksIfEmpty(currentUser, tasksRef.current);
         if (cancelled) return;
-        await seedInitialCloudSettingsIfMissing(currentUser, {
+        await seedInitialCloudSettingsIfMissing(activeUser, {
           boards: boardsRef.current,
           customTypes: types,
           customPriorities: priorities,
@@ -745,13 +808,14 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      clearTimeout(hydrationFallbackTimer);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('focus', handleWakeup);
       window.removeEventListener('pageshow', handleWakeup);
       window.removeEventListener('online', handleWakeup);
       stopListening();
     };
-  }, [currentUser, realtimeSyncEnabled]);
+  }, [currentUserKey, realtimeSyncEnabled]);
 
   const handleUploadCloudBackup = async (): Promise<boolean> => {
     if (!currentUser) {
@@ -2002,6 +2066,13 @@ export default function App() {
     const FOREGROUND_SYNC_COOLDOWN_MS = 15 * 60 * 1000;
 
     const evaluateCalendarSync = (allowCooldownRefresh: boolean) => {
+      if (
+        currentUserRef.current &&
+        realtimeSyncEnabledRef.current &&
+        !cloudHydrationSettledRef.current
+      ) {
+        return;
+      }
       const cfg = calendarSyncSettingsRef.current;
       if (!cfg.masterEnabled) return;
       if (!cfg.google.enabled && !cfg.ics.enabled) return;
@@ -2025,6 +2096,8 @@ export default function App() {
       }
     };
 
+    triggerPendingCalendarSyncRef.current = () => evaluateCalendarSync(true);
+
     const startupTimer = setTimeout(() => evaluateCalendarSync(true), 3000);
     const interval = setInterval(() => evaluateCalendarSync(false), 30000);
     const handleForeground = () => {
@@ -2037,6 +2110,7 @@ export default function App() {
     window.addEventListener('online', handleForeground);
 
     return () => {
+      triggerPendingCalendarSyncRef.current = null;
       clearTimeout(startupTimer);
       clearInterval(interval);
       document.removeEventListener('visibilitychange', handleForeground);
@@ -2147,7 +2221,9 @@ export default function App() {
         title: `${prefix} · ${task.title}`,
         body: isOverdue
           ? `🚨 Vencida (${formattedEnd})`
-          : `⏰ Vence: ${formattedEnd}`,
+          : quadrant === 1
+          ? `⏳ En proceso (Límite: ${formattedEnd})`
+          : `⏰ Inicia pronto (${new Date(task.startDate).toLocaleDateString([], { day: '2-digit', month: 'short' })})`,
         type: isOverdue ? 'overdue' : quadrant === 1 ? 'warning' : 'info',
         timestamp: new Date(now).toISOString(),
         taskId: task.id,
@@ -3537,18 +3613,6 @@ export default function App() {
     }
   };
 
-  // Biometrics Lock Screen
-  if (isLocked) {
-    return (
-      <BiometricLockScreen
-        onUnlocked={() => {
-          setIsLocked(false);
-          setVaultLocked(false);
-        }}
-      />
-    );
-  }
-
   // Master Board or Individual Board State
   const isMasterBoard = currentBoardId === 'master';
   const currentBoard: Board = isMasterBoard
@@ -3567,16 +3631,23 @@ export default function App() {
       };
 
   const isTaskInPlanningPeriod = (t: TaskItem, plan: PlanningPeriodConfig): boolean => {
-    if (!plan.enabled || !plan.startDate || !plan.endDate) return true;
+    if (!plan || !plan.enabled || !plan.startDate || !plan.endDate) return true;
     const taskStartMs = new Date(t.startDate).getTime();
+    const taskEndMs = new Date(t.endDate).getTime();
     const planStartMs = new Date(plan.startDate).getTime();
     const planEndMs = new Date(plan.endDate).getTime();
 
-    // 1. Tarea iniciada dentro del período del plan actual
-    if (taskStartMs >= planStartMs && taskStartMs <= planEndMs) return true;
+    // 1. Tarea que cae dentro del rango o se solapa con el período del plan
+    if (taskStartMs <= planEndMs && taskEndMs >= planStartMs) return true;
 
-    // 2. Tarea de plan anterior que aún continúa activa (regla de arrastre inteligente)
+    // 2. Tarea de plan anterior que aún continúa activa (arrastre inteligente de pendientes)
     if (taskStartMs < planStartMs && t.status !== 'done') return true;
+
+    // 3. Tarea completada durante las fechas de este plan
+    if (t.status === 'done' && t.completedAt) {
+      const compMs = new Date(t.completedAt).getTime();
+      if (compMs >= planStartMs && compMs <= planEndMs) return true;
+    }
 
     return false;
   };
@@ -3635,6 +3706,7 @@ export default function App() {
         onOpenReports={() => setIsReportsOpen(true)}
         onOpenSettings={(tab) => {
           setSettingsInitialTab((tab as any) || 'boards');
+          setSettingsInitialMobileView(tab ? 'detail' : 'menu');
           setIsSettingsOpen(true);
         }}
         calendarSyncMasterEnabled={calendarSyncSettings.masterEnabled}
@@ -3686,6 +3758,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setSettingsInitialTab('planning');
+                  setSettingsInitialMobileView('detail');
                   setIsSettingsOpen(true);
                 }}
                 className="px-2.5 py-1 text-[11px] font-bold text-sky-700 hover:text-sky-900 hover:bg-sky-100/70 rounded-lg transition-colors cursor-pointer"
@@ -3756,6 +3829,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setSettingsInitialTab('accounts');
+                      setSettingsInitialMobileView('detail');
                       setIsSettingsOpen(true);
                     }}
                     className="min-h-[40px] px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
@@ -3828,6 +3902,7 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     setSettingsInitialTab('accounts');
+                    setSettingsInitialMobileView('detail');
                     setIsSettingsOpen(true);
                   }}
                   className="min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
@@ -3860,7 +3935,7 @@ export default function App() {
               }`}
             >
               <Grid2x2 className="w-3.5 h-3.5" />
-              <span>Eisenhower 3x3</span>
+              <span>Matriz</span>
             </button>
 
             <button
@@ -4318,7 +4393,7 @@ export default function App() {
         }}
       />
 
-      {/* Settings Modal (with Biometrics, Planning and Semáforo inside) */}
+      {/* Settings Modal (Planning, Backups, Accounts, Types, Priorities, Theme) */}
       <SettingsModal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
@@ -4348,11 +4423,6 @@ export default function App() {
         }}
         currentUser={currentUser}
         isKingsHubDelegated={isKingsHubDelegated}
-        biometricRecord={biometricRecord}
-        onBiometricStatusChange={() => {
-          setBiometricRecord(getBiometricRecord());
-          setIsLocked(isVaultLocked());
-        }}
         allTasks={tasks}
         onImportBoard={handleImportBoardAction}
         onUploadCloudBackup={handleUploadCloudBackup}
@@ -4385,6 +4455,7 @@ export default function App() {
         onToggleShareSubscription={handleToggleShareSubscription}
         onRemoveShareSubscription={handleRemoveShareSubscription}
         initialTab={settingsInitialTab}
+        initialMobileView={settingsInitialMobileView}
       />
 
       {/* Live Share & ICS Feed Modal */}
@@ -4403,6 +4474,7 @@ export default function App() {
         onJoinShareByInput={handleJoinShareByInput}
         onOpenFullBackupExport={() => {
           setSettingsInitialTab('transfer');
+          setSettingsInitialMobileView('detail');
           setIsSettingsOpen(true);
         }}
       />

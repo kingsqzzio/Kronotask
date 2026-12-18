@@ -12,6 +12,10 @@ export function calculateComplianceMetrics(tasks: TaskItem[]): ComplianceMetrics
       completedLate: 0,
       pendingOnTime: 0,
       overdueTasks: 0,
+      evaluatedTasks: 0,
+      outOfDeadlineEvaluated: 0,
+      closedMissedTasks: 0,
+      activeOverdueTasks: 0,
       complianceRate: 100,
       averageCompletionHours: 0,
     };
@@ -55,15 +59,20 @@ export function calculateComplianceMetrics(tasks: TaskItem[]): ComplianceMetrics
     }
   });
 
-  // Regla del usuario: La efectividad es (Tareas cerradas a tiempo / Total de tareas cerradas)
-  // Total de tareas cerradas = Tareas completadas a tiempo + Tareas completadas a destiempo + Tareas cerradas no cumplidas
-  const totalClosedTasks = completedTasks + closedMissedTasks;
-  const complianceRate = totalClosedTasks > 0
-    ? Math.round((completedOnTime / totalClosedTasks) * 100)
-    : 100;
-
   // Tareas vencidas en total = Vencidas activas + Cerradas no cumplidas
   const overdueTasks = activeOverdue + closedMissedTasks;
+
+  // Universo de tareas evaluadas: tareas completadas (a tiempo o a destiempo) + tareas vencidas no cumplidas
+  const evaluatedTasks = completedTasks + overdueTasks;
+
+  // Tasa de cumplimiento ejecutiva confirmada por el usuario:
+  // (Tareas entregadas a tiempo / Total evaluadas incluyendo vencidas no cumplidas)
+  const complianceRate = evaluatedTasks > 0
+    ? Math.round((completedOnTime / evaluatedTasks) * 100)
+    : 100;
+
+  // Total de tareas fuera de plazo evaluadas = completadas tarde + vencidas no cumplidas
+  const outOfDeadlineEvaluated = completedLate + overdueTasks;
 
   const averageCompletionHours = completedTasks > 0
     ? Math.round((totalCompletionHours / completedTasks) * 10) / 10
@@ -76,12 +85,16 @@ export function calculateComplianceMetrics(tasks: TaskItem[]): ComplianceMetrics
     completedLate,
     pendingOnTime,
     overdueTasks,
+    evaluatedTasks,
+    outOfDeadlineEvaluated,
+    closedMissedTasks,
+    activeOverdueTasks: activeOverdue,
     complianceRate,
     averageCompletionHours,
   };
 }
 
-export function exportTasksToExcel(tasks: TaskItem[]) {
+export function exportTasksToExcel(tasks: TaskItem[], dateRangeText?: string) {
   const metrics = calculateComplianceMetrics(tasks);
 
   const headers = [
@@ -105,7 +118,7 @@ export function exportTasksToExcel(tasks: TaskItem[]) {
   ];
 
   const rows = tasks.map((t) => {
-    const timeCalc = calculateTimeLevel(t.startDate, t.endDate, Date.now(), t.status === 'done');
+    const timeCalc = calculateTimeLevel(t.startDate, t.endDate, Date.now(), t.status === 'done', t.completionOutcome);
     let complianceStatus = 'En tiempo';
     if (t.status === 'done') {
       if (t.completionOutcome === 'missed') {
@@ -143,13 +156,17 @@ export function exportTasksToExcel(tasks: TaskItem[]) {
   const summaryLines = [
     '',
     '--- RESUMEN EJECUTIVO DE CUMPLIMIENTO ---',
+    ...(dateRangeText ? [`"Rango de Fechas Analizado","${dateRangeText}"`] : []),
     `"Total Tareas Analizadas",${metrics.totalTasks}`,
-    `"Tasa de Cumplimiento",${metrics.complianceRate}%`,
+    `"Tareas Evaluadas (Cerradas o Vencidas)",${metrics.evaluatedTasks}`,
+    `"Tasa de Cumplimiento (${metrics.completedOnTime} a tiempo de ${metrics.evaluatedTasks} evaluadas)",${metrics.complianceRate}%`,
     `"Tareas Completadas a Tiempo",${metrics.completedOnTime}`,
     `"Tareas Completadas con Retraso",${metrics.completedLate}`,
-    `"Tareas Pendientes en Plazo",${metrics.pendingOnTime}`,
-    `"Tareas Vencidas (Nivel Negro)",${metrics.overdueTasks}`,
+    `"Tareas Vencidas / No Cumplidas",${metrics.overdueTasks}`,
+    `"Tareas Pendientes Activas en Plazo",${metrics.pendingOnTime}`,
+    `"Tareas Fuera de Plazo Evaluadas (Retraso + Vencidas)",${metrics.outOfDeadlineEvaluated}`,
     `"Tiempo Promedio de Completado",${metrics.averageCompletionHours} horas`,
+    `"Fórmula de Cumplimiento","${metrics.evaluatedTasks} evaluadas = ${metrics.completedOnTime} a tiempo + ${metrics.completedLate} a destiempo + ${metrics.overdueTasks} vencidas (no cumplidas) -> ${metrics.completedOnTime}/${metrics.evaluatedTasks} = ${metrics.complianceRate}%"`,
     `"Fecha de Generación","${new Date().toLocaleString()}"`,
   ];
 
@@ -165,12 +182,12 @@ export function exportTasksToExcel(tasks: TaskItem[]) {
   URL.revokeObjectURL(url);
 }
 
-export function printCompliancePDF(tasks: TaskItem[]) {
+export function printCompliancePDF(tasks: TaskItem[], dateRangeText?: string) {
   const metrics = calculateComplianceMetrics(tasks);
   const nowStr = new Date().toLocaleString();
 
   const taskRowsHtml = tasks.map((t) => {
-    const timeCalc = calculateTimeLevel(t.startDate, t.endDate, Date.now(), t.status === 'done');
+    const timeCalc = calculateTimeLevel(t.startDate, t.endDate, Date.now(), t.status === 'done', t.completionOutcome);
     const colorMap: Record<string, string> = {
       green: '#10b981',
       blue: '#0ea5e9',
@@ -293,6 +310,7 @@ export function printCompliancePDF(tasks: TaskItem[]) {
         </div>
         <div class="meta-info">
           <div><strong>Fecha Emisión:</strong> ${nowStr}</div>
+          ${dateRangeText ? `<div><strong>Rango Evaluado:</strong> ${dateRangeText}</div>` : ''}
           <div><strong>Total Tareas:</strong> ${metrics.totalTasks}</div>
           <div class="no-print" style="margin-top: 8px;">
             <button onclick="window.print()" style="padding: 6px 14px; background: #2563eb; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: 600;">
@@ -307,20 +325,28 @@ export function printCompliancePDF(tasks: TaskItem[]) {
           <div class="kpi-val" style="color: ${metrics.complianceRate >= 80 ? '#10b981' : '#f59e0b'};">
             ${metrics.complianceRate}%
           </div>
-          <div class="kpi-lbl">Tasa de Cumplimiento</div>
+          <div class="kpi-lbl">Tasa Cumplimiento</div>
+          <div style="font-size: 11px; color: #059669; font-weight: 600; margin-top: 4px;">${metrics.completedOnTime} a tiempo de ${metrics.evaluatedTasks} evaluadas</div>
         </div>
         <div class="kpi-card" style="border-top: 4px solid #0ea5e9;">
           <div class="kpi-val">${metrics.completedTasks}</div>
           <div class="kpi-lbl">Tareas Completadas</div>
+          <div style="font-size: 11px; color: #0284c7; font-weight: 600; margin-top: 4px;">${metrics.completedOnTime} a tiempo • ${metrics.completedLate} a destiempo</div>
+        </div>
+        <div class="kpi-card" style="border-top: 4px solid #1c1917;">
+          <div class="kpi-val" style="color: ${metrics.overdueTasks > 0 ? '#b91c1c' : '#0f172a'};">${metrics.overdueTasks}</div>
+          <div class="kpi-lbl">Vencidas / No Cumplidas</div>
+          <div style="font-size: 11px; color: #b91c1c; font-weight: 600; margin-top: 4px;">Plazo vencido (evaluadas)</div>
         </div>
         <div class="kpi-card" style="border-top: 4px solid #f97316;">
           <div class="kpi-val">${metrics.pendingOnTime}</div>
           <div class="kpi-lbl">Activas en Plazo</div>
+          <div style="font-size: 11px; color: #d97706; font-weight: 600; margin-top: 4px;">De ${metrics.totalTasks} totales</div>
         </div>
-        <div class="kpi-card" style="border-top: 4px solid #1c1917;">
-          <div class="kpi-val" style="color: ${metrics.overdueTasks > 0 ? '#b91c1c' : '#0f172a'};">${metrics.overdueTasks}</div>
-          <div class="kpi-lbl">Vencidas (Nivel Negro)</div>
-        </div>
+      </div>
+
+      <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 14px; font-size: 12px; margin-bottom: 22px; color: #334155;">
+        <strong>Desglose Aritmético:</strong> ${metrics.evaluatedTasks} evaluadas = ${metrics.completedOnTime} a tiempo + ${metrics.completedLate} a destiempo + ${metrics.overdueTasks} vencidas (no cumplidas) &nbsp;|&nbsp; <strong>Efectividad:</strong> ${metrics.completedOnTime} / ${metrics.evaluatedTasks} = ${metrics.complianceRate}%
       </div>
 
       <h3 style="font-size: 15px; margin-bottom: 8px; color: #1e293b;">Detalle Individual de Tareas</h3>
@@ -354,4 +380,175 @@ export function printCompliancePDF(tasks: TaskItem[]) {
 
   printWindow.document.write(html);
   printWindow.document.close();
+}
+
+export interface ReportDateRange {
+  startDate?: string | null;
+  endDate?: string | null;
+  preset?: 'all' | '7d' | '30d' | 'this_month' | 'last_month' | 'custom';
+}
+
+export interface WeeklyComplianceStat {
+  weekKey: string;
+  label: string;
+  shortLabel: string;
+  startDate: string;
+  endDate: string;
+  totalEvaluated: number;
+  completedOnTime: number;
+  completedLate: number;
+  overdue: number;
+  complianceRate: number;
+}
+
+export function filterTasksByDateRange(tasks: TaskItem[], range?: ReportDateRange): TaskItem[] {
+  if (!range || range.preset === 'all' || (!range.startDate && !range.endDate)) {
+    return tasks;
+  }
+  const startMs = range.startDate ? new Date(range.startDate).getTime() : -Infinity;
+  const endMs = range.endDate ? new Date(range.endDate).getTime() : Infinity;
+
+  return tasks.filter((t) => {
+    const taskStart = new Date(t.startDate).getTime();
+    const taskEnd = new Date(t.endDate).getTime();
+    const taskComp = t.completedAt ? new Date(t.completedAt).getTime() : null;
+
+    // 1. Tarea completada dentro del período o cuya fecha fin cae en el rango
+    if (taskComp && taskComp >= startMs && taskComp <= endMs) return true;
+    if (taskEnd >= startMs && taskEnd <= endMs) return true;
+    if (taskStart >= startMs && taskStart <= endMs) return true;
+
+    // 2. Tarea activa o continua que se solapa con el intervalo seleccionado
+    if (taskStart <= endMs && taskEnd >= startMs) return true;
+
+    return false;
+  });
+}
+
+export function calculateWeeklyComplianceStats(
+  tasks: TaskItem[],
+  numWeeks = 8,
+  range?: ReportDateRange
+): WeeklyComplianceStat[] {
+  const weeks: { start: Date; end: Date; label: string; shortLabel: string }[] = [];
+  const now = new Date();
+
+  // Rango personalizado explícito
+  if (range && range.startDate && range.endDate && range.preset !== 'all') {
+    const rangeStart = new Date(range.startDate);
+    const rangeEnd = new Date(range.endDate);
+
+    const startDay = rangeStart.getDay();
+    const diffToMonday = (startDay === 0 ? -6 : 1) - startDay;
+    const curStart = new Date(rangeStart);
+    curStart.setDate(rangeStart.getDate() + diffToMonday);
+    curStart.setHours(0, 0, 0, 0);
+
+    while (curStart.getTime() <= rangeEnd.getTime() && weeks.length < 16) {
+      const curEnd = new Date(curStart);
+      curEnd.setDate(curStart.getDate() + 6);
+      curEnd.setHours(23, 59, 59, 999);
+
+      const d1 = curStart.getDate();
+      const m1 = curStart.toLocaleDateString('es-ES', { month: 'short' });
+      const d2 = curEnd.getDate();
+      const m2 = curEnd.toLocaleDateString('es-ES', { month: 'short' });
+      const shortLabel = `${d1} ${m1} - ${d2} ${m2}`;
+
+      weeks.push({
+        start: new Date(curStart),
+        end: new Date(curEnd),
+        label: `Semana (${shortLabel})`,
+        shortLabel,
+      });
+
+      curStart.setDate(curStart.getDate() + 7);
+    }
+  }
+
+  // Histórico por defecto: últimas semanas finalizando en la semana actual
+  if (weeks.length === 0) {
+    const day = now.getDay();
+    const diffToSunday = day === 0 ? 0 : 7 - day;
+    const currentSunday = new Date(now);
+    currentSunday.setDate(now.getDate() + diffToSunday);
+    currentSunday.setHours(23, 59, 59, 999);
+
+    for (let i = numWeeks - 1; i >= 0; i--) {
+      const wEnd = new Date(currentSunday);
+      wEnd.setDate(currentSunday.getDate() - i * 7);
+      wEnd.setHours(23, 59, 59, 999);
+
+      const wStart = new Date(wEnd);
+      wStart.setDate(wEnd.getDate() - 6);
+      wStart.setHours(0, 0, 0, 0);
+
+      const d1 = wStart.getDate();
+      const m1 = wStart.toLocaleDateString('es-ES', { month: 'short' });
+      const d2 = wEnd.getDate();
+      const m2 = wEnd.toLocaleDateString('es-ES', { month: 'short' });
+      const shortLabel = `${d1} ${m1} - ${d2} ${m2}`;
+
+      weeks.push({
+        start: wStart,
+        end: wEnd,
+        label: `Semana (${shortLabel})`,
+        shortLabel,
+      });
+    }
+  }
+
+  return weeks.map((w) => {
+    const startMs = w.start.getTime();
+    const endMs = w.end.getTime();
+
+    let completedOnTime = 0;
+    let completedLate = 0;
+    let overdue = 0;
+
+    tasks.forEach((t) => {
+      const taskEnd = new Date(t.endDate).getTime();
+      const taskComp = t.completedAt ? new Date(t.completedAt).getTime() : null;
+
+      if (t.status === 'done') {
+        if (t.completionOutcome === 'missed') {
+          const eventTime = taskComp || taskEnd;
+          if (eventTime >= startMs && eventTime <= endMs) {
+            overdue++;
+          }
+        } else {
+          const eventTime = taskComp || taskEnd;
+          if (eventTime >= startMs && eventTime <= endMs) {
+            if (taskComp && taskComp <= taskEnd) {
+              completedOnTime++;
+            } else {
+              completedLate++;
+            }
+          }
+        }
+      } else {
+        if (taskEnd >= startMs && taskEnd <= endMs && now.getTime() > taskEnd) {
+          overdue++;
+        }
+      }
+    });
+
+    const totalEvaluated = completedOnTime + completedLate + overdue;
+    const complianceRate = totalEvaluated > 0
+      ? Math.round((completedOnTime / totalEvaluated) * 100)
+      : 100;
+
+    return {
+      weekKey: w.start.toISOString().slice(0, 10),
+      label: w.label,
+      shortLabel: w.shortLabel,
+      startDate: w.start.toISOString(),
+      endDate: w.end.toISOString(),
+      totalEvaluated,
+      completedOnTime,
+      completedLate,
+      overdue,
+      complianceRate,
+    };
+  });
 }

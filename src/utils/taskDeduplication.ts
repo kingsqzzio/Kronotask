@@ -6,8 +6,21 @@ import { TaskItem } from '../types';
  */
 export function getCoreExternalEventId(externalEventId?: string): string {
   if (!externalEventId) return '';
-  const parts = externalEventId.split('::');
-  return (parts[parts.length - 1] || '').trim();
+  const trimmed = externalEventId.trim();
+  const parts = trimmed.split('::');
+  if (parts.length <= 1) {
+    return trimmed;
+  }
+  // Standard recurring event ID without feed prefix: "baseUid::YYYY-MM-DD"
+  if (
+    parts.length === 2 &&
+    /^\d{4}-\d{2}-\d{2}$/.test(parts[1].trim()) &&
+    !/^(ics|local)-/i.test(parts[0].trim())
+  ) {
+    return trimmed;
+  }
+  // Feed-prefixed ID: "ics-123::baseUid" or "ics-123::baseUid::YYYY-MM-DD" -> strip only feed prefix
+  return parts.slice(1).join('::').trim();
 }
 
 /**

@@ -12,6 +12,7 @@ import {
   CalendarSyncSettings,
 } from '../types';
 import { exportTasksToIcs, parseIcsToFullBackupPackage } from './icsParser';
+import { exportTextFile, ExportDownloadResult } from './fileExport';
 
 export interface BoardExportPackage {
   format: 'kronotask-board-v1' | 'kronotask-multi-v1';
@@ -35,7 +36,7 @@ export interface BoardExportPackage {
 }
 
 /**
- * Exports a single board or ALL boards into the custom ChronoTask JSON package (.chronotask).
+ * Exports a single board or ALL boards into the custom ChronoTask JSON package (.ctsk).
  */
 export function exportBoardToChronoTaskFile(
   board: Board | 'all',
@@ -82,24 +83,21 @@ export function exportBoardToChronoTaskFile(
 }
 
 /**
- * Triggers browser download for a custom .chronotask backup file.
+ * Triggers cross-platform download/export for a custom .ctsk backup file.
  */
-export function triggerChronoTaskDownload(jsonContent: string, filename: string): void {
+export function triggerChronoTaskDownload(
+  jsonContent: string,
+  filename: string,
+  options?: { share?: boolean }
+): Promise<ExportDownloadResult> {
   const lower = filename.toLowerCase();
-  const safeName =
-    lower.endsWith('.chronotask') || lower.endsWith('.kronotask')
-      ? filename
-      : `${filename}.chronotask`;
-  const blob = new Blob([jsonContent], { type: 'application/json;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = safeName;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  const safeName = lower.endsWith('.ctsk')
+    ? filename
+    : `${filename.replace(/\.(chronotask|kronotask|json)$/i, '')}.ctsk`;
+  return exportTextFile(jsonContent, safeName, 'application/octet-stream', options);
 }
+
+export const triggerCtskDownload = triggerChronoTaskDownload;
 
 /**
  * Exports a single board or ALL boards (including completed tasks, all boards, dates, and settings)
@@ -146,7 +144,7 @@ export function exportBoardToIcs(
 
 /**
  * Parses either a standard .ics file/content (full backup or external calendar)
- * or a custom ChronoTask (.chronotask / .kronotask / JSON) backup package.
+ * or a custom ChronoTask (.ctsk / .chronotask / .kronotask / JSON) backup package.
  */
 export function parseBoardFromFileContent(rawInput: string): BoardExportPackage {
   const clean = rawInput.trim();
@@ -173,7 +171,7 @@ export function parseBoardFromFileContent(rawInput: string): BoardExportPackage 
     try {
       const parsed = JSON.parse(clean) as BoardExportPackage;
       if (!parsed || (!parsed.board && !parsed.boards) || !Array.isArray(parsed.tasks)) {
-        throw new Error('El archivo .chronotask no contiene una estructura de tableros y tareas válida.');
+        throw new Error('El archivo .ctsk no contiene una estructura de tableros y tareas válida.');
       }
       if (parsed.board && !parsed.boards) {
         parsed.boards = [parsed.board];
@@ -183,11 +181,11 @@ export function parseBoardFromFileContent(rawInput: string): BoardExportPackage 
       }
       return parsed;
     } catch (e: any) {
-      throw new Error(`No se pudo leer el archivo .chronotask: ${e.message}`);
+      throw new Error(`No se pudo leer el archivo .ctsk: ${e.message}`);
     }
   }
 
   throw new Error(
-    'Formato no compatible. Utiliza un archivo .ics estándar o un respaldo personalizado .chronotask.'
+    'Formato no compatible. Utiliza un archivo .ics estándar o un respaldo personalizado .ctsk.'
   );
 }

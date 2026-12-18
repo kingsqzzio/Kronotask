@@ -47,6 +47,17 @@ export interface AppUpdaterPluginInterface {
     eventName: 'downloadComplete',
     listenerFunc: (data: { success: boolean; path?: string }) => void
   ): Promise<{ remove: () => void }>;
+  saveExportFile(options: {
+    content: string;
+    fileName: string;
+    mimeType?: string;
+    share?: boolean;
+  }): Promise<{
+    success: boolean;
+    fileName: string;
+    savedToDownloads?: boolean;
+    location?: string;
+  }>;
 }
 
 export const AppUpdater = registerPlugin<AppUpdaterPluginInterface>('AppUpdater');
