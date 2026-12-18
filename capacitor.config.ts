@@ -12,6 +12,10 @@ const config: CapacitorConfig = {
       '*.google.com',
       'accounts.google.com',
       '*.googleusercontent.com',
+      '*.supabase.co',
+      '*.supabase.in',
+      'kings.qzz.io',
+      '*.kings.qzz.io',
     ],
   },
   plugins: {

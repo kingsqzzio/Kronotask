@@ -53,6 +53,9 @@ jobs:
           VITE_APP_VERSION: ${{ env.VER_NAME }}
           VITE_APP_VERSION_CODE: ${{ env.VER_CODE }}
           VITE_GITHUB_REPO: ${{ github.repository }}
+          VITE_PUBLIC_APP_URL: ${{ secrets.VITE_PUBLIC_APP_URL }}
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
         run: npm run build
 
       - name: Sincronizar Capacitor con Android

@@ -12,6 +12,9 @@ import {
 } from 'firebase/auth';
 import {
   getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   doc,
   getDoc,
   getDocFromServer,
@@ -50,7 +53,34 @@ import { deduplicateTaskList } from '../utils/taskDeduplication';
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 const firestoreDatabaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
-export const db = firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
+
+function initFirestoreClient() {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      firestoreDatabaseId
+    );
+  } catch {
+    try {
+      return initializeFirestore(
+        app,
+        {
+          localCache: persistentLocalCache(),
+        },
+        firestoreDatabaseId
+      );
+    } catch {
+      return firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
+    }
+  }
+}
+
+export const db = initFirestoreClient();
 
 const provider = new GoogleAuthProvider();
 provider.setCustomParameters({
@@ -218,11 +248,57 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export function isFirestoreQuotaError(error: unknown): boolean {
+  const code = String((error as any)?.code || '').toLowerCase();
+  const msg = String(error instanceof Error ? error.message : error || '').toLowerCase();
+  return (
+    code.includes('resource-exhausted') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('free daily')
+  );
+}
+
+type QuotaErrorListener = (info: { message: string }) => void;
+const quotaListeners = new Set<QuotaErrorListener>();
+let quotaBackoffUntilMs = 0;
+
+export function isFirestoreQuotaPaused(): boolean {
+  return Date.now() < quotaBackoffUntilMs;
+}
+
+export function clearFirestoreQuotaPause(): void {
+  quotaBackoffUntilMs = 0;
+}
+
+export function subscribeToFirestoreQuotaErrors(listener: QuotaErrorListener): () => void {
+  quotaListeners.add(listener);
+  return () => {
+    quotaListeners.delete(listener);
+  };
+}
+
+export function reportIfFirestoreQuotaError(error: unknown): boolean {
+  if (!isFirestoreQuotaError(error)) return false;
+  // Backoff background auto-sync writes for 5 minutes to avoid burning retry overhead
+  quotaBackoffUntilMs = Date.now() + 5 * 60 * 1000;
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  quotaListeners.forEach((cb) => {
+    try {
+      cb({ message: rawMessage });
+    } catch {
+      // ignore listener errors
+    }
+  });
+  return true;
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
 ): never {
+  reportIfFirestoreQuotaError(error);
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -278,6 +354,10 @@ export function getEmailDocKey(email: string): string {
 }
 
 const STORAGE_BACKUPS_CACHE_KEY = 'kronotask_cloud_backups_cache_v5';
+const STORAGE_BACKUPS_CACHE_TS_KEY = 'kronotask_cloud_backups_cache_ts_v5';
+const BACKUPS_CACHE_TTL_MS = 10 * 60 * 1000;
+const backupsFetchInFlight = new Map<string, Promise<CloudBackupSnapshot[]>>();
+const lastBackupsFetchAtByKey = new Map<string, number>();
 
 export function getCachedCloudBackups(): CloudBackupSnapshot[] {
   try {
@@ -294,18 +374,68 @@ export function getCachedCloudBackups(): CloudBackupSnapshot[] {
   return [];
 }
 
-export function saveCachedCloudBackups(backups: CloudBackupSnapshot[]) {
+export function saveCachedCloudBackups(backups: CloudBackupSnapshot[], markFetchedKey?: string) {
   try {
-    if (Array.isArray(backups) && backups.length > 0) {
-      localStorage.setItem(STORAGE_BACKUPS_CACHE_KEY, JSON.stringify(backups));
+    if (Array.isArray(backups)) {
+      if (backups.length > 0) {
+        localStorage.setItem(STORAGE_BACKUPS_CACHE_KEY, JSON.stringify(backups));
+      } else {
+        localStorage.removeItem(STORAGE_BACKUPS_CACHE_KEY);
+      }
+      localStorage.setItem(STORAGE_BACKUPS_CACHE_TS_KEY, String(Date.now()));
+    }
+    if (markFetchedKey) {
+      lastBackupsFetchAtByKey.set(markFetchedKey, Date.now());
     }
   } catch (e) {
     console.warn('Error guardando caché local de respaldos:', e);
   }
 }
 
+function extractBackupsOrLegacyFromDoc(
+  data: Partial<CloudUserData>
+): { backups: CloudBackupSnapshot[]; legacyCandidate: CloudBackupSnapshot | null } {
+  if (data.backups && Array.isArray(data.backups) && data.backups.length > 0) {
+    return { backups: [...data.backups], legacyCandidate: null };
+  }
+  if (data.tasks || data.boards) {
+    const legacyTasks = Array.isArray(data.tasks) ? data.tasks : [];
+    const legacyBoards = Array.isArray(data.boards) ? data.boards : [];
+    return {
+      backups: [],
+      legacyCandidate: {
+        id: 'backup_initial_cloud',
+        createdAt: data.updatedAt || new Date().toISOString(),
+        deviceInfo: 'Copia Previa Nube',
+        taskCount: legacyTasks.length,
+        completedTaskCount: legacyTasks.filter((t) => t.status === 'done').length,
+        boardCount: legacyBoards.length,
+        data: {
+          tasks: legacyTasks,
+          boards: legacyBoards,
+          tags: Array.isArray(data.tags) ? data.tags : [],
+          customTypes: data.customTypes || [],
+          customPriorities: data.customPriorities || [],
+          quadrantConfig: data.quadrantConfig,
+          theme: data.theme,
+          acceptedCollisions: data.acceptedCollisions || [],
+          bgTone: data.bgTone || 'cream',
+          planningPeriod: data.planningPeriod,
+          notificationSchedule: data.notificationSchedule,
+          calendarSyncSettings: data.calendarSyncSettings,
+          sharedBoards: data.sharedBoards || [],
+          sharedSubscriptions: data.sharedSubscriptions || [],
+          currentBoardId: data.currentBoardId,
+        },
+      },
+    };
+  }
+  return { backups: [], legacyCandidate: null };
+}
+
 export async function fetchCloudBackupsList(
-  userKeyOrProfile: string | { uid?: string; email?: string }
+  userKeyOrProfile: string | { uid?: string; email?: string },
+  options?: { forceRefresh?: boolean }
 ): Promise<CloudBackupSnapshot[]> {
   let uid = '';
   let email = '';
@@ -323,87 +453,99 @@ export async function fetchCloudBackupsList(
     }
   }
 
-  const docKeys: string[] = [];
-  if (email) {
-    docKeys.push(getEmailDocKey(email));
-    docKeys.push(email.toLowerCase().trim());
-  }
-  if (uid && uid !== email) {
-    docKeys.push(uid);
-  }
-  docKeys.push('lissandro-google-uid-545');
+  const canonicalKey = getCanonicalUserKey(userKeyOrProfile);
+  const forceRefresh = Boolean(options?.forceRefresh);
 
-  const uniqueKeys = Array.from(new Set(docKeys));
-  let allFoundBackups: CloudBackupSnapshot[] = [];
-  let legacyCandidate: CloudBackupSnapshot | null = null;
-
-  for (const key of uniqueKeys) {
+  // Return cached backups immediately if fresh (saves massive 900 KiB document reads)
+  if (!forceRefresh) {
+    const memTs = lastBackupsFetchAtByKey.get(canonicalKey) || 0;
+    let storedTs = 0;
     try {
-      const snap = await getDoc(doc(db, 'user_data', key));
-      if (snap.exists()) {
-        const data = snap.data() as Partial<CloudUserData>;
-        if (data.backups && Array.isArray(data.backups) && data.backups.length > 0) {
-          if (data.backups.length > allFoundBackups.length || allFoundBackups.length === 0) {
-            allFoundBackups = [...data.backups];
-          }
-        } else if (data.tasks || data.boards) {
-          const legacyTasks = Array.isArray(data.tasks) ? data.tasks : [];
-          const legacyBoards = Array.isArray(data.boards) ? data.boards : [];
-          if (!legacyCandidate || legacyTasks.length > legacyCandidate.taskCount) {
-            legacyCandidate = {
-              id: 'backup_initial_cloud',
-              createdAt: data.updatedAt || new Date().toISOString(),
-              deviceInfo: 'Copia Previa Nube',
-              taskCount: legacyTasks.length,
-              completedTaskCount: legacyTasks.filter((t) => t.status === 'done').length,
-              boardCount: legacyBoards.length,
-              data: {
-                tasks: legacyTasks,
-                boards: legacyBoards,
-                tags: Array.isArray(data.tags) ? data.tags : [],
-                customTypes: data.customTypes || [],
-                customPriorities: data.customPriorities || [],
-                quadrantConfig: data.quadrantConfig,
-                theme: data.theme,
-                acceptedCollisions: data.acceptedCollisions || [],
-                bgTone: data.bgTone || 'cream',
-                planningPeriod: data.planningPeriod,
-                notificationSchedule: data.notificationSchedule,
-                calendarSyncSettings: data.calendarSyncSettings,
-                sharedBoards: data.sharedBoards || [],
-                sharedSubscriptions: data.sharedSubscriptions || [],
-                currentBoardId: data.currentBoardId,
-              },
-            };
-          }
-        }
-      }
-    } catch (e) {
-      console.warn(`Error leyendo respaldos en doc ${key}:`, e);
+      storedTs = Number(localStorage.getItem(STORAGE_BACKUPS_CACHE_TS_KEY) || '0') || 0;
+    } catch {
+      storedTs = 0;
+    }
+    const latestTs = Math.max(memTs, storedTs);
+    const cached = getCachedCloudBackups();
+    if (cached.length > 0 && latestTs > 0 && Date.now() - latestTs < BACKUPS_CACHE_TTL_MS) {
+      return cached;
     }
   }
 
-  if (allFoundBackups.length > 0) {
-    const sorted = allFoundBackups.sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    ).slice(0, 4);
-    saveCachedCloudBackups(sorted);
-    return sorted;
+  const existingInFlight = backupsFetchInFlight.get(canonicalKey);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
-  if (legacyCandidate) {
-    const list = [legacyCandidate];
-    saveCachedCloudBackups(list);
-    return list;
-  }
+  const runFetch = async (): Promise<CloudBackupSnapshot[]> => {
+    const candidateKeys: string[] = [canonicalKey];
+    if (email) {
+      candidateKeys.push(getEmailDocKey(email));
+      candidateKeys.push(email.toLowerCase().trim());
+    }
+    if (uid && uid !== email) {
+      candidateKeys.push(uid);
+    }
+    if (email.toLowerCase().includes('lissandro545')) {
+      candidateKeys.push('lissandro-google-uid-545');
+    }
 
-  // Fallback to local storage cache if cloud read was empty or temporarily offline
-  const cached = getCachedCloudBackups();
-  if (cached.length > 0) {
-    return cached;
-  }
+    const uniqueKeys = Array.from(new Set(candidateKeys.filter(Boolean)));
+    let allFoundBackups: CloudBackupSnapshot[] = [];
+    let legacyCandidate: CloudBackupSnapshot | null = null;
 
-  return [];
+    // Read canonical doc FIRST; only scan legacy alias docs if canonical has nothing
+    for (const key of uniqueKeys) {
+      try {
+        const snap = await getDoc(doc(db, 'user_data', key));
+        if (snap.exists()) {
+          const parsed = extractBackupsOrLegacyFromDoc(snap.data() as Partial<CloudUserData>);
+          if (parsed.backups.length > 0) {
+            allFoundBackups = parsed.backups;
+            break;
+          }
+          if (
+            parsed.legacyCandidate &&
+            (!legacyCandidate || parsed.legacyCandidate.taskCount > legacyCandidate.taskCount)
+          ) {
+            legacyCandidate = parsed.legacyCandidate;
+          }
+        }
+      } catch (e) {
+        reportIfFirestoreQuotaError(e);
+        console.warn(`Error leyendo respaldos en doc ${key}:`, e);
+        break;
+      }
+    }
+
+    if (allFoundBackups.length > 0) {
+      const sorted = allFoundBackups
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        .slice(0, 4);
+      saveCachedCloudBackups(sorted, canonicalKey);
+      return sorted;
+    }
+
+    if (legacyCandidate) {
+      const list = [legacyCandidate];
+      saveCachedCloudBackups(list, canonicalKey);
+      return list;
+    }
+
+    lastBackupsFetchAtByKey.set(canonicalKey, Date.now());
+    const cached = getCachedCloudBackups();
+    if (cached.length > 0) {
+      return cached;
+    }
+
+    return [];
+  };
+
+  const promise = runFetch().finally(() => {
+    backupsFetchInFlight.delete(canonicalKey);
+  });
+  backupsFetchInFlight.set(canonicalKey, promise);
+  return promise;
 }
 
 export async function saveUserDataToCloud(
@@ -446,7 +588,9 @@ export async function saveUserDataToCloud(
     throw new Error('No hay perfil de usuario activo para sincronizar.');
   }
 
-  // 1. Fetch current backups list to apply FIFO (max 4)
+  const canonicalKey = getCanonicalUserKey(userKeyOrProfile);
+
+  // 1. Reuse existing backups list (uses cache if fresh to save ~900 KiB read)
   const existingBackups = await fetchCloudBackupsList(userKeyOrProfile);
 
   const completedCount = (data.tasks || []).filter((t) => t.status === 'done').length;
@@ -478,46 +622,44 @@ export async function saveUserDataToCloud(
     },
   };
 
-  // FIFO rotation: Newest first, max 4 backups. Oldest automatically removed.
-  const updatedBackups = [newSnapshot, ...existingBackups.filter((b) => b.id !== newSnapshot.id)].slice(0, 4);
+  // FIFO rotation: Newest first, max 4 backups; trim if approaching Firestore 1 MiB doc limit.
+  let updatedBackups = [
+    newSnapshot,
+    ...existingBackups.filter((b) => b.id !== newSnapshot.id),
+  ].slice(0, 4);
 
-  // Immediately mirror to local cache so user never loses their uploaded snapshot
-  saveCachedCloudBackups(updatedBackups);
+  const buildCleanPayload = (backupsSlice: CloudBackupSnapshot[]) =>
+    JSON.parse(
+      JSON.stringify({
+        uid: uid || email,
+        email: email || '',
+        updatedAt: new Date().toISOString(),
+        backups: backupsSlice,
+      })
+    );
 
-  const rawPayload = {
-    uid: uid || email,
-    email: email || '',
-    updatedAt: new Date().toISOString(),
-    backups: updatedBackups,
-    // Top-level fields matching the latest full backup for compatibility
-    ...newSnapshot.data,
-  };
-
-  // Strip undefined properties
-  const payload = JSON.parse(JSON.stringify(rawPayload));
-
-  const writePromises: Promise<any>[] = [];
-
-  if (email) {
-    const emailKey = getEmailDocKey(email);
-    writePromises.push(setDoc(doc(db, 'user_data', emailKey), payload, { merge: true }));
-    writePromises.push(setDoc(doc(db, 'user_data', email.toLowerCase().trim()), payload, { merge: true }));
+  let payload = buildCleanPayload(updatedBackups);
+  while (updatedBackups.length > 1 && JSON.stringify(payload).length > 880_000) {
+    updatedBackups = updatedBackups.slice(0, updatedBackups.length - 1);
+    payload = buildCleanPayload(updatedBackups);
   }
 
-  if (uid && uid !== email) {
-    writePromises.push(setDoc(doc(db, 'user_data', uid), payload, { merge: true }));
-  }
-
-  if (email.toLowerCase().includes('lissandro545')) {
-    writePromises.push(setDoc(doc(db, 'user_data', 'lissandro-google-uid-545'), payload, { merge: true }));
-  }
+  // Immediately mirror to local cache so user never loses their snapshot
+  saveCachedCloudBackups(updatedBackups, canonicalKey);
 
   try {
-    await Promise.all(writePromises);
+    // Write ONLY to canonical document (without duplicating top-level task/board arrays!)
+    await setDoc(doc(db, 'user_data', canonicalKey), payload, { merge: false });
+    clearFirestoreQuotaPause();
     return updatedBackups;
   } catch (e: any) {
+    reportIfFirestoreQuotaError(e);
     console.error('Error guardando copia de respaldo en la nube:', e);
-    // Return updatedBackups from local cache even if cloud write hit an issue
+    if (isFirestoreQuotaError(e)) {
+      throw new Error(
+        'Cuota diaria de Firebase excedida. La copia quedó en caché local y se podrá subir al restablecerse la cuota.'
+      );
+    }
     return updatedBackups;
   }
 }
@@ -542,31 +684,27 @@ export async function deleteCloudBackupSnapshot(
     }
   }
 
+  const canonicalKey = getCanonicalUserKey(userKeyOrProfile);
   const currentBackups = await fetchCloudBackupsList(userKeyOrProfile);
   const updatedBackups = currentBackups.filter((b) => b.id !== backupId);
-  saveCachedCloudBackups(updatedBackups);
+  saveCachedCloudBackups(updatedBackups, canonicalKey);
 
-  const rawPayload = {
-    uid: uid || email,
-    email: email || '',
-    updatedAt: new Date().toISOString(),
-    backups: updatedBackups,
-  };
+  const payload = JSON.parse(
+    JSON.stringify({
+      uid: uid || email,
+      email: email || '',
+      updatedAt: new Date().toISOString(),
+      backups: updatedBackups,
+    })
+  );
 
-  const payload = JSON.parse(JSON.stringify(rawPayload));
-  const writePromises: Promise<any>[] = [];
-
-  if (email) {
-    const emailKey = getEmailDocKey(email);
-    writePromises.push(setDoc(doc(db, 'user_data', emailKey), payload, { merge: true }));
-    writePromises.push(setDoc(doc(db, 'user_data', email.toLowerCase().trim()), payload, { merge: true }));
+  try {
+    await setDoc(doc(db, 'user_data', canonicalKey), payload, { merge: false });
+    clearFirestoreQuotaPause();
+  } catch (e) {
+    reportIfFirestoreQuotaError(e);
+    throw e;
   }
-
-  if (uid && uid !== email) {
-    writePromises.push(setDoc(doc(db, 'user_data', uid), payload, { merge: true }));
-  }
-
-  await Promise.all(writePromises);
   return updatedBackups;
 }
 
@@ -620,40 +758,130 @@ export function getCanonicalUserKey(userKeyOrProfile: string | { uid?: string; e
   return s || 'lissandro-google-uid-545';
 }
 
+const syncedTaskHashByKey = new Map<string, string>();
+
+function recordSyncedTaskHash(userDocKey: string, task: TaskItem): string {
+  const cleanPayload = JSON.parse(JSON.stringify(task));
+  const serialized = JSON.stringify(cleanPayload);
+  syncedTaskHashByKey.set(`${userDocKey}::${task.id}`, serialized);
+  return serialized;
+}
+
 /**
  * Syncs ONLY the single modified task to Firestore subcollection.
- * Consumes exactly 1 write and negligible bandwidth (<1 KB).
+ * Skips no-op writes if the serialized task already matches the last synced/received state.
  */
 export async function syncSingleTaskToCloud(
   userKeyOrProfile: string | { uid?: string; email?: string },
   task: TaskItem
 ): Promise<void> {
   try {
+    if (isFirestoreQuotaPaused()) return;
     const userDocKey = getCanonicalUserKey(userKeyOrProfile);
     if (!userDocKey || !task?.id) return;
-    const taskRef = doc(db, 'user_data', userDocKey, 'tasks', task.id);
+    const cacheKey = `${userDocKey}::${task.id}`;
     const cleanPayload = JSON.parse(JSON.stringify(task));
+    const serialized = JSON.stringify(cleanPayload);
+    if (syncedTaskHashByKey.get(cacheKey) === serialized) {
+      return;
+    }
+    const taskRef = doc(db, 'user_data', userDocKey, 'tasks', task.id);
     await setDoc(taskRef, cleanPayload);
+    syncedTaskHashByKey.set(cacheKey, serialized);
   } catch (e) {
+    reportIfFirestoreQuotaError(e);
     console.warn(`[Realtime Sync] Error syncing single task ${task?.id}:`, e);
   }
 }
 
 /**
  * Deletes ONLY the single removed task from Firestore subcollection.
- * Consumes exactly 1 delete operation.
  */
 export async function deleteSingleTaskFromCloud(
   userKeyOrProfile: string | { uid?: string; email?: string },
   taskId: string
 ): Promise<void> {
   try {
+    if (isFirestoreQuotaPaused()) return;
     const userDocKey = getCanonicalUserKey(userKeyOrProfile);
     if (!userDocKey || !taskId) return;
+    syncedTaskHashByKey.delete(`${userDocKey}::${taskId}`);
     const taskRef = doc(db, 'user_data', userDocKey, 'tasks', taskId);
     await deleteDoc(taskRef);
   } catch (e) {
+    reportIfFirestoreQuotaError(e);
     console.warn(`[Realtime Sync] Error deleting single task ${taskId}:`, e);
+  }
+}
+
+/**
+ * Syncs multiple task upserts & deletions in chunked Firestore writeBatch commits (<= 400 ops/batch),
+ * skipping unchanged tasks via hash comparison.
+ */
+export async function syncTaskMutationsBatch(
+  userKeyOrProfile: string | { uid?: string; email?: string },
+  upsertTasks: TaskItem[] = [],
+  deleteTaskIds: string[] = []
+): Promise<void> {
+  try {
+    if (isFirestoreQuotaPaused()) return;
+    const userDocKey = getCanonicalUserKey(userKeyOrProfile);
+    if (!userDocKey) return;
+
+    type BatchOp =
+      | { kind: 'delete'; id: string }
+      | { kind: 'set'; id: string; payload: Record<string, any>; serialized: string };
+
+    const ops: BatchOp[] = [];
+    const seenDelete = new Set<string>();
+    deleteTaskIds.forEach((id) => {
+      if (id && !seenDelete.has(id)) {
+        seenDelete.add(id);
+        syncedTaskHashByKey.delete(`${userDocKey}::${id}`);
+        ops.push({ kind: 'delete', id });
+      }
+    });
+
+    const seenUpsert = new Map<string, TaskItem>();
+    upsertTasks.forEach((t) => {
+      if (t?.id && !seenDelete.has(t.id)) {
+        seenUpsert.set(t.id, t);
+      }
+    });
+
+    seenUpsert.forEach((task) => {
+      const cacheKey = `${userDocKey}::${task.id}`;
+      const payload = JSON.parse(JSON.stringify(task));
+      const serialized = JSON.stringify(payload);
+      if (syncedTaskHashByKey.get(cacheKey) !== serialized) {
+        ops.push({ kind: 'set', id: task.id, payload, serialized });
+      }
+    });
+
+    if (ops.length === 0) return;
+
+    const BATCH_LIMIT = 400;
+    for (let i = 0; i < ops.length; i += BATCH_LIMIT) {
+      const chunk = ops.slice(i, i + BATCH_LIMIT);
+      const batch = writeBatch(db);
+      chunk.forEach((op) => {
+        const ref = doc(db, 'user_data', userDocKey, 'tasks', op.id);
+        if (op.kind === 'delete') {
+          batch.delete(ref);
+        } else {
+          batch.set(ref, op.payload);
+        }
+      });
+      await batch.commit();
+      chunk.forEach((op) => {
+        if (op.kind === 'set') {
+          syncedTaskHashByKey.set(`${userDocKey}::${op.id}`, op.serialized);
+        }
+      });
+    }
+  } catch (e) {
+    reportIfFirestoreQuotaError(e);
+    console.warn('[Realtime Sync] Error syncing batch task mutations:', e);
   }
 }
 
@@ -951,6 +1179,7 @@ export function subscribeToCloudTasks(
         snapshot.docs.forEach((d) => {
           const data = d.data() as TaskItem;
           if (data && data.id) {
+            recordSyncedTaskHash(userDocKey, data);
             authoritativeTasks.push(data);
           }
         });
@@ -964,9 +1193,11 @@ export function subscribeToCloudTasks(
       snapshot.docChanges().forEach((change) => {
         const data = change.doc.data() as TaskItem;
         if (change.type === 'removed') {
+          syncedTaskHashByKey.delete(`${userDocKey}::${change.doc.id}`);
           removedTaskIds.push(change.doc.id);
         } else {
           if (data && data.id) {
+            recordSyncedTaskHash(userDocKey, data);
             updatedOrAddedTasks.push(data);
           }
         }
@@ -977,6 +1208,7 @@ export function subscribeToCloudTasks(
       }
     },
     (err) => {
+      reportIfFirestoreQuotaError(err);
       console.warn('[Realtime Sync] onSnapshot error:', err);
       onError?.(err);
     }
@@ -985,77 +1217,180 @@ export function subscribeToCloudTasks(
   return unsubscribe;
 }
 
+type SyncableSettings = {
+  boards?: Board[];
+  customTypes?: CustomTypeDefinition[];
+  customPriorities?: CustomPriorityDefinition[];
+  tags?: CustomTag[];
+  quadrantConfig?: QuadrantConfig;
+  theme?: LightThemeConfig;
+  bgTone?: BackgroundTone;
+  acceptedCollisions?: string[];
+  planningPeriod?: PlanningPeriodConfig;
+  notificationSchedule?: NotificationScheduleConfig;
+  calendarSyncSettings?: CalendarSyncSettings;
+  sharedBoards?: SharedBoardConfig[];
+  sharedSubscriptions?: SharedBoardSubscription[];
+};
+
+const lastSyncedSettingsFieldHashes = new Map<string, Map<string, string>>();
+const pendingSettingsPatches = new Map<string, Record<string, any>>();
+const settingsSyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const seededSettingsKeysThisSession = new Set<string>();
+
+function sanitizeCalendarSettingsForCloud(
+  cfg: CalendarSyncSettings
+): CalendarSyncSettings {
+  // Strip volatile local sync telemetry so periodic auto-sync checks don't rewrite meta/config
+  return {
+    masterEnabled: cfg.masterEnabled,
+    syncDaysBehind: cfg.syncDaysBehind,
+    syncDaysAhead: cfg.syncDaysAhead,
+    dailyAutoSyncTime: cfg.dailyAutoSyncTime,
+    google: {
+      enabled: cfg.google.enabled,
+      boardId: cfg.google.boardId,
+      accountEmail: cfg.google.accountEmail,
+    },
+    ics: {
+      enabled: cfg.ics.enabled,
+      feeds: (cfg.ics.feeds || []).map((f) => ({
+        id: f.id,
+        name: f.name,
+        url: f.url,
+        boardId: f.boardId,
+        enabled: f.enabled,
+        importMode: f.importMode,
+      })),
+    },
+  };
+}
+
+function recordCloudSettingsFieldHashes(userDocKey: string, data: Record<string, any>) {
+  if (!data) return;
+  let fieldMap = lastSyncedSettingsFieldHashes.get(userDocKey);
+  if (!fieldMap) {
+    fieldMap = new Map<string, string>();
+    lastSyncedSettingsFieldHashes.set(userDocKey, fieldMap);
+  }
+  Object.keys(data).forEach((key) => {
+    if (data[key] === undefined) return;
+    const normalized =
+      key === 'calendarSyncSettings' && data[key]
+        ? sanitizeCalendarSettingsForCloud(data[key] as CalendarSyncSettings)
+        : data[key];
+    try {
+      fieldMap!.set(key, JSON.stringify(normalized));
+    } catch {
+      // ignore circular
+    }
+  });
+}
+
 /**
- * Syncs general board and user settings to the meta/config document.
+ * Syncs general board and user settings ONLY to the compact meta/config document (~2 KiB).
+ * Debounces & merges queued updates (800ms) and skips no-op writes via per-field hashing.
  */
 export async function syncSettingsToCloud(
   userKeyOrProfile: string | { uid?: string; email?: string },
-  settings: {
-    boards?: Board[];
-    customTypes?: CustomTypeDefinition[];
-    customPriorities?: CustomPriorityDefinition[];
-    tags?: CustomTag[];
-    quadrantConfig?: QuadrantConfig;
-    theme?: LightThemeConfig;
-    bgTone?: BackgroundTone;
-    acceptedCollisions?: string[];
-    planningPeriod?: PlanningPeriodConfig;
-    notificationSchedule?: NotificationScheduleConfig;
-    calendarSyncSettings?: CalendarSyncSettings;
-    sharedBoards?: SharedBoardConfig[];
-    sharedSubscriptions?: SharedBoardSubscription[];
-  }
+  settings: SyncableSettings
 ): Promise<void> {
   try {
+    if (isFirestoreQuotaPaused()) return;
     const userDocKey = getCanonicalUserKey(userKeyOrProfile);
     if (!userDocKey) return;
-    const metaRef = doc(db, 'user_data', userDocKey, 'meta', 'config');
-    const userDocRef = doc(db, 'user_data', userDocKey);
-    const cleanPayload = JSON.parse(JSON.stringify(settings));
-    await Promise.all([
-      setDoc(metaRef, cleanPayload, { merge: true }),
-      setDoc(userDocRef, cleanPayload, { merge: true }),
-    ]);
+
+    const cleanInput = JSON.parse(JSON.stringify(settings)) as Record<string, any>;
+    if (cleanInput.calendarSyncSettings) {
+      cleanInput.calendarSyncSettings = sanitizeCalendarSettingsForCloud(
+        cleanInput.calendarSyncSettings as CalendarSyncSettings
+      );
+    }
+
+    let fieldMap = lastSyncedSettingsFieldHashes.get(userDocKey);
+    if (!fieldMap) {
+      fieldMap = new Map<string, string>();
+      lastSyncedSettingsFieldHashes.set(userDocKey, fieldMap);
+    }
+
+    const queued = pendingSettingsPatches.get(userDocKey) || {};
+    let hasQueuedChange = false;
+
+    Object.entries(cleanInput).forEach(([key, val]) => {
+      if (val === undefined) return;
+      const serialized = JSON.stringify(val);
+      if (fieldMap!.get(key) !== serialized) {
+        queued[key] = val;
+        hasQueuedChange = true;
+      }
+    });
+
+    if (!hasQueuedChange && Object.keys(queued).length === 0) {
+      return;
+    }
+
+    pendingSettingsPatches.set(userDocKey, queued);
+
+    const prevTimer = settingsSyncTimers.get(userDocKey);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+    }
+
+    const timer = setTimeout(async () => {
+      settingsSyncTimers.delete(userDocKey);
+      const patchToFlush = pendingSettingsPatches.get(userDocKey);
+      pendingSettingsPatches.delete(userDocKey);
+      if (!patchToFlush || Object.keys(patchToFlush).length === 0) return;
+      if (isFirestoreQuotaPaused()) return;
+
+      try {
+        const metaRef = doc(db, 'user_data', userDocKey, 'meta', 'config');
+        await setDoc(metaRef, patchToFlush, { merge: true });
+        recordCloudSettingsFieldHashes(userDocKey, patchToFlush);
+      } catch (err) {
+        reportIfFirestoreQuotaError(err);
+        console.warn('[Realtime Sync] Error syncing settings to cloud:', err);
+      }
+    }, 800);
+
+    settingsSyncTimers.set(userDocKey, timer);
   } catch (e) {
-    console.warn('[Realtime Sync] Error syncing settings to cloud:', e);
+    reportIfFirestoreQuotaError(e);
+    console.warn('[Realtime Sync] Error queuing settings sync:', e);
   }
 }
 
 /**
- * Seeds missing meta/config fields (e.g. calendarSyncSettings or boards) once on login
+ * Seeds missing meta/config fields (e.g. calendarSyncSettings or boards) once per session on login
  * without overwriting fields that already exist in Firestore from another device.
  */
 export async function seedInitialCloudSettingsIfMissing(
   userKeyOrProfile: string | { uid?: string; email?: string },
-  localSettings: {
-    boards?: Board[];
-    customTypes?: CustomTypeDefinition[];
-    customPriorities?: CustomPriorityDefinition[];
-    tags?: CustomTag[];
-    quadrantConfig?: QuadrantConfig;
-    theme?: LightThemeConfig;
-    bgTone?: BackgroundTone;
-    acceptedCollisions?: string[];
-    planningPeriod?: PlanningPeriodConfig;
-    notificationSchedule?: NotificationScheduleConfig;
-    calendarSyncSettings?: CalendarSyncSettings;
-    sharedBoards?: SharedBoardConfig[];
-    sharedSubscriptions?: SharedBoardSubscription[];
-  }
+  localSettings: SyncableSettings
 ): Promise<void> {
   try {
+    if (isFirestoreQuotaPaused()) return;
     const userDocKey = getCanonicalUserKey(userKeyOrProfile);
-    if (!userDocKey) return;
+    if (!userDocKey || seededSettingsKeysThisSession.has(userDocKey)) return;
+    seededSettingsKeysThisSession.add(userDocKey);
+
     const metaRef = doc(db, 'user_data', userDocKey, 'meta', 'config');
     const snap = await getDoc(metaRef);
 
     if (!snap.exists()) {
       const cleanPayload = JSON.parse(JSON.stringify(localSettings));
+      if (cleanPayload.calendarSyncSettings) {
+        cleanPayload.calendarSyncSettings = sanitizeCalendarSettingsForCloud(
+          cleanPayload.calendarSyncSettings as CalendarSyncSettings
+        );
+      }
       await setDoc(metaRef, cleanPayload, { merge: true });
+      recordCloudSettingsFieldHashes(userDocKey, cleanPayload);
       return;
     }
 
     const existing = snap.data() || {};
+    recordCloudSettingsFieldHashes(userDocKey, existing);
     const patch: Record<string, any> = {};
 
     if (
@@ -1065,7 +1400,9 @@ export async function seedInitialCloudSettingsIfMissing(
         localSettings.calendarSyncSettings.ics.feeds.length > 0 ||
         localSettings.calendarSyncSettings.google.enabled)
     ) {
-      patch.calendarSyncSettings = localSettings.calendarSyncSettings;
+      patch.calendarSyncSettings = sanitizeCalendarSettingsForCloud(
+        localSettings.calendarSyncSettings
+      );
     }
     if (existing.boards === undefined && localSettings.boards?.length) {
       patch.boards = localSettings.boards;
@@ -1093,9 +1430,12 @@ export async function seedInitialCloudSettingsIfMissing(
     }
 
     if (Object.keys(patch).length > 0) {
-      await setDoc(metaRef, JSON.parse(JSON.stringify(patch)), { merge: true });
+      const cleanPatch = JSON.parse(JSON.stringify(patch));
+      await setDoc(metaRef, cleanPatch, { merge: true });
+      recordCloudSettingsFieldHashes(userDocKey, cleanPatch);
     }
   } catch (e) {
+    reportIfFirestoreQuotaError(e);
     console.warn('[Realtime Sync] Error seeding initial settings:', e);
   }
 }
@@ -1417,7 +1757,8 @@ export function subscribeToSharedBoardTasks(
 }
 
 /**
- * Subscribes to settings updates (boards, tags, types, priorities).
+ * Subscribes ONLY to the compact meta/config document (never the giant backups document).
+ * Performs at most a single one-time legacy getDoc fallback if meta/config doesn't exist yet.
  */
 export function subscribeToCloudSettings(
   userKeyOrProfile: string | { uid?: string; email?: string },
@@ -1425,32 +1766,44 @@ export function subscribeToCloudSettings(
 ): () => void {
   const userDocKey = getCanonicalUserKey(userKeyOrProfile);
   const metaRef = doc(db, 'user_data', userDocKey, 'meta', 'config');
-  const userDocRef = doc(db, 'user_data', userDocKey);
-
-  let metaHasData = false;
+  let checkedLegacyFallback = false;
 
   const unsubMeta = onSnapshot(
     metaRef,
-    (snap) => {
-      if (snap.metadata.hasPendingWrites || !snap.exists()) return;
-      metaHasData = true;
-      onSettingsChange(snap.data());
-    },
-    (err) => console.warn('[Realtime Sync] meta settings listener error:', err)
-  );
+    async (snap) => {
+      if (snap.metadata.hasPendingWrites) return;
+      if (snap.exists()) {
+        const data = snap.data();
+        if (data) {
+          recordCloudSettingsFieldHashes(userDocKey, data);
+          onSettingsChange(data);
+        }
+        return;
+      }
 
-  const unsubUserDoc = onSnapshot(
-    userDocRef,
-    (snap) => {
-      if (snap.metadata.hasPendingWrites || !snap.exists() || metaHasData) return;
-      onSettingsChange(snap.data());
+      if (!checkedLegacyFallback) {
+        checkedLegacyFallback = true;
+        try {
+          const legacySnap = await getDoc(doc(db, 'user_data', userDocKey));
+          if (legacySnap.exists()) {
+            const legacyData = legacySnap.data();
+            if (legacyData) {
+              onSettingsChange(legacyData);
+            }
+          }
+        } catch (err) {
+          reportIfFirestoreQuotaError(err);
+        }
+      }
     },
-    (err) => console.warn('[Realtime Sync] userDoc settings listener error:', err)
+    (err) => {
+      reportIfFirestoreQuotaError(err);
+      console.warn('[Realtime Sync] meta settings listener error:', err);
+    }
   );
 
   return () => {
     unsubMeta();
-    unsubUserDoc();
   };
 }
 

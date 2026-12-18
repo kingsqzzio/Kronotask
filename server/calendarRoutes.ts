@@ -5,6 +5,7 @@ import net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import type { Express, Request, Response } from 'express';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -49,24 +50,107 @@ function loadFirebaseAppletConfig(): FirebaseAppletConfig {
   return {};
 }
 
+function toCanonicalUserKeyServer(emailOrKey: string): string {
+  const clean = String(emailOrKey || '').trim();
+  if (!clean) return '';
+  if (clean.includes('@')) {
+    return `email_${clean.toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
+  }
+  return clean;
+}
+
+function signSupabaseJwt(payload: Record<string, any>, secret: string): string {
+  const headerB64 = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', secret)
+    .update(`${headerB64}.${payloadB64}`)
+    .digest('base64url');
+  return `${headerB64}.${payloadB64}.${sigB64}`;
+}
+
+function getSupabasePublicConfigServer(): { url: string; anonKey: string } {
+  const url = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const anonKey = String(
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
+      process.env.SUPABASE_ANON_KEY ||
+      process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      ''
+  ).trim();
+  return { url, anonKey };
+}
+
+function getServerSupabaseClient(): SupabaseClient | null {
+  const { url, anonKey } = getSupabasePublicConfigServer();
+  const key = String(
+    process.env.SUPABASE_SECRET_KEY ||
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      anonKey ||
+      ''
+  ).trim();
+  if (!url || !key) return null;
+  return createClient(url, key, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+  });
+}
+
+function isAllowedOriginHost(originHost: string, requestHost: string): boolean {
+  return (
+    (Boolean(requestHost) && originHost === requestHost) ||
+    originHost === 'localhost' ||
+    originHost.startsWith('localhost:') ||
+    originHost === '127.0.0.1' ||
+    originHost.endsWith('.kings.qzz.io') ||
+    originHost === 'kings.qzz.io' ||
+    originHost.endsWith('.run.app')
+  );
+}
+
+function applyAllowlistedCors(req: Request, res: Response): boolean {
+  const origin = req.header('origin');
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    const originHost = parsed.host.toLowerCase();
+    const requestHost = (req.header('x-forwarded-host') || req.get('host') || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (
+      parsed.protocol === 'capacitor:' ||
+      isAllowedOriginHost(originHost, requestHost)
+    ) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function validateMutationOrigin(req: Request): boolean {
   const origin = req.header('origin');
   if (!origin) return true;
   try {
-    const originHost = new URL(origin).host.toLowerCase();
+    const parsed = new URL(origin);
+    if (parsed.protocol === 'capacitor:') return true;
+    const originHost = parsed.host.toLowerCase();
     const requestHost = (req.header('x-forwarded-host') || req.get('host') || '')
       .split(',')[0]
       .trim()
       .toLowerCase();
     if (!requestHost) return true;
-    return (
-      originHost === requestHost ||
-      originHost === 'localhost' ||
-      originHost.startsWith('localhost:') ||
-      originHost === '127.0.0.1' ||
-      originHost.endsWith('.kings.qzz.io') ||
-      originHost === 'kings.qzz.io'
-    );
+    return isAllowedOriginHost(originHost, requestHost);
   } catch {
     return false;
   }
@@ -396,15 +480,105 @@ function formatSharedRRuleServer(rule: any): string | null {
   return parts.join(';');
 }
 
+const icsFeedCache = new Map<string, { icsBody: string; expiresAt: number }>();
+const ICS_CACHE_TTL_MS = 5 * 60 * 1000;
+
 export function registerCalendarRoutes(app: Express): void {
   const registerBoth = (
-    method: 'get' | 'post',
+    method: 'get' | 'post' | 'options',
     subpath: string,
     handler: (req: Request, res: Response) => void | Promise<void>
   ) => {
     app[method](subpath, handler);
     app[method](`${BASE_PATH}${subpath}`, handler);
   };
+
+  // Runtime public Supabase config bootstrap (allows APK & web to discover public URL/anonKey from Render without rebuilding)
+  registerBoth('options', '/api/auth/supabase-config', (req, res) => {
+    if (!applyAllowlistedCors(req, res)) {
+      res.status(403).end();
+      return;
+    }
+    res.status(204).end();
+  });
+
+  registerBoth('get', '/api/auth/supabase-config', (req, res) => {
+    if (!applyAllowlistedCors(req, res)) {
+      res.status(403).json({ ok: false, configured: false });
+      return;
+    }
+    const { url, anonKey } = getSupabasePublicConfigServer();
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({
+      ok: true,
+      configured: Boolean(url && anonKey),
+      url,
+      anonKey,
+    });
+  });
+
+  // Preflight & POST Auth bridge: verify Firebase/Google/Kings Hub session and mint scoped Supabase RLS JWT
+  registerBoth('options', '/api/auth/supabase-token', (req, res) => {
+    if (!applyAllowlistedCors(req, res)) {
+      res.status(403).end();
+      return;
+    }
+    res.status(204).end();
+  });
+
+  registerBoth('post', '/api/auth/supabase-token', async (req, res) => {
+    if (!applyAllowlistedCors(req, res) || !validateMutationOrigin(req)) {
+      res.status(403).json({ ok: false, error: 'Origen no autorizado.' });
+      return;
+    }
+
+    const account = await resolveAuthenticatedAccount(req);
+    if (!account) {
+      res.status(401).json({
+        ok: false,
+        error: 'Inicia sesión con Google o Kings Hub para autenticar Supabase.',
+      });
+      return;
+    }
+
+    const jwtSecret = String(process.env.SUPABASE_JWT_SECRET || '').trim();
+    if (!jwtSecret) {
+      res.status(503).json({
+        ok: false,
+        configured: false,
+        error: 'Falta SUPABASE_JWT_SECRET en las variables del servidor.',
+      });
+      return;
+    }
+
+    const canonicalKey = toCanonicalUserKeyServer(account.email || account.key);
+    const iat = Math.floor(Date.now() / 1000);
+    const exp = iat + 7200; // 2 hours
+    const token = signSupabaseJwt(
+      {
+        iss: 'supabase',
+        role: 'authenticated',
+        aud: 'authenticated',
+        sub: canonicalKey,
+        user_key: canonicalKey,
+        email: account.email,
+        iat,
+        exp,
+      },
+      jwtSecret
+    );
+    const { url, anonKey } = getSupabasePublicConfigServer();
+
+    res.status(200).json({
+      ok: true,
+      configured: true,
+      token,
+      userKey: canonicalKey,
+      expiresAt: exp * 1000,
+      supabaseUrl: url || undefined,
+      supabaseAnonKey: anonKey || undefined,
+    });
+  });
 
   // GET Public live .ics feed for a shared KronoTask board or Master board (active pending tasks only)
   registerBoth('get', '/api/calendar/ics/shared/:shareId', async (req, res) => {
@@ -416,53 +590,115 @@ export function registerCalendarRoutes(app: Express): void {
       return;
     }
 
-    const fbConfig = loadFirebaseAppletConfig();
-    if (!fbConfig.projectId || !fbConfig.apiKey) {
-      res.status(503).type('text/plain').send('Configuración de servidor no disponible.');
+    const tokenDigest = crypto.createHash('sha256').update(token).digest('hex').slice(0, 16);
+    const cacheKey = `${shareId}:${tokenDigest}`;
+    const cachedFeed = icsFeedCache.get(cacheKey);
+    if (cachedFeed && cachedFeed.expiresAt > Date.now()) {
+      res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
+      res.setHeader('Content-Disposition', `inline; filename="kronotask-${shareId}.ics"`);
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.status(200).send(cachedFeed.icsBody);
       return;
     }
 
-    const dbId = fbConfig.firestoreDatabaseId || '(default)';
-    const baseFirestore = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-      fbConfig.projectId
-    )}/databases/${encodeURIComponent(dbId)}/documents`;
+    let metaDoc: Record<string, any> | null = null;
+    const allTaskDocs: Record<string, any>[] = [];
+    let resolvedFromSupabase = false;
+
+    // 1. Primary source: Supabase chronotask_shared_boards + chronotask_shared_tasks
+    const serverSupabase = getServerSupabaseClient();
+    if (serverSupabase) {
+      try {
+        const { data: sbMeta } = await serverSupabase
+          .from('chronotask_shared_boards')
+          .select('*')
+          .eq('share_id', shareId)
+          .maybeSingle();
+
+        if (sbMeta) {
+          if (sbMeta.active !== true || String(sbMeta.feed_token || '') !== token) {
+            res.status(403).type('text/plain').send('Token inválido o calendario compartido desactivado.');
+            return;
+          }
+          metaDoc = {
+            scope: sbMeta.scope,
+            ownerName: sbMeta.owner_name,
+            sourceBoardName: sbMeta.source_board_name,
+            active: sbMeta.active,
+            feedToken: sbMeta.feed_token,
+          };
+          const { data: sbTasks } = await serverSupabase
+            .from('chronotask_shared_tasks')
+            .select('payload')
+            .eq('share_id', shareId)
+            .limit(500);
+          (sbTasks || []).forEach((row: any) => {
+            const t = row?.payload;
+            if (t && t.id && t.status !== 'done') {
+              allTaskDocs.push(t);
+            }
+          });
+          resolvedFromSupabase = true;
+        }
+      } catch (supaErr) {
+        console.warn('[ICS Feed] Supabase read fallback to DRP Firestore:', supaErr);
+      }
+    }
 
     try {
-      const metaResp = await fetch(
-        `${baseFirestore}/shared_boards/${encodeURIComponent(shareId)}?key=${encodeURIComponent(fbConfig.apiKey)}`,
-        { headers: { Accept: 'application/json' } }
-      );
-      if (!metaResp.ok) {
-        res.status(404).type('text/plain').send('Calendario compartido no encontrado o revocado.');
-        return;
-      }
+      // 2. Fallback DRP source: Firestore REST API (if share lives in Firebase DRP)
+      if (!resolvedFromSupabase) {
+        const fbConfig = loadFirebaseAppletConfig();
+        if (!fbConfig.projectId || !fbConfig.apiKey) {
+          res.status(404).type('text/plain').send('Calendario compartido no encontrado.');
+          return;
+        }
 
-      const metaDoc = unwrapFirestoreDoc(await metaResp.json());
-      if (!metaDoc || metaDoc.active !== true || String(metaDoc.feedToken || '') !== token) {
-        res.status(403).type('text/plain').send('Token inválido o calendario compartido desactivado.');
-        return;
-      }
+        const dbId = fbConfig.firestoreDatabaseId || '(default)';
+        const baseFirestore = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+          fbConfig.projectId
+        )}/databases/${encodeURIComponent(dbId)}/documents`;
 
-      const allTaskDocs: Record<string, any>[] = [];
-      let nextPageToken = '';
-      for (let page = 0; page < 4; page++) {
-        const pageParam = nextPageToken ? `&pageToken=${encodeURIComponent(nextPageToken)}` : '';
-        const tasksResp = await fetch(
-          `${baseFirestore}/shared_boards/${encodeURIComponent(shareId)}/tasks?pageSize=300${pageParam}&key=${encodeURIComponent(
-            fbConfig.apiKey
-          )}`,
+        const metaResp = await fetch(
+          `${baseFirestore}/shared_boards/${encodeURIComponent(shareId)}?key=${encodeURIComponent(fbConfig.apiKey)}`,
           { headers: { Accept: 'application/json' } }
         );
-        if (!tasksResp.ok) break;
-        const tasksJson = (await tasksResp.json()) as { documents?: any[]; nextPageToken?: string };
-        for (const docItem of tasksJson.documents || []) {
-          const parsed = unwrapFirestoreDoc(docItem);
-          if (parsed && parsed.id && parsed.status !== 'done') {
-            allTaskDocs.push(parsed);
-          }
+        if (!metaResp.ok) {
+          res.status(404).type('text/plain').send('Calendario compartido no encontrado o revocado.');
+          return;
         }
-        nextPageToken = tasksJson.nextPageToken || '';
-        if (!nextPageToken) break;
+
+        metaDoc = unwrapFirestoreDoc(await metaResp.json());
+        if (!metaDoc || metaDoc.active !== true || String(metaDoc.feedToken || '') !== token) {
+          res.status(403).type('text/plain').send('Token inválido o calendario compartido desactivado.');
+          return;
+        }
+
+        let nextPageToken = '';
+        for (let page = 0; page < 4; page++) {
+          const pageParam = nextPageToken ? `&pageToken=${encodeURIComponent(nextPageToken)}` : '';
+          const tasksResp = await fetch(
+            `${baseFirestore}/shared_boards/${encodeURIComponent(shareId)}/tasks?pageSize=300${pageParam}&key=${encodeURIComponent(
+              fbConfig.apiKey
+            )}`,
+            { headers: { Accept: 'application/json' } }
+          );
+          if (!tasksResp.ok) break;
+          const tasksJson = (await tasksResp.json()) as { documents?: any[]; nextPageToken?: string };
+          for (const docItem of tasksJson.documents || []) {
+            const parsed = unwrapFirestoreDoc(docItem);
+            if (parsed && parsed.id && parsed.status !== 'done') {
+              allTaskDocs.push(parsed);
+            }
+          }
+          nextPageToken = tasksJson.nextPageToken || '';
+          if (!nextPageToken) break;
+        }
+      }
+
+      if (!metaDoc) {
+        res.status(404).type('text/plain').send('Calendario compartido no encontrado o revocado.');
+        return;
       }
 
       const boardTitle =
@@ -526,10 +762,11 @@ export function registerCalendarRoutes(app: Express): void {
 
       lines.push('END:VCALENDAR');
       const icsBody = lines.map(foldIcsLineServer).join('\r\n') + '\r\n';
+      icsFeedCache.set(cacheKey, { icsBody, expiresAt: Date.now() + ICS_CACHE_TTL_MS });
 
       res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
       res.setHeader('Content-Disposition', `inline; filename="kronotask-${shareId}.ics"`);
-      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.setHeader('Cache-Control', 'public, max-age=300');
       res.status(200).send(icsBody);
     } catch (err) {
       res

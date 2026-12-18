@@ -20,6 +20,7 @@ import {
   SharedBoardConfig,
   SharedBoardSubscription,
 } from '../types';
+import type { CloudProviderMode } from '../services/cloudSync';
 import { AccountSyncSettingsTab } from './AccountSyncSettingsTab';
 import { ToneSelector } from './ToneSelector';
 import { DEFAULT_TONE_SPEC, formatToneLabel } from '../services/notifications';
@@ -67,6 +68,10 @@ import {
   BellOff,
   Star,
   Search,
+  Database,
+  HardDrive,
+  ShieldCheck,
+  ArrowRightLeft,
 } from 'lucide-react';
 
 export type SettingsTabId =
@@ -117,6 +122,14 @@ interface SettingsModalProps {
   onRefreshCloudBackups?: () => Promise<void>;
   onDeleteCloudBackup?: (backupId: string) => Promise<boolean>;
   cloudSyncStatus?: { loading: boolean; lastSyncTime: string | null; msg: string | null; isError?: boolean };
+  cloudProviderMode?: CloudProviderMode;
+  supabaseConfigured?: boolean;
+  isDrpOwner?: boolean;
+  isMigratingToSupabase?: boolean;
+  isBackingUpDrp?: boolean;
+  onSwitchCloudProvider?: (mode: CloudProviderMode) => void;
+  onMigrateFirebaseToSupabase?: () => Promise<void>;
+  onBackupDrpToFirebase?: () => Promise<void>;
   bgTone?: BackgroundTone;
   onBgToneChange?: (tone: BackgroundTone) => void;
   planningPeriod?: PlanningPeriodConfig;
@@ -171,6 +184,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRefreshCloudBackups,
   onDeleteCloudBackup,
   cloudSyncStatus,
+  cloudProviderMode = 'supabase',
+  supabaseConfigured = false,
+  isDrpOwner = false,
+  isMigratingToSupabase = false,
+  isBackingUpDrp = false,
+  onSwitchCloudProvider,
+  onMigrateFirebaseToSupabase,
+  onBackupDrpToFirebase,
   bgTone = 'cream',
   onBgToneChange,
   planningPeriod = { enabled: false, startDate: '', endDate: '', name: 'Plan Actual' },
@@ -1831,14 +1852,142 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
 
-                {/* SUBVIEW: GOOGLE CLOUD BACKUP */}
+                {/* SUBVIEW: CLOUD PROVIDER, DRP & BACKUPS */}
                 {transferMode === 'cloud' && (
                   <div className="space-y-4">
+                    {/* Cloud Provider Selector & Quota Protection */}
+                    <div className="p-4 rounded-2xl border border-slate-200 bg-white space-y-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                            <Database className="w-4 h-4 text-indigo-600 shrink-0" />
+                            <span>Motor de Nube y Sincronización</span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 mt-0.5">
+                            {cloudProviderMode === 'supabase'
+                              ? 'Supabase activo · Base común multi-dispositivo con filas ligeras.'
+                              : cloudProviderMode === 'firebase_drp'
+                              ? 'Modo DRP Firebase activo · Contingencia exclusiva del propietario.'
+                              : 'Modo Solo Local activo · Cero escrituras o lecturas en la nube.'}
+                          </p>
+                        </div>
+                        <span className="text-[11px] font-bold text-slate-700 tabular-nums shrink-0">
+                          {cloudProviderMode === 'supabase'
+                            ? 'Supabase'
+                            : cloudProviderMode === 'firebase_drp'
+                            ? 'Firebase DRP'
+                            : 'Solo Local'}
+                        </span>
+                      </div>
+
+                      {!supabaseConfigured && (
+                        <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <span>
+                            Pendiente configurar las credenciales del proyecto Supabase en el entorno.
+                            {isDrpOwner
+                              ? ' Mientras tanto puedes usar tu modo DRP Firebase o Solo Local.'
+                              : ' Mientras tanto tus datos se conservan en Modo Solo Local.'}
+                          </span>
+                        </div>
+                      )}
+
+                      {onSwitchCloudProvider && (
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <button
+                            type="button"
+                            disabled={!supabaseConfigured}
+                            onClick={() => onSwitchCloudProvider('supabase')}
+                            className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                              cloudProviderMode === 'supabase'
+                                ? 'bg-indigo-600 text-white border-indigo-600'
+                                : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            <Database className="w-3.5 h-3.5 shrink-0" />
+                            <span>Supabase</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => onSwitchCloudProvider('local')}
+                            className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                              cloudProviderMode === 'local'
+                                ? 'bg-slate-900 text-white border-slate-900'
+                                : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                            <span>Solo Local</span>
+                          </button>
+
+                          {isDrpOwner && (
+                            <button
+                              type="button"
+                              onClick={() => onSwitchCloudProvider('firebase_drp')}
+                              className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                                cloudProviderMode === 'firebase_drp'
+                                  ? 'bg-amber-600 text-white border-amber-600'
+                                  : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                              }`}
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                              <span>DRP Firebase</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {isDrpOwner && currentUser && (
+                        <div className="pt-2 border-t border-slate-100 flex flex-col sm:flex-row gap-2">
+                          {onMigrateFirebaseToSupabase && (
+                            <button
+                              type="button"
+                              disabled={!supabaseConfigured || isMigratingToSupabase}
+                              onClick={onMigrateFirebaseToSupabase}
+                              className="flex-1 min-h-[42px] px-3 py-2 rounded-xl border border-indigo-200 bg-indigo-50/70 hover:bg-indigo-100/80 disabled:opacity-45 text-indigo-900 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                            >
+                              {isMigratingToSupabase ? (
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              ) : (
+                                <ArrowRightLeft className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              <span>
+                                {isMigratingToSupabase
+                                  ? 'Migrando todo...'
+                                  : 'Migrar todo Firebase → Supabase'}
+                              </span>
+                            </button>
+                          )}
+
+                          {onBackupDrpToFirebase && (
+                            <button
+                              type="button"
+                              disabled={isBackingUpDrp}
+                              onClick={onBackupDrpToFirebase}
+                              className="flex-1 min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-45 text-slate-800 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                            >
+                              {isBackingUpDrp ? (
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              ) : (
+                                <ShieldCheck className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                              )}
+                              <span>
+                                {isBackingUpDrp
+                                  ? 'Respaldando DRP...'
+                                  : 'Guardar copia DRP en Firebase'}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
                     <div className="p-4 rounded-2xl border border-slate-200 bg-white space-y-3">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
                           <div className="text-xs font-bold text-slate-900">
-                            Respaldos en Google Cloud (rotación de 4 copias)
+                            Respaldos en la Nube ({cloudProviderMode === 'firebase_drp' ? 'Firebase DRP' : cloudProviderMode === 'local' ? 'Caché local' : 'Supabase'} · rotación de 4 copias)
                           </div>
                           <p className="text-[11px] text-slate-500 mt-0.5">
                             Cada copia guarda el estado completo. Al restaurar se reemplaza el entorno local sin fusionar.
@@ -1887,12 +2036,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                           <button
                             type="button"
-                            disabled={cloudSyncStatus?.loading}
+                            disabled={cloudSyncStatus?.loading || cloudProviderMode === 'local'}
                             onClick={onUploadCloudBackup}
                             className="w-full min-h-[44px] px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer"
                           >
                             <CloudUpload className="w-4 h-4" />
-                            <span>Subir nueva copia completa ({allTasks.length} tareas)</span>
+                            <span>
+                              Subir nueva copia completa ({allTasks.length} tareas)
+                            </span>
                           </button>
                         </div>
                       ) : (

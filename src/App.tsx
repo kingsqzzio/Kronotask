@@ -83,30 +83,47 @@ import {
   initAuth,
   googleSignIn,
   logout,
-  saveUserDataToCloud,
   getStoredUserProfile,
   saveStoredUserProfile,
-  fetchCloudBackupsList,
-  deleteCloudBackupSnapshot,
-  syncSingleTaskToCloud,
-  deleteSingleTaskFromCloud,
-  reconcileAndMigrateCloudTasks,
-  seedInitialCloudSettingsIfMissing,
-  subscribeToCloudTasks,
-  syncSettingsToCloud,
-  subscribeToCloudSettings,
-  replaceCloudRealtimeStateWithSnapshot,
   loginWithEmail,
   getCanonicalUserKey,
-  upsertSharedBoardConfig,
-  updateSharedBoardMetadata,
-  syncSharedBoardActiveTasksDiff,
-  upsertSingleSharedTask,
-  revokeAndDeleteSharedBoard,
-  fetchSharedBoardPreview,
-  subscribeToSharedBoardMeta,
-  subscribeToSharedBoardTasks,
+  subscribeToFirestoreQuotaErrors,
+  clearFirestoreQuotaPause,
 } from './services/firebase';
+import {
+  CloudProviderMode,
+  MigrationSummary,
+  backupCurrentStateToFirebaseDrp,
+  bootstrapSupabaseConfig,
+  clearSupabaseSession,
+  deleteBackupUnified,
+  deleteSingleTaskUnified,
+  fetchCloudBackupsListUnified,
+  fetchSharedBoardPreviewUnified,
+  getSavedCloudProviderPreference,
+  isDrpOwnerAccount,
+  isSupabaseConfigured,
+  migrateAllFirebaseDataToSupabase,
+  replaceCloudRealtimeStateWithSnapshotUnified,
+  resolveEffectiveCloudProvider,
+  revokeAndDeleteSharedBoardUnified,
+  saveBackupUnified,
+  seedInitialCloudSettingsUnified,
+  setSavedCloudProviderPreference,
+  subscribeToCloudSettingsUnified,
+  subscribeToCloudTasksUnified,
+  subscribeToSharedBoardMetaUnified,
+  subscribeToSharedBoardTasksUnified,
+  subscribeToSupabaseConfig,
+  subscribeToSupabaseErrors,
+  syncSettingsUnified,
+  syncSharedBoardActiveTasksDiffUnified,
+  syncSingleTaskUnified,
+  syncTaskMutationsBatchUnified,
+  updateSharedBoardMetadataUnified,
+  upsertSharedBoardConfigUnified,
+  upsertSingleSharedTaskUnified,
+} from './services/cloudSync';
 import { verifyKingsHubSession } from './services/kingsAuth';
 import {
   InAppNotification,
@@ -456,7 +473,18 @@ export default function App() {
   sharedBoardsRef.current = sharedBoards;
   const sharedSubscriptionsRef = useRef(sharedSubscriptions);
   sharedSubscriptionsRef.current = sharedSubscriptions;
-  const lastSyncedSharedFingerprintRef = useRef<Record<string, string>>({});
+  const lastSyncedSharedFingerprintRef = useRef<Record<string, string>>((() => {
+    try {
+      const raw = localStorage.getItem('kronotask_shared_fp_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return {};
+  })());
   const pendingShareTasksRef = useRef<Record<string, SharedTaskRecord[]>>({});
   const isCalendarSyncingRef = useRef(false);
   const cloudHydrationSettledRef = useRef<boolean>(!getStoredUserProfile());
@@ -495,16 +523,38 @@ export default function App() {
     }
   };
 
-  const handleCalendarSyncSettingsChange = (next: CalendarSyncSettings) => {
+  const saveLocalCalendarSyncMeta = (next: CalendarSyncSettings) => {
     calendarSyncSettingsRef.current = next;
     setCalendarSyncSettings(next);
     saveCalendarSyncSettings(next);
+  };
+
+  const handleCalendarSyncSettingsChange = (next: CalendarSyncSettings) => {
+    saveLocalCalendarSyncMeta(next);
     if (currentUserRef.current && realtimeSyncEnabledRef.current) {
       syncSettingsToCloud(currentUserRef.current, { calendarSyncSettings: next });
     }
   };
+  const [supabaseConfiguredState, setSupabaseConfiguredState] = useState<boolean>(() =>
+    isSupabaseConfigured()
+  );
+  const [cloudProviderPref, setCloudProviderPref] = useState<CloudProviderMode>(() =>
+    getSavedCloudProviderPreference()
+  );
+  const effectiveCloudProvider: CloudProviderMode = useMemo(() => {
+    void cloudProviderPref;
+    void supabaseConfiguredState;
+    return resolveEffectiveCloudProvider(currentUser);
+  }, [currentUser, cloudProviderPref, supabaseConfiguredState]);
+  const effectiveCloudProviderRef = useRef<CloudProviderMode>(effectiveCloudProvider);
+  effectiveCloudProviderRef.current = effectiveCloudProvider;
+  const isOwnerAccount = useMemo(() => isDrpOwnerAccount(currentUser), [currentUser]);
+  const [isMigratingToSupabase, setIsMigratingToSupabase] = useState(false);
+  const [isBackingUpDrp, setIsBackingUpDrp] = useState(false);
   const [cloudBackups, setCloudBackups] = useState<CloudBackupSnapshot[]>([]);
   const [isLoadingBackups, setIsLoadingBackups] = useState<boolean>(false);
+  const [firestoreQuotaExceeded, setFirestoreQuotaExceeded] = useState<boolean>(false);
+  const loadedBackupsForUserRef = useRef<string>('');
   const [cloudSyncStatus, setCloudSyncStatus] = useState<{
     loading: boolean;
     lastSyncTime: string | null;
@@ -519,11 +569,127 @@ export default function App() {
     };
   });
 
-  const loadBackupsList = async () => {
+  // Unified cloud delegation helpers matching existing signatures across App.tsx
+  const syncSingleTaskToCloud = (user: UserProfile, task: TaskItem) =>
+    syncSingleTaskUnified(user, effectiveCloudProviderRef.current, task);
+  const deleteSingleTaskFromCloud = (user: UserProfile, taskId: string) =>
+    deleteSingleTaskUnified(user, effectiveCloudProviderRef.current, taskId);
+  const syncTaskMutationsBatch = (
+    user: UserProfile,
+    upsertTasks: TaskItem[] = [],
+    deleteTaskIds: string[] = []
+  ) => syncTaskMutationsBatchUnified(user, effectiveCloudProviderRef.current, upsertTasks, deleteTaskIds);
+  const syncSettingsToCloud = (
+    user: UserProfile,
+    settings: Parameters<typeof syncSettingsUnified>[2]
+  ) => syncSettingsUnified(user, effectiveCloudProviderRef.current, settings);
+  const upsertSharedBoardConfig = (config: SharedBoardConfig) =>
+    upsertSharedBoardConfigUnified(currentUserRef.current, effectiveCloudProviderRef.current, config);
+  const updateSharedBoardMetadata = (
+    config: SharedBoardConfig,
+    patch: Partial<Pick<SharedBoardConfig, 'permission' | 'feedToken' | 'active' | 'sourceBoardName'>>
+  ) =>
+    updateSharedBoardMetadataUnified(
+      currentUserRef.current,
+      effectiveCloudProviderRef.current,
+      config,
+      patch
+    );
+  const syncSharedBoardActiveTasksDiff = (shareId: string, desiredTasks: SharedTaskRecord[]) =>
+    syncSharedBoardActiveTasksDiffUnified(
+      currentUserRef.current,
+      effectiveCloudProviderRef.current,
+      shareId,
+      desiredTasks
+    );
+  const upsertSingleSharedTask = (shareId: string, sharedTask: SharedTaskRecord) =>
+    upsertSingleSharedTaskUnified(
+      currentUserRef.current,
+      effectiveCloudProviderRef.current,
+      shareId,
+      sharedTask
+    );
+  const revokeAndDeleteSharedBoard = (shareId: string) =>
+    revokeAndDeleteSharedBoardUnified(
+      currentUserRef.current,
+      effectiveCloudProviderRef.current,
+      shareId
+    );
+  const fetchSharedBoardPreview = (shareId: string) =>
+    fetchSharedBoardPreviewUnified(
+      currentUserRef.current,
+      effectiveCloudProviderRef.current,
+      shareId
+    );
+  const subscribeToSharedBoardMeta = (
+    shareId: string,
+    onMetaChange: (config: SharedBoardConfig) => void,
+    onRevokedOrMissing: () => void,
+    onError?: (err: unknown) => void
+  ) =>
+    subscribeToSharedBoardMetaUnified(
+      currentUserRef.current,
+      effectiveCloudProviderRef.current,
+      shareId,
+      onMetaChange,
+      onRevokedOrMissing,
+      onError
+    );
+  const subscribeToSharedBoardTasks = (
+    shareId: string,
+    onTasksChange: (tasks: SharedTaskRecord[]) => void,
+    onError?: (err: unknown) => void
+  ) =>
+    subscribeToSharedBoardTasksUnified(
+      currentUserRef.current,
+      effectiveCloudProviderRef.current,
+      shareId,
+      onTasksChange,
+      onError
+    );
+
+  useEffect(() => {
+    const unsubQuota = subscribeToFirestoreQuotaErrors(() => {
+      if (effectiveCloudProviderRef.current === 'firebase_drp') {
+        setFirestoreQuotaExceeded(true);
+        setCloudSyncStatus((prev) => ({
+          ...prev,
+          loading: false,
+          msg: 'Cuota diaria de Firebase DRP alcanzada (cambios guardados localmente).',
+          isError: true,
+        }));
+      }
+    });
+    const unsubSupa = subscribeToSupabaseErrors(({ message }) => {
+      setCloudSyncStatus((prev) => ({
+        ...prev,
+        loading: false,
+        msg: `Supabase: ${message}`,
+        isError: true,
+      }));
+    });
+    const unsubSupaConfig = subscribeToSupabaseConfig((configured) => {
+      setSupabaseConfiguredState(configured);
+    });
+    void bootstrapSupabaseConfig().then((configured) => {
+      if (configured) setSupabaseConfiguredState(true);
+    });
+    return () => {
+      unsubQuota();
+      unsubSupa();
+      unsubSupaConfig();
+    };
+  }, []);
+
+  const loadBackupsList = async (forceRefresh: boolean = false) => {
     if (!currentUser) return;
     setIsLoadingBackups(true);
     try {
-      const list = await fetchCloudBackupsList(currentUser);
+      const list = await fetchCloudBackupsListUnified(
+        currentUser,
+        effectiveCloudProviderRef.current,
+        { forceRefresh }
+      );
       setCloudBackups(list);
       if (list.length > 0 && list[0]?.createdAt) {
         const lastFormatted = formatBackupDateDisplay(list[0].createdAt);
@@ -542,15 +708,15 @@ export default function App() {
 
   useEffect(() => {
     if (currentUser) {
-      loadBackupsList();
+      const key = `${getCanonicalUserKey(currentUser)}::${effectiveCloudProvider}`;
+      if (loadedBackupsForUserRef.current !== key) {
+        loadedBackupsForUserRef.current = key;
+        loadBackupsList(false);
+      }
+    } else {
+      loadedBackupsForUserRef.current = '';
     }
-  }, [currentUser]);
-
-  useEffect(() => {
-    if (isSettingsOpen && currentUser) {
-      loadBackupsList();
-    }
-  }, [isSettingsOpen, currentUser]);
+  }, [currentUser, effectiveCloudProvider]);
 
   // Granular Real-time Cloud Sync State (Only modified elements, lowest quota & battery saver)
   const [realtimeSyncEnabled, setRealtimeSyncEnabled] = useState<boolean>(() => {
@@ -597,149 +763,141 @@ export default function App() {
     const startListening = () => {
       if (cancelled) return;
       const syncUser = currentUserRef.current || activeUser;
+      const activeMode = effectiveCloudProviderRef.current;
+      if (activeMode === 'local') {
+        setRealtimeStatus('paused');
+        cloudHydrationSettledRef.current = true;
+        triggerPendingCalendarSyncRef.current?.();
+        return;
+      }
+
       setRealtimeStatus('connected');
       if (!unsubscribeTasks) {
-        unsubscribeTasks = subscribeToCloudTasks(
+        unsubscribeTasks = subscribeToCloudTasksUnified(
           syncUser,
-          async (changedTasks, removedIds, isAuthoritativeSnapshot) => {
-            if (cancelled) return;
-            if (isAuthoritativeSnapshot) {
-              try {
-                const result = await reconcileAndMigrateCloudTasks(
-                  syncUser,
-                  changedTasks,
-                  tasksRef.current,
-                  boardsRef.current
+          activeMode,
+          tasksRef.current,
+          boardsRef.current,
+          {
+            onTasksChange: (changedTasks, removedIds, isAuthoritativeSnapshot) => {
+              if (cancelled) return;
+              if (isAuthoritativeSnapshot) {
+                const clean = deduplicateTasks(
+                  changedTasks.length > 0 ? changedTasks : tasksRef.current
                 );
-                if (cancelled) return;
-
-                if (result.recoveredBoards && result.recoveredBoards.length > 0) {
-                  boardsRef.current = result.recoveredBoards;
-                  setBoards(result.recoveredBoards);
-                  saveBoards(result.recoveredBoards);
-                }
-
-                if (result.didMigrate || result.tasks.length > 0 || changedTasks.length > 0) {
-                  const clean = deduplicateTasks(result.tasks);
+                if (changedTasks.length > 0 || activeMode === 'supabase') {
                   tasksRef.current = clean;
                   saveTasks(clean);
                   setTasks(clean);
                 }
-
-                if (result.didMigrate) {
-                  setCloudSyncStatus((prev) => ({
-                    ...prev,
-                    msg: `✓ Tableros recuperados y sincronizados (${result.tasks.length} tareas)`,
-                    isError: false,
-                  }));
-                }
-              } catch (err) {
-                console.warn('[Realtime Sync] Error reconciling initial cloud tasks:', err);
-                if (!cancelled && changedTasks.length > 0) {
-                  const combined = deduplicateTasks([...changedTasks, ...tasksRef.current]);
-                  tasksRef.current = combined;
-                  saveTasks(combined);
-                  setTasks(combined);
-                }
-              } finally {
-                if (!cancelled) {
-                  cloudHydrationSettledRef.current = true;
-                  triggerPendingCalendarSyncRef.current?.();
-                }
+                cloudHydrationSettledRef.current = true;
+                triggerPendingCalendarSyncRef.current?.();
+                return;
               }
-              return;
-            }
 
-            setTasks((prev) => {
-              let next = [...prev];
-              if (removedIds.length > 0) {
-                next = next.filter((t) => !removedIds.includes(t.id));
-              }
-              changedTasks.forEach((incoming) => {
-                const idx = next.findIndex((t) => t.id === incoming.id);
-                if (idx >= 0) {
-                  next[idx] = incoming;
-                } else {
-                  next.unshift(incoming);
+              setTasks((prev) => {
+                let next = [...prev];
+                if (removedIds.length > 0) {
+                  next = next.filter((t) => !removedIds.includes(t.id));
                 }
+                changedTasks.forEach((incoming) => {
+                  const idx = next.findIndex((t) => t.id === incoming.id);
+                  if (idx >= 0) {
+                    next[idx] = incoming;
+                  } else {
+                    next.unshift(incoming);
+                  }
+                });
+                const clean = deduplicateTasks(next);
+                tasksRef.current = clean;
+                saveTasks(clean);
+                return clean;
               });
-              const clean = deduplicateTasks(next);
-              tasksRef.current = clean;
-              saveTasks(clean);
-              return clean;
-            });
-          },
-          (err) => {
-            console.warn('[Realtime Sync] Tasks listener notice:', err);
-            if (!cancelled) {
-              cloudHydrationSettledRef.current = true;
-            }
+            },
+            onMigratedFromFirebase: (summary: MigrationSummary) => {
+              if (cancelled) return;
+              setCloudSyncStatus((prev) => ({
+                ...prev,
+                msg: `✓ Migración a Supabase completada: ${summary.tasksCount} tareas · ${summary.boardsCount} tableros · ${summary.backupsCount} copias`,
+                isError: false,
+              }));
+            },
+            onError: (err) => {
+              console.warn('[Realtime Sync] Tasks listener notice:', err);
+              if (!cancelled) {
+                cloudHydrationSettledRef.current = true;
+              }
+            },
           }
         );
       }
 
       if (!unsubscribeSettings) {
-        unsubscribeSettings = subscribeToCloudSettings(syncUser, (cloudSettings) => {
-          if (cloudSettings.boards && Array.isArray(cloudSettings.boards) && cloudSettings.boards.length > 0) {
-            boardsRef.current = cloudSettings.boards;
-            setBoards(cloudSettings.boards);
-            saveBoards(cloudSettings.boards);
+        unsubscribeSettings = subscribeToCloudSettingsUnified(
+          syncUser,
+          activeMode,
+          (cloudSettings) => {
+            if (cloudSettings.boards && Array.isArray(cloudSettings.boards) && cloudSettings.boards.length > 0) {
+              boardsRef.current = cloudSettings.boards;
+              setBoards(cloudSettings.boards);
+              saveBoards(cloudSettings.boards);
+            }
+            if (cloudSettings.customTypes && Array.isArray(cloudSettings.customTypes)) {
+              typesRef.current = cloudSettings.customTypes;
+              setTypes(cloudSettings.customTypes);
+              saveCustomTypes(cloudSettings.customTypes);
+            }
+            if (cloudSettings.customPriorities && Array.isArray(cloudSettings.customPriorities)) {
+              setPriorities(cloudSettings.customPriorities);
+              saveCustomPriorities(cloudSettings.customPriorities);
+            }
+            if (cloudSettings.tags && Array.isArray(cloudSettings.tags)) {
+              setTags(cloudSettings.tags);
+              saveTags(cloudSettings.tags);
+            }
+            if (cloudSettings.theme) {
+              setTheme(cloudSettings.theme);
+              saveTheme(cloudSettings.theme);
+            }
+            if (cloudSettings.bgTone) {
+              setBgTone(cloudSettings.bgTone);
+              saveBackgroundTone(cloudSettings.bgTone);
+            }
+            if (cloudSettings.quadrantConfig) {
+              quadrantConfigRef.current = cloudSettings.quadrantConfig;
+              setQuadrantConfig(cloudSettings.quadrantConfig);
+              saveQuadrantConfig(cloudSettings.quadrantConfig);
+            }
+            if (Array.isArray(cloudSettings.acceptedCollisions)) {
+              setAcceptedCollisions(cloudSettings.acceptedCollisions);
+              saveAcceptedCollisions(cloudSettings.acceptedCollisions);
+            }
+            if (cloudSettings.planningPeriod) {
+              setPlanningPeriod(cloudSettings.planningPeriod);
+              savePlanningPeriod(cloudSettings.planningPeriod);
+            }
+            if (cloudSettings.notificationSchedule) {
+              notificationScheduleRef.current = cloudSettings.notificationSchedule;
+              setNotificationSchedule(cloudSettings.notificationSchedule);
+              saveNotificationSchedule(cloudSettings.notificationSchedule);
+            }
+            if (cloudSettings.calendarSyncSettings) {
+              calendarSyncSettingsRef.current = cloudSettings.calendarSyncSettings;
+              setCalendarSyncSettings(cloudSettings.calendarSyncSettings);
+              saveCalendarSyncSettings(cloudSettings.calendarSyncSettings);
+            }
+            if (Array.isArray(cloudSettings.sharedBoards)) {
+              sharedBoardsRef.current = cloudSettings.sharedBoards;
+              setSharedBoards(cloudSettings.sharedBoards);
+              saveSharedBoards(cloudSettings.sharedBoards);
+            }
+            if (Array.isArray(cloudSettings.sharedSubscriptions)) {
+              sharedSubscriptionsRef.current = cloudSettings.sharedSubscriptions;
+              setSharedSubscriptions(cloudSettings.sharedSubscriptions);
+              saveSharedSubscriptions(cloudSettings.sharedSubscriptions);
+            }
           }
-          if (cloudSettings.customTypes && Array.isArray(cloudSettings.customTypes)) {
-            typesRef.current = cloudSettings.customTypes;
-            setTypes(cloudSettings.customTypes);
-            saveCustomTypes(cloudSettings.customTypes);
-          }
-          if (cloudSettings.customPriorities && Array.isArray(cloudSettings.customPriorities)) {
-            setPriorities(cloudSettings.customPriorities);
-            saveCustomPriorities(cloudSettings.customPriorities);
-          }
-          if (cloudSettings.tags && Array.isArray(cloudSettings.tags)) {
-            setTags(cloudSettings.tags);
-            saveTags(cloudSettings.tags);
-          }
-          if (cloudSettings.theme) {
-            setTheme(cloudSettings.theme);
-            saveTheme(cloudSettings.theme);
-          }
-          if (cloudSettings.bgTone) {
-            setBgTone(cloudSettings.bgTone);
-            saveBackgroundTone(cloudSettings.bgTone);
-          }
-          if (cloudSettings.quadrantConfig) {
-            quadrantConfigRef.current = cloudSettings.quadrantConfig;
-            setQuadrantConfig(cloudSettings.quadrantConfig);
-            saveQuadrantConfig(cloudSettings.quadrantConfig);
-          }
-          if (Array.isArray(cloudSettings.acceptedCollisions)) {
-            setAcceptedCollisions(cloudSettings.acceptedCollisions);
-            saveAcceptedCollisions(cloudSettings.acceptedCollisions);
-          }
-          if (cloudSettings.planningPeriod) {
-            setPlanningPeriod(cloudSettings.planningPeriod);
-            savePlanningPeriod(cloudSettings.planningPeriod);
-          }
-          if (cloudSettings.notificationSchedule) {
-            notificationScheduleRef.current = cloudSettings.notificationSchedule;
-            setNotificationSchedule(cloudSettings.notificationSchedule);
-            saveNotificationSchedule(cloudSettings.notificationSchedule);
-          }
-          if (cloudSettings.calendarSyncSettings) {
-            calendarSyncSettingsRef.current = cloudSettings.calendarSyncSettings;
-            setCalendarSyncSettings(cloudSettings.calendarSyncSettings);
-            saveCalendarSyncSettings(cloudSettings.calendarSyncSettings);
-          }
-          if (Array.isArray(cloudSettings.sharedBoards)) {
-            sharedBoardsRef.current = cloudSettings.sharedBoards;
-            setSharedBoards(cloudSettings.sharedBoards);
-            saveSharedBoards(cloudSettings.sharedBoards);
-          }
-          if (Array.isArray(cloudSettings.sharedSubscriptions)) {
-            sharedSubscriptionsRef.current = cloudSettings.sharedSubscriptions;
-            setSharedSubscriptions(cloudSettings.sharedSubscriptions);
-            saveSharedSubscriptions(cloudSettings.sharedSubscriptions);
-          }
-        });
+        );
       }
     };
 
@@ -758,11 +916,11 @@ export default function App() {
     // 1. Start listening immediately on mount / login
     startListening();
 
-    // 2. Background seed missing settings only (tasks are reconciled safely on initial snapshot)
+    // 2. Background seed missing settings only
     (async () => {
       try {
-        if (cancelled) return;
-        await seedInitialCloudSettingsIfMissing(activeUser, {
+        if (cancelled || effectiveCloudProvider === 'local') return;
+        await seedInitialCloudSettingsUnified(activeUser, effectiveCloudProvider, {
           boards: boardsRef.current,
           customTypes: types,
           customPriorities: priorities,
@@ -782,20 +940,34 @@ export default function App() {
       }
     })();
 
-    // 3. Multi-platform pause/resume listeners
+    // 3. Multi-platform pause/resume listeners with 2-minute Android background grace period
     const isNativeAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+    let androidPauseTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearAndroidPauseTimer = () => {
+      if (androidPauseTimer) {
+        clearTimeout(androidPauseTimer);
+        androidPauseTimer = null;
+      }
+    };
 
     const handleVisibilityChange = () => {
       if (isNativeAndroid && document.hidden) {
-        // Only pause on native Android background to save battery
-        stopListening();
+        clearAndroidPauseTimer();
+        androidPauseTimer = setTimeout(() => {
+          androidPauseTimer = null;
+          if (document.hidden && !cancelled) {
+            stopListening();
+          }
+        }, 2 * 60 * 1000);
       } else {
-        // On web / desktop or when returning to foreground, ensure connected
+        clearAndroidPauseTimer();
         startListening();
       }
     };
 
     const handleWakeup = () => {
+      clearAndroidPauseTimer();
       if (!cancelled) {
         startListening();
       }
@@ -808,6 +980,7 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      clearAndroidPauseTimer();
       clearTimeout(hydrationFallbackTimer);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('focus', handleWakeup);
@@ -815,7 +988,109 @@ export default function App() {
       window.removeEventListener('online', handleWakeup);
       stopListening();
     };
-  }, [currentUserKey, realtimeSyncEnabled]);
+  }, [currentUserKey, realtimeSyncEnabled, effectiveCloudProvider]);
+
+  const handleSwitchCloudMode = (nextMode: CloudProviderMode) => {
+    const applied = setSavedCloudProviderPreference(nextMode, currentUserRef.current);
+    setCloudProviderPref(applied);
+    if (applied === 'supabase') {
+      setFirestoreQuotaExceeded(false);
+    }
+    setCloudSyncStatus((prev) => ({
+      ...prev,
+      msg:
+        applied === 'supabase'
+          ? 'Proveedor cambiado a Supabase'
+          : applied === 'firebase_drp'
+          ? 'Modo DRP Firebase activado (solo propietario)'
+          : 'Modo Solo Local activado (sin consumo nube)',
+      isError: false,
+    }));
+  };
+
+  const handleMigrateToSupabase = async (): Promise<void> => {
+    if (!currentUser) return;
+    setIsMigratingToSupabase(true);
+    try {
+      const summary = await migrateAllFirebaseDataToSupabase(currentUser, {
+        tasks: tasksRef.current,
+        boards: boardsRef.current,
+        settings: {
+          boards: boardsRef.current,
+          customTypes: typesRef.current,
+          customPriorities: priorities,
+          tags,
+          quadrantConfig: quadrantConfigRef.current,
+          theme,
+          bgTone,
+          acceptedCollisions,
+          planningPeriod,
+          notificationSchedule: notificationScheduleRef.current,
+          calendarSyncSettings: calendarSyncSettingsRef.current,
+          sharedBoards: sharedBoardsRef.current,
+          sharedSubscriptions: sharedSubscriptionsRef.current,
+          currentBoardId,
+        },
+      });
+      setSavedCloudProviderPreference('supabase', currentUser);
+      setCloudProviderPref('supabase');
+      await loadBackupsList(true);
+      setCloudSyncStatus((prev) => ({
+        ...prev,
+        loading: false,
+        msg: `✓ Migrado a Supabase: ${summary.tasksCount} tareas · ${summary.boardsCount} tableros · ${summary.backupsCount} respaldos · ${summary.sharedBoardsCount} compartidos`,
+        isError: false,
+      }));
+    } catch (e: any) {
+      setCloudSyncStatus((prev) => ({
+        ...prev,
+        loading: false,
+        msg: e?.message || 'Error al migrar hacia Supabase.',
+        isError: true,
+      }));
+    } finally {
+      setIsMigratingToSupabase(false);
+    }
+  };
+
+  const handleBackupDrpToFirebase = async (): Promise<void> => {
+    if (!currentUser || !isDrpOwnerAccount(currentUser)) return;
+    setIsBackingUpDrp(true);
+    try {
+      const list = await backupCurrentStateToFirebaseDrp(currentUser, {
+        tasks: tasksRef.current,
+        boards: boardsRef.current,
+        tags,
+        customTypes: typesRef.current,
+        customPriorities: priorities,
+        quadrantConfig: quadrantConfigRef.current,
+        theme,
+        acceptedCollisions,
+        bgTone,
+        planningPeriod,
+        notificationSchedule: notificationScheduleRef.current,
+        calendarSyncSettings: calendarSyncSettingsRef.current,
+        sharedBoards: sharedBoardsRef.current,
+        sharedSubscriptions: sharedSubscriptionsRef.current,
+        currentBoardId,
+      });
+      setCloudSyncStatus((prev) => ({
+        ...prev,
+        loading: false,
+        msg: `✓ Respaldo DRP guardado en Firebase (${list.length} de 4 copias)`,
+        isError: false,
+      }));
+    } catch (e: any) {
+      setCloudSyncStatus((prev) => ({
+        ...prev,
+        loading: false,
+        msg: e?.message || 'Error guardando copia DRP en Firebase.',
+        isError: true,
+      }));
+    } finally {
+      setIsBackingUpDrp(false);
+    }
+  };
 
   const handleUploadCloudBackup = async (): Promise<boolean> => {
     if (!currentUser) {
@@ -831,7 +1106,7 @@ export default function App() {
     }
     setCloudSyncStatus((prev) => ({ ...prev, loading: true, msg: null }));
     try {
-      const updatedList = await saveUserDataToCloud(currentUser, {
+      const updatedList = await saveBackupUnified(currentUser, effectiveCloudProviderRef.current, {
         tasks: tasksRef.current,
         boards: boardsRef.current,
         tags,
@@ -849,6 +1124,7 @@ export default function App() {
         currentBoardId,
       });
       setCloudBackups(updatedList);
+      setFirestoreQuotaExceeded(false);
       const nowFormatted = formatBackupDateDisplay(new Date());
       localStorage.setItem('kronotask_last_cloud_sync', nowFormatted);
       setCloudSyncStatus({
@@ -863,7 +1139,7 @@ export default function App() {
       setCloudSyncStatus((prev) => ({
         loading: false,
         lastSyncTime: prev.lastSyncTime,
-        msg: 'Error al subir respaldo a la nube',
+        msg: e?.message || 'Error al subir respaldo a la nube',
         isError: true,
       }));
       return false;
@@ -884,7 +1160,6 @@ export default function App() {
     }
     setCloudSyncStatus((prev) => ({ ...prev, loading: true, msg: null }));
     try {
-      // Defensively test if snapshot is an actual CloudBackupSnapshot or if an event / undefined was passed
       const isActualSnapshot = Boolean(
         snapshot &&
         typeof snapshot === 'object' &&
@@ -899,7 +1174,10 @@ export default function App() {
       let availableBackups = cloudBackups;
 
       if (!targetSnapshot) {
-        const list = await fetchCloudBackupsList(currentUser);
+        const list = await fetchCloudBackupsListUnified(
+          currentUser,
+          effectiveCloudProviderRef.current
+        );
         setCloudBackups(list);
         availableBackups = list;
         if (list.length > 0) {
@@ -910,7 +1188,6 @@ export default function App() {
       if (targetSnapshot && targetSnapshot.data) {
         const data = targetSnapshot.data;
 
-        // PURE FULL OVERWRITE - Exact 1:1 restoration locally and in realtime cloud state
         const restoredTasks = deduplicateTasks(Array.isArray(data.tasks) ? data.tasks : []);
         tasksRef.current = restoredTasks;
         setTasks(restoredTasks);
@@ -1017,27 +1294,31 @@ export default function App() {
         );
 
         if (realtimeSyncEnabledRef.current) {
-          await replaceCloudRealtimeStateWithSnapshot(currentUser, {
-            ...data,
-            tasks: restoredTasks,
-            boards: restoredBoards,
-            tags: restoredTags,
-            customTypes: restoredTypes,
-            customPriorities: restoredPriorities,
-            quadrantConfig: restoredQuadrantConfig,
-            theme: data.theme || theme,
-            acceptedCollisions: Array.isArray(data.acceptedCollisions)
-              ? data.acceptedCollisions
-              : acceptedCollisions,
-            bgTone: data.bgTone || bgTone,
-            planningPeriod: data.planningPeriod || planningPeriod,
-            notificationSchedule: restoredNotificationSchedule,
-            calendarSyncSettings: data.calendarSyncSettings || calendarSyncSettingsRef.current,
-            sharedBoards: Array.isArray(data.sharedBoards) ? data.sharedBoards : sharedBoardsRef.current,
-            sharedSubscriptions: Array.isArray(data.sharedSubscriptions)
-              ? data.sharedSubscriptions
-              : sharedSubscriptionsRef.current,
-          });
+          await replaceCloudRealtimeStateWithSnapshotUnified(
+            currentUser,
+            effectiveCloudProviderRef.current,
+            {
+              ...data,
+              tasks: restoredTasks,
+              boards: restoredBoards,
+              tags: restoredTags,
+              customTypes: restoredTypes,
+              customPriorities: restoredPriorities,
+              quadrantConfig: restoredQuadrantConfig,
+              theme: data.theme || theme,
+              acceptedCollisions: Array.isArray(data.acceptedCollisions)
+                ? data.acceptedCollisions
+                : acceptedCollisions,
+              bgTone: data.bgTone || bgTone,
+              planningPeriod: data.planningPeriod || planningPeriod,
+              notificationSchedule: restoredNotificationSchedule,
+              calendarSyncSettings: data.calendarSyncSettings || calendarSyncSettingsRef.current,
+              sharedBoards: Array.isArray(data.sharedBoards) ? data.sharedBoards : sharedBoardsRef.current,
+              sharedSubscriptions: Array.isArray(data.sharedSubscriptions)
+                ? data.sharedSubscriptions
+                : sharedSubscriptionsRef.current,
+            }
+          );
         }
 
         const nowFormatted = formatBackupDateDisplay(
@@ -1075,7 +1356,11 @@ export default function App() {
   const handleDeleteCloudBackup = async (backupId: string): Promise<boolean> => {
     if (!currentUser) return false;
     try {
-      const updated = await deleteCloudBackupSnapshot(currentUser, backupId);
+      const updated = await deleteBackupUnified(
+        currentUser,
+        effectiveCloudProviderRef.current,
+        backupId
+      );
       setCloudBackups(updated);
       setCloudSyncStatus((prev) => ({
         ...prev,
@@ -1177,7 +1462,8 @@ export default function App() {
         ...activeSettings,
         lastAutoSyncDate: todayKey,
       };
-      handleCalendarSyncSettingsChange(markedSettings);
+      // Local-only tracking of daily check so automatic checks never consume cloud writes
+      saveLocalCalendarSyncMeta(markedSettings);
     }
 
     try {
@@ -1197,12 +1483,11 @@ export default function App() {
       if (result.createdCount > 0 || result.updatedCount > 0 || result.removedCount > 0) {
         updateTasks(result.nextTasks);
         if (currentUserRef.current && realtimeSyncEnabledRef.current) {
-          result.removedTaskIds.forEach((id) => {
-            deleteSingleTaskFromCloud(currentUserRef.current!, id);
-          });
-          result.changedTasks.forEach((t) => {
-            syncSingleTaskToCloud(currentUserRef.current!, t);
-          });
+          syncTaskMutationsBatch(
+            currentUserRef.current,
+            result.changedTasks,
+            result.removedTaskIds
+          );
         }
       }
 
@@ -1231,7 +1516,7 @@ export default function App() {
           ),
         },
       };
-      handleCalendarSyncSettingsChange(updatedCfg);
+      saveLocalCalendarSyncMeta(updatedCfg);
 
       const hasChanges = result.createdCount > 0 || result.updatedCount > 0 || result.removedCount > 0;
       if (result.errors.length > 0) {
@@ -1462,6 +1747,14 @@ export default function App() {
           }
           await syncSharedBoardActiveTasksDiff(cfg.shareId, desired);
           lastSyncedSharedFingerprintRef.current[cfg.shareId] = fp;
+          try {
+            localStorage.setItem(
+              'kronotask_shared_fp_v1',
+              JSON.stringify(lastSyncedSharedFingerprintRef.current)
+            );
+          } catch {
+            // ignore storage errors
+          }
         } catch (err) {
           console.warn(`[SharedBoard] owner mirror error (${cfg.shareId}):`, err);
         }
@@ -1635,14 +1928,10 @@ export default function App() {
         ) {
           updateTasks(merged.nextTasks);
           if (currentUserRef.current && realtimeSyncEnabledRef.current) {
-            merged.removedTaskIds.forEach((id) =>
-              deleteSingleTaskFromCloud(currentUserRef.current!, id)
-            );
-            merged.createdTasks.forEach((t) =>
-              syncSingleTaskToCloud(currentUserRef.current!, t)
-            );
-            merged.updatedTasks.forEach((t) =>
-              syncSingleTaskToCloud(currentUserRef.current!, t)
+            syncTaskMutationsBatch(
+              currentUserRef.current,
+              [...merged.createdTasks, ...merged.updatedTasks],
+              merged.removedTaskIds
             );
           }
         }
@@ -1841,11 +2130,11 @@ export default function App() {
       ) {
         updateTasks(merged.nextTasks);
         if (currentUserRef.current && realtimeSyncEnabledRef.current) {
-          merged.removedTaskIds.forEach((id) =>
-            deleteSingleTaskFromCloud(currentUserRef.current!, id)
+          syncTaskMutationsBatch(
+            currentUserRef.current,
+            [...merged.createdTasks, ...merged.updatedTasks],
+            merged.removedTaskIds
           );
-          merged.createdTasks.forEach((t) => syncSingleTaskToCloud(currentUserRef.current!, t));
-          merged.updatedTasks.forEach((t) => syncSingleTaskToCloud(currentUserRef.current!, t));
         }
       }
 
@@ -1927,7 +2216,7 @@ export default function App() {
       if (upsert.createdCount > 0 || upsert.updatedCount > 0) {
         updateTasks(upsert.nextTasks);
         if (currentUserRef.current && realtimeSyncEnabledRef.current) {
-          upsert.changedTasks.forEach((t) => syncSingleTaskToCloud(currentUserRef.current!, t));
+          syncTaskMutationsBatch(currentUserRef.current, upsert.changedTasks, []);
         }
       }
 
@@ -1952,11 +2241,10 @@ export default function App() {
     if (result.createdCount > 0 || result.updatedCount > 0 || result.removedCount > 0) {
       updateTasks(result.nextTasks);
       if (currentUserRef.current && realtimeSyncEnabledRef.current) {
-        result.removedTaskIds.forEach((id) =>
-          deleteSingleTaskFromCloud(currentUserRef.current!, id)
-        );
-        result.changedTasks.forEach((t) =>
-          syncSingleTaskToCloud(currentUserRef.current!, t)
+        syncTaskMutationsBatch(
+          currentUserRef.current,
+          result.changedTasks,
+          result.removedTaskIds
         );
       }
     }
@@ -2041,16 +2329,15 @@ export default function App() {
     ) {
       updateTasks(upsert.nextTasks);
       if (currentUserRef.current && realtimeSyncEnabledRef.current) {
-        if (upsert.removedTaskIds && upsert.removedTaskIds.length > 0) {
-          upsert.removedTaskIds.forEach((id) =>
-            deleteSingleTaskFromCloud(currentUserRef.current!, id).catch(console.warn)
-          );
-        }
-        upsert.changedTasks.forEach((t) => syncSingleTaskToCloud(currentUserRef.current!, t));
+        syncTaskMutationsBatch(
+          currentUserRef.current,
+          upsert.changedTasks,
+          upsert.removedTaskIds || []
+        );
       }
     }
     const summaryText = `${upsert.createdCount} creadas · ${upsert.updatedCount} actualizadas`;
-    handleCalendarSyncSettingsChange({
+    saveLocalCalendarSyncMeta({
       ...calendarSyncSettingsRef.current,
       lastManualSyncAt: new Date().toISOString(),
       lastSyncSummary: summaryText,
@@ -2295,9 +2582,7 @@ export default function App() {
       setTasks(cleanTasks);
       saveTasks(cleanTasks);
       if (currentUserRef.current && realtimeSyncEnabledRef.current) {
-        removedTaskIds.forEach((id) => {
-          deleteSingleTaskFromCloud(currentUserRef.current!, id).catch(console.warn);
-        });
+        syncTaskMutationsBatch(currentUserRef.current, [], removedTaskIds);
       }
     }
   }, []);
@@ -2341,9 +2626,7 @@ export default function App() {
   const deduplicateTasks = (taskList: TaskItem[]): TaskItem[] => {
     const { cleanTasks, removedTaskIds } = deduplicateTaskList(taskList);
     if (removedTaskIds.length > 0 && currentUserRef.current && realtimeSyncEnabledRef.current) {
-      removedTaskIds.forEach((id) => {
-        deleteSingleTaskFromCloud(currentUserRef.current!, id).catch(console.warn);
-      });
+      syncTaskMutationsBatch(currentUserRef.current, [], removedTaskIds);
     }
     return cleanTasks;
   };
@@ -2391,6 +2674,7 @@ export default function App() {
 
   const handleLogout = async () => {
     if (isKingsHubDelegated) return;
+    clearSupabaseSession();
     setCurrentUser(null);
     try {
       await logout();
@@ -2543,8 +2827,7 @@ export default function App() {
       ]);
       updateTasks(updatedTasks);
       if (currentUser && realtimeSyncEnabled) {
-        updatedExistingTasks.forEach((t) => syncSingleTaskToCloud(currentUser, t));
-        newlyCreatedTasks.forEach((t) => syncSingleTaskToCloud(currentUser, t));
+        syncTaskMutationsBatch(currentUser, [...updatedExistingTasks, ...newlyCreatedTasks], []);
       }
       return;
     }
@@ -2576,8 +2859,7 @@ export default function App() {
       ]);
       updateTasks(updatedTasks);
       if (currentUser && realtimeSyncEnabled) {
-        updatedRemainingTasks.forEach((t) => syncSingleTaskToCloud(currentUser, t));
-        removedTaskIds.forEach((id) => deleteSingleTaskFromCloud(currentUser, id));
+        syncTaskMutationsBatch(currentUser, updatedRemainingTasks, removedTaskIds);
       }
       return;
     }
@@ -2633,8 +2915,7 @@ export default function App() {
     ]);
 
     if (currentUser && realtimeSyncEnabled) {
-      updatedExistingTasks.forEach((t) => syncSingleTaskToCloud(currentUser, t));
-      newlyCreatedTasks.forEach((t) => syncSingleTaskToCloud(currentUser, t));
+      syncTaskMutationsBatch(currentUser, [...updatedExistingTasks, ...newlyCreatedTasks], []);
     }
   };
 
@@ -2667,8 +2948,7 @@ export default function App() {
     ]);
 
     if (currentUser && realtimeSyncEnabled) {
-      updatedRemainingTasks.forEach((t) => syncSingleTaskToCloud(currentUser, t));
-      removedTaskIds.forEach((id) => deleteSingleTaskFromCloud(currentUser, id));
+      syncTaskMutationsBatch(currentUser, updatedRemainingTasks, removedTaskIds);
     }
   };
 
@@ -2697,8 +2977,7 @@ export default function App() {
     ]);
 
     if (currentUser && realtimeSyncEnabled) {
-      syncSingleTaskToCloud(currentUser, consolidatedTask);
-      removedTaskIds.forEach((id) => deleteSingleTaskFromCloud(currentUser, id));
+      syncTaskMutationsBatch(currentUser, [consolidatedTask], removedTaskIds);
     }
   };
 
@@ -2752,8 +3031,7 @@ export default function App() {
       updateTasks([finalConsolidated, ...otherTasks]);
 
       if (currentUser && realtimeSyncEnabled) {
-        syncSingleTaskToCloud(currentUser, finalConsolidated);
-        removedTaskIds.forEach((id) => deleteSingleTaskFromCloud(currentUser, id));
+        syncTaskMutationsBatch(currentUser, [finalConsolidated], removedTaskIds);
       }
       return;
     }
@@ -2789,9 +3067,11 @@ export default function App() {
           updateTasks(updated);
 
           if (currentUser && realtimeSyncEnabled) {
-            detachedCompletedTasks.forEach((c) => syncSingleTaskToCloud(currentUser, c));
-            regeneratedTasks.forEach((gen) => syncSingleTaskToCloud(currentUser, gen));
-            removedTaskIds.forEach((remId) => deleteSingleTaskFromCloud(currentUser, remId));
+            syncTaskMutationsBatch(
+              currentUser,
+              [...detachedCompletedTasks, ...regeneratedTasks],
+              removedTaskIds
+            );
           }
           return;
         }
@@ -2886,9 +3166,11 @@ export default function App() {
           const updated = [...completedFromSeries, ...pendingGenerated, ...otherTasks];
           updateTasks(updated);
           if (currentUser && realtimeSyncEnabled) {
-            completedFromSeries.forEach((c) => syncSingleTaskToCloud(currentUser, c));
-            pendingGenerated.forEach((gen) => syncSingleTaskToCloud(currentUser, gen));
-            removedFromSeries.forEach((rem) => deleteSingleTaskFromCloud(currentUser, rem.id));
+            syncTaskMutationsBatch(
+              currentUser,
+              [...completedFromSeries, ...pendingGenerated],
+              removedFromSeries.map((rem) => rem.id)
+            );
           }
           return;
         } else {
@@ -2896,7 +3178,7 @@ export default function App() {
           const updated = [...generatedSeries, ...tasks];
           updateTasks(updated);
           if (currentUser && realtimeSyncEnabled) {
-            generatedSeries.forEach((gen) => syncSingleTaskToCloud(currentUser, gen));
+            syncTaskMutationsBatch(currentUser, generatedSeries, []);
           }
           return;
         }
@@ -2994,7 +3276,11 @@ export default function App() {
           const updated = tasksRef.current.filter((t) => t.recurrenceSeriesId !== seriesId);
           updateTasks(updated);
           if (currentUser && realtimeSyncEnabled) {
-            seriesTasks.forEach((st) => deleteSingleTaskFromCloud(currentUser, st.id));
+            syncTaskMutationsBatch(
+              currentUser,
+              [],
+              seriesTasks.map((st) => st.id)
+            );
           }
           setConfirmModal((prev) => ({ ...prev, isOpen: false }));
         },
@@ -3094,7 +3380,11 @@ export default function App() {
           const remainingTasks = tasks.filter((t) => t.boardId !== boardId);
           updateTasks(remainingTasks);
           if (currentUser && realtimeSyncEnabled) {
-            removedTasks.forEach((rt) => deleteSingleTaskFromCloud(currentUser, rt.id));
+            syncTaskMutationsBatch(
+              currentUser,
+              [],
+              removedTasks.map((rt) => rt.id)
+            );
           }
         }
         if (currentUser && realtimeSyncEnabled) {
@@ -3172,22 +3462,26 @@ export default function App() {
       setCurrentBoardId(restoredBoards[0]?.id || 'master');
 
       if (currentUser && realtimeSyncEnabled) {
-        replaceCloudRealtimeStateWithSnapshot(currentUser, {
-          tasks: restoredTasks,
-          boards: restoredBoards,
-          tags: restoredTags,
-          customTypes: restoredTypes,
-          customPriorities: restoredPriorities,
-          quadrantConfig: action.extraConfig?.quadrantConfig || quadrantConfigRef.current,
-          theme: action.extraConfig?.theme || theme,
-          bgTone: action.extraConfig?.bgTone || bgTone,
-          acceptedCollisions: action.extraConfig?.acceptedCollisions || acceptedCollisions,
-          planningPeriod: action.extraConfig?.planningPeriod || planningPeriod,
-          notificationSchedule:
-            action.extraConfig?.notificationSchedule || notificationScheduleRef.current,
-          calendarSyncSettings:
-            action.extraConfig?.calendarSyncSettings || calendarSyncSettingsRef.current,
-        });
+        replaceCloudRealtimeStateWithSnapshotUnified(
+          currentUser,
+          effectiveCloudProviderRef.current,
+          {
+            tasks: restoredTasks,
+            boards: restoredBoards,
+            tags: restoredTags,
+            customTypes: restoredTypes,
+            customPriorities: restoredPriorities,
+            quadrantConfig: action.extraConfig?.quadrantConfig || quadrantConfigRef.current,
+            theme: action.extraConfig?.theme || theme,
+            bgTone: action.extraConfig?.bgTone || bgTone,
+            acceptedCollisions: action.extraConfig?.acceptedCollisions || acceptedCollisions,
+            planningPeriod: action.extraConfig?.planningPeriod || planningPeriod,
+            notificationSchedule:
+              action.extraConfig?.notificationSchedule || notificationScheduleRef.current,
+            calendarSyncSettings:
+              action.extraConfig?.calendarSyncSettings || calendarSyncSettingsRef.current,
+          }
+        );
       }
 
       setConfirmModal({
@@ -3262,7 +3556,7 @@ export default function App() {
           customTypes: nextTypes,
           customPriorities: nextPriorities,
         });
-        newTasks.forEach((nt) => syncSingleTaskToCloud(currentUser, nt));
+        syncTaskMutationsBatch(currentUser, newTasks, []);
       }
 
       setConfirmModal({
@@ -3339,7 +3633,7 @@ export default function App() {
           customTypes: nextTypes,
           customPriorities: nextPriorities,
         });
-        newTasks.forEach((nt) => syncSingleTaskToCloud(currentUser, nt));
+        syncTaskMutationsBatch(currentUser, newTasks, []);
       }
 
       setConfirmModal({
@@ -3381,8 +3675,11 @@ export default function App() {
       setCurrentBoardId(targetId);
 
       if (currentUser && realtimeSyncEnabled) {
-        removedTasks.forEach((rt) => deleteSingleTaskFromCloud(currentUser, rt.id));
-        imported.forEach((it) => syncSingleTaskToCloud(currentUser, it));
+        syncTaskMutationsBatch(
+          currentUser,
+          imported,
+          removedTasks.map((rt) => rt.id)
+        );
       }
 
       setConfirmModal({
@@ -3414,7 +3711,7 @@ export default function App() {
       setCurrentBoardId(targetId);
 
       if (currentUser && realtimeSyncEnabled) {
-        mergedTasks.forEach((mt) => syncSingleTaskToCloud(currentUser, mt));
+        syncTaskMutationsBatch(currentUser, mergedTasks, []);
       }
 
       setConfirmModal({
@@ -3454,7 +3751,7 @@ export default function App() {
 
       if (currentUser && realtimeSyncEnabled) {
         syncSettingsToCloud(currentUser, { boards: updatedBoards });
-        importedTasks.forEach((it) => syncSingleTaskToCloud(currentUser, it));
+        syncTaskMutationsBatch(currentUser, importedTasks, []);
       }
 
       setConfirmModal({
@@ -3731,6 +4028,34 @@ export default function App() {
 
       {/* Main Single-Scroll Container */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-3 flex flex-col gap-3">
+        {/* Graceful Firestore Quota Exceeded Banner (offline/local editing preserved) */}
+        {firestoreQuotaExceeded && (
+          <div className="bg-amber-50/95 border border-amber-300/90 rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs shadow-2xs">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="p-1.5 bg-amber-600 text-white rounded-lg shrink-0 shadow-2xs">
+                <ShieldAlert className="w-4 h-4" />
+              </span>
+              <div className="min-w-0 text-amber-950">
+                <span className="font-bold">Cuota diaria gratuita de Firebase alcanzada. </span>
+                <span className="text-amber-800">
+                  Tus cambios se siguen guardando localmente y se sincronizarán al restablecerse la cuota (medianoche hora del Pacífico).
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                clearFirestoreQuotaPause();
+                setFirestoreQuotaExceeded(false);
+              }}
+              className="p-1 text-amber-700 hover:text-amber-950 rounded-lg cursor-pointer shrink-0"
+              title="Ocultar aviso"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {/* Active Planning Period Pill / Banner */}
         {planningPeriod.enabled && planningPeriod.startDate && (
           <div className="bg-sky-50/90 border border-sky-200/90 rounded-2xl px-3.5 py-2 flex items-center justify-between gap-3 text-xs shadow-2xs">
@@ -4429,9 +4754,17 @@ export default function App() {
         onRestoreCloudBackup={handleRestoreCloudBackup}
         cloudBackups={cloudBackups}
         isLoadingBackups={isLoadingBackups}
-        onRefreshCloudBackups={loadBackupsList}
+        onRefreshCloudBackups={() => loadBackupsList(true)}
         onDeleteCloudBackup={handleDeleteCloudBackup}
         cloudSyncStatus={cloudSyncStatus}
+        cloudProviderMode={effectiveCloudProvider}
+        supabaseConfigured={supabaseConfiguredState}
+        isDrpOwner={isOwnerAccount}
+        isMigratingToSupabase={isMigratingToSupabase}
+        isBackingUpDrp={isBackingUpDrp}
+        onSwitchCloudProvider={handleSwitchCloudMode}
+        onMigrateFirebaseToSupabase={handleMigrateToSupabase}
+        onBackupDrpToFirebase={handleBackupDrpToFirebase}
         bgTone={bgTone}
         onBgToneChange={handleBgToneChange}
         planningPeriod={planningPeriod}

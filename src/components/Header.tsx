@@ -344,7 +344,7 @@ export const Header: React.FC<HeaderProps> = ({
                         disabled={cloudSyncStatus?.loading}
                         onClick={() => onUploadCloudBackup && onUploadCloudBackup()}
                         className="py-1.5 px-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 shadow-2xs cursor-pointer transition-all active:scale-95"
-                        title="Subir copia completa local a Google Cloud"
+                        title="Subir copia completa local a la nube"
                       >
                         <CloudUpload className="w-3.5 h-3.5" />
                         <span>Subir Nube</span>
