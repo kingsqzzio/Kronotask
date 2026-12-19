@@ -543,6 +543,13 @@ export async function ensureSupabaseSession(
 
       // 2. Backend token bridge fallback (Render / Kings Hub)
       const idToken = await getServerAuthToken();
+      if (Capacitor.isNativePlatform() && !idToken) {
+        const reason =
+          'No se encontró token de Google activo en Android. Cierra sesión y vuelve a iniciar sesión con Google.';
+        reportSupabaseError(reason);
+        return { ok: false, userKey, reason };
+      }
+
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         Accept: 'application/json',

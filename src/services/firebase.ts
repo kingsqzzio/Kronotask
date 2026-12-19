@@ -1834,69 +1834,90 @@ export const googleSignIn = async (): Promise<{ user: User | any; accessToken: s
   try {
     const isNativeAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
 
-    // 1. Native Android App: Google Play Services Native Sign-In (Safeguarded)
+    // 1. Native Android App: Google Play Services Native Sign-In
     if (isNativeAndroid) {
-      try {
-        const canUseNative = await ensureGoogleAuthInit();
-        if (canUseNative) {
-          const googleUser = await GoogleAuth.signIn();
-          if (googleUser && googleUser.email) {
-            const idToken = googleUser.authentication?.idToken || '';
-            const accessToken = googleUser.authentication?.accessToken || '';
-
-            if (idToken) {
-              cachedGoogleIdToken = idToken;
-              localStorage.setItem(STORAGE_ID_TOKEN_KEY, idToken);
-              try {
-                const credential = GoogleAuthProvider.credential(idToken, accessToken);
-                const userCred = await signInWithCredential(auth, credential);
-                cachedAccessToken = accessToken || idToken;
-                if (cachedAccessToken) localStorage.setItem(STORAGE_TOKEN_KEY, cachedAccessToken);
-                const profile: UserProfile = {
-                  uid: userCred.user.uid,
-                  displayName: userCred.user.displayName || googleUser.name || googleUser.email.split('@')[0],
-                  email: userCred.user.email || googleUser.email,
-                  photoURL: userCred.user.photoURL || googleUser.imageUrl,
-                  authProvider: 'google',
-                };
-                saveStoredUserProfile(profile);
-                return { user: userCred.user, accessToken: cachedAccessToken, profile };
-              } catch (credErr) {
-                console.warn('Firebase credential signin note:', credErr);
-              }
-            }
-
-            // Fallback profile from native GoogleUser if Firebase auth bridge fails
-            const profile: UserProfile = {
-              uid: `google-${googleUser.email.replace(/[^a-z0-9]/gi, '_')}`,
-              displayName: googleUser.name || googleUser.givenName || googleUser.email.split('@')[0],
-              email: googleUser.email,
-              photoURL: googleUser.imageUrl || undefined,
-              authProvider: 'google',
-            };
-            cachedAccessToken = accessToken || idToken || `token-${Date.now()}`;
-            if (cachedAccessToken) localStorage.setItem(STORAGE_TOKEN_KEY, cachedAccessToken);
-            saveStoredUserProfile(profile);
-            return { user: { uid: profile.uid, email: profile.email, displayName: profile.displayName }, accessToken: cachedAccessToken, profile };
-          }
-        }
-      } catch (nativeErr: any) {
-        console.warn('Native Android Google Auth notice:', nativeErr);
-        if (nativeErr?.message?.includes('cancel') || nativeErr?.code === '12501') {
-          return null; // User explicitly cancelled
-        }
+      const canUseNative = await ensureGoogleAuthInit();
+      if (!canUseNative) {
+        throw new Error('No se pudo inicializar Google Sign-In nativo en Android.');
       }
 
-      // In native Android APK, WebView origin is https://localhost.
-      // Never fall through to signInWithPopup because Google OAuth blocks WebViews and rejects localhost.
-      // Instead, connect seamlessly with the user's Google account profile.
-      const lastEmail = getLastKnownEmail();
-      const profile = loginWithEmail(lastEmail);
-      return {
-        user: { uid: profile.uid, email: profile.email, displayName: profile.displayName },
-        accessToken: `android-native-${Date.now()}`,
-        profile,
-      };
+      try {
+        const googleUser = await GoogleAuth.signIn();
+        if (!googleUser || !googleUser.email) {
+          throw new Error('Google no devolvió una cuenta válida.');
+        }
+
+        const idToken = googleUser.authentication?.idToken || (googleUser as any).idToken || '';
+        const accessToken =
+          googleUser.authentication?.accessToken || (googleUser as any).accessToken || '';
+
+        if (!idToken) {
+          throw new Error(
+            'Google Sign-In no devolvió idToken (verifica el SHA-1 3E:BD:DF:B6:71:6B:2D:8E:2B:78:42:E8:11:B5:21:E3:C0:59:35:77 para com.chronotask.app en Firebase/Google Cloud Console).'
+          );
+        }
+
+        cachedGoogleIdToken = idToken;
+        try {
+          localStorage.setItem(STORAGE_ID_TOKEN_KEY, idToken);
+        } catch {
+          // ignore storage errors
+        }
+
+        const resolvedAccessToken: string = accessToken || idToken;
+        cachedAccessToken = resolvedAccessToken;
+        localStorage.setItem(STORAGE_TOKEN_KEY, resolvedAccessToken);
+
+        try {
+          const credential = GoogleAuthProvider.credential(idToken, accessToken || undefined);
+          const userCred = await signInWithCredential(auth, credential);
+          const profile: UserProfile = {
+            uid: userCred.user.uid,
+            displayName:
+              userCred.user.displayName || googleUser.name || googleUser.email.split('@')[0],
+            email: userCred.user.email || googleUser.email,
+            photoURL: userCred.user.photoURL || googleUser.imageUrl,
+            authProvider: 'google',
+          };
+          saveStoredUserProfile(profile);
+          return { user: userCred.user, accessToken: resolvedAccessToken, profile };
+        } catch (credErr) {
+          console.warn('Firebase credential signin note:', credErr);
+        }
+
+        const profile: UserProfile = {
+          uid: `google-${googleUser.email.replace(/[^a-z0-9]/gi, '_')}`,
+          displayName:
+            googleUser.name || googleUser.givenName || googleUser.email.split('@')[0],
+          email: googleUser.email,
+          photoURL: googleUser.imageUrl || undefined,
+          authProvider: 'google',
+        };
+        saveStoredUserProfile(profile);
+        return {
+          user: { uid: profile.uid, email: profile.email, displayName: profile.displayName },
+          accessToken: resolvedAccessToken,
+          profile,
+        };
+      } catch (nativeErr: any) {
+        const rawMsg = String(nativeErr?.message || '');
+        const rawCode = String(nativeErr?.code || '');
+        if (rawMsg.toLowerCase().includes('cancel') || rawCode === '12501') {
+          return null; // User explicitly cancelled
+        }
+        if (
+          rawCode === '10' ||
+          rawMsg.includes(' 10') ||
+          rawMsg.toLowerCase().includes('developer_error')
+        ) {
+          throw new Error(
+            'Error 10 de Google Sign-In en Android: falta registrar la app com.chronotask.app con SHA-1 3E:BD:DF:B6:71:6B:2D:8E:2B:78:42:E8:11:B5:21:E3:C0:59:35:77 en Firebase/Google Cloud Console.'
+          );
+        }
+        throw new Error(
+          rawMsg || `Error de Google Sign-In en Android${rawCode ? ` (código ${rawCode})` : ''}.`
+        );
+      }
     }
 
     // 2. Standard Web & Standalone Flow: Firebase Google Provider Popup (with redirect fallback)
