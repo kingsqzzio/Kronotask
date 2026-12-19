@@ -265,6 +265,14 @@ export function subscribeToCloudTasksUnified(
   );
 }
 
+export async function refreshCloudTasksSnapshotUnified(
+  user: UserProfile,
+  mode: CloudProviderMode
+): Promise<TaskItem[] | null> {
+  if (mode !== 'supabase') return null;
+  return fetchAllSupabaseTasks(user);
+}
+
 export function subscribeToCloudSettingsUnified(
   user: UserProfile,
   mode: CloudProviderMode,

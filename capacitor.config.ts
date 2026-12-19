@@ -14,6 +14,7 @@ const config: CapacitorConfig = {
       '*.googleusercontent.com',
       '*.supabase.co',
       '*.supabase.in',
+      '*.onrender.com',
       'kings.qzz.io',
       '*.kings.qzz.io',
     ],

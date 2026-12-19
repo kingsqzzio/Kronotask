@@ -104,6 +104,7 @@ import {
   isDrpOwnerAccount,
   isSupabaseConfigured,
   migrateAllFirebaseDataToSupabase,
+  refreshCloudTasksSnapshotUnified,
   replaceCloudRealtimeStateWithSnapshotUnified,
   resolveEffectiveCloudProvider,
   revokeAndDeleteSharedBoardUnified,
@@ -950,15 +951,41 @@ export default function App() {
       }
     })();
 
-    // 3. Multi-platform pause/resume listeners with 2-minute Android background grace period
+    // 3. Multi-platform pause/resume listeners with 2-minute Android background grace period + wakeup snapshot refresh
     const isNativeAndroid = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
     let androidPauseTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastWakeupRefreshAt = 0;
 
     const clearAndroidPauseTimer = () => {
       if (androidPauseTimer) {
         clearTimeout(androidPauseTimer);
         androidPauseTimer = null;
       }
+    };
+
+    const refreshOnWakeup = () => {
+      if (cancelled || !realtimeSyncEnabledRef.current) return;
+      const syncUser = currentUserRef.current || activeUser;
+      const activeMode = effectiveCloudProviderRef.current;
+      if (!syncUser || activeMode !== 'supabase') return;
+      const now = Date.now();
+      if (now - lastWakeupRefreshAt < 8000) return;
+      lastWakeupRefreshAt = now;
+      void refreshCloudTasksSnapshotUnified(syncUser, activeMode)
+        .then((latest) => {
+          if (cancelled || !latest || latest.length === 0) return;
+          const clean = deduplicateTasks(latest);
+          const prevSig = JSON.stringify(tasksRef.current);
+          const nextSig = JSON.stringify(clean);
+          if (prevSig !== nextSig) {
+            tasksRef.current = clean;
+            saveTasks(clean);
+            setTasks(clean);
+          }
+        })
+        .catch(() => {
+          // ignore transient wakeup refresh error
+        });
     };
 
     const handleVisibilityChange = () => {
@@ -973,6 +1000,9 @@ export default function App() {
       } else {
         clearAndroidPauseTimer();
         startListening();
+        if (!document.hidden) {
+          refreshOnWakeup();
+        }
       }
     };
 
@@ -980,8 +1010,15 @@ export default function App() {
       clearAndroidPauseTimer();
       if (!cancelled) {
         startListening();
+        refreshOnWakeup();
       }
     };
+
+    const periodicRefreshInterval = setInterval(() => {
+      if (!document.hidden) {
+        refreshOnWakeup();
+      }
+    }, 60 * 1000);
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('focus', handleWakeup);
@@ -992,6 +1029,7 @@ export default function App() {
       cancelled = true;
       clearAndroidPauseTimer();
       clearTimeout(hydrationFallbackTimer);
+      clearInterval(periodicRefreshInterval);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('focus', handleWakeup);
       window.removeEventListener('pageshow', handleWakeup);

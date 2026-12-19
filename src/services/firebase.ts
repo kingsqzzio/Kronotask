@@ -2065,6 +2065,69 @@ export const getGoogleIdToken = async (): Promise<string | null> => {
   return null;
 };
 
+function isGoogleOAuthIdToken(jwtToken?: string | null): boolean {
+  if (!jwtToken || typeof jwtToken !== 'string') return false;
+  const parts = jwtToken.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const json = decodeURIComponent(
+      atob(base64)
+        .split('')
+        .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
+        .join('')
+    );
+    const payload = JSON.parse(json) as { iss?: string; exp?: number };
+    const iss = String(payload.iss || '').toLowerCase();
+    const isGoogleIssuer = iss === 'https://accounts.google.com' || iss === 'accounts.google.com';
+    const notExpired = !payload.exp || payload.exp * 1000 > Date.now() + 30_000;
+    return isGoogleIssuer && notExpired;
+  } catch {
+    return false;
+  }
+}
+
+export const getPureGoogleIdToken = async (): Promise<string | null> => {
+  if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
+    const storedProfile = getStoredUserProfile();
+    if (storedProfile || auth.currentUser || cachedGoogleIdToken) {
+      try {
+        const initialized = await ensureGoogleAuthInit();
+        if (initialized && GoogleAuth && typeof GoogleAuth.refresh === 'function') {
+          const refreshed = await GoogleAuth.refresh();
+          if (refreshed?.idToken && isGoogleOAuthIdToken(refreshed.idToken)) {
+            cachedGoogleIdToken = refreshed.idToken;
+            try {
+              localStorage.setItem(STORAGE_ID_TOKEN_KEY, refreshed.idToken);
+            } catch {
+              // ignore storage errors
+            }
+            return refreshed.idToken;
+          }
+        }
+      } catch {
+        // ignore refresh errors
+      }
+    }
+  }
+
+  if (isGoogleOAuthIdToken(cachedGoogleIdToken)) {
+    return cachedGoogleIdToken;
+  }
+
+  try {
+    const stored = localStorage.getItem(STORAGE_ID_TOKEN_KEY);
+    if (isGoogleOAuthIdToken(stored)) {
+      cachedGoogleIdToken = stored;
+      return stored;
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  return null;
+};
+
 export const logout = async () => {
   // 1. Immediately wipe local storage and cached tokens synchronously
   try {

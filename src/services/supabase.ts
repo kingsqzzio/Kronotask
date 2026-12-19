@@ -18,7 +18,7 @@ import {
   TaskItem,
 } from '../types';
 import { getPublicAppBaseUrl } from './sharedBoards';
-import { getCanonicalUserKey, getServerAuthToken } from './firebase';
+import { getCanonicalUserKey, getPureGoogleIdToken, getServerAuthToken } from './firebase';
 
 const BUILD_SUPABASE_URL = String((import.meta as any).env?.VITE_SUPABASE_URL || '').trim();
 const BUILD_SUPABASE_ANON_KEY = String((import.meta as any).env?.VITE_SUPABASE_ANON_KEY || '').trim();
@@ -74,6 +74,7 @@ let anonClientInstance: SupabaseClient | null = null;
 let sessionPromise: Promise<{ ok: boolean; userKey: string; reason?: string }> | null = null;
 let configBootstrapPromise: Promise<boolean> | null = null;
 let lastSupabaseError: string | null = null;
+let directGoogleIdTokenDisabled = false;
 
 type SupabaseErrorListener = (info: { message: string }) => void;
 const supabaseErrorListeners = new Set<SupabaseErrorListener>();
@@ -263,9 +264,45 @@ export function clearSupabaseSession(): void {
   lastSupabaseError = null;
 }
 
+const STORAGE_API_BASE_URL = 'kronotask_api_base_url_v1';
+
+function getNativeApiBaseCandidates(): string[] {
+  const candidates: string[] = [];
+  const pushUnique = (raw?: string | null) => {
+    const clean = String(raw || '').trim().replace(/\/+$/, '');
+    if (clean && clean.startsWith('http') && !candidates.includes(clean)) {
+      candidates.push(clean);
+    }
+  };
+
+  try {
+    const cached = localStorage.getItem(STORAGE_API_BASE_URL);
+    if (cached && !cached.includes('kings.qzz.io')) {
+      pushUnique(cached);
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  const explicitApiBase = String((import.meta as any).env?.VITE_API_BASE_URL || '').trim();
+  pushUnique(explicitApiBase);
+
+  const publicAppUrl = getPublicAppBaseUrl();
+  if (publicAppUrl && !publicAppUrl.includes('kings.qzz.io')) {
+    pushUnique(publicAppUrl);
+  }
+
+  pushUnique('https://chronotask.onrender.com');
+  pushUnique('https://chronotask-1921.onrender.com');
+  pushUnique(publicAppUrl);
+
+  return candidates;
+}
+
 function resolveApiEndpoint(subpath: string): string {
   if (Capacitor.isNativePlatform()) {
-    return `${getPublicAppBaseUrl()}${subpath}`;
+    const candidates = getNativeApiBaseCandidates();
+    return `${candidates[0] || getPublicAppBaseUrl()}${subpath}`;
   }
   const base = (import.meta as any).env?.BASE_URL || '/chronotask/';
   const cleanPrefix = base.endsWith('/') ? base.slice(0, -1) : base;
@@ -273,6 +310,67 @@ function resolveApiEndpoint(subpath: string): string {
     return subpath;
   }
   return `${cleanPrefix}${subpath}`;
+}
+
+async function fetchApiJsonWithNativeFallback<T extends Record<string, any>>(
+  subpath: string,
+  init: RequestInit,
+  isReadyResult: (res: Response, body: T) => boolean
+): Promise<{ res: Response; body: T } | null> {
+  if (!Capacitor.isNativePlatform()) {
+    const res = await fetch(resolveApiEndpoint(subpath), {
+      ...init,
+      credentials: 'include',
+      cache: 'no-store',
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return null;
+    }
+    const body = (await res.json().catch(() => ({}))) as T;
+    return { res, body };
+  }
+
+  const candidates = getNativeApiBaseCandidates();
+  let lastValidResponse: { res: Response; body: T } | null = null;
+
+  for (const base of candidates) {
+    try {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 9000) : null;
+      const res = await fetch(`${base}${subpath}`, {
+        ...init,
+        credentials: 'omit',
+        cache: 'no-store',
+        signal: controller?.signal,
+      }).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        // Redirected to Kings Hub HTML login or non-API page -> skip candidate
+        continue;
+      }
+
+      const body = (await res.json().catch(() => ({}))) as T;
+      lastValidResponse = { res, body };
+      if (isReadyResult(res, body)) {
+        try {
+          if (!base.includes('kings.qzz.io')) {
+            localStorage.setItem(STORAGE_API_BASE_URL, base);
+          }
+        } catch {
+          // ignore storage errors
+        }
+        return { res, body };
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  return lastValidResponse;
 }
 
 export async function bootstrapSupabaseConfig(): Promise<boolean> {
@@ -285,17 +383,20 @@ export async function bootstrapSupabaseConfig(): Promise<boolean> {
 
   configBootstrapPromise = (async () => {
     try {
-      const res = await fetch(resolveApiEndpoint('/api/auth/supabase-config'), {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        cache: 'no-store',
-      });
-      if (!res.ok) return isSupabaseConfigured();
-      const body = (await res.json().catch(() => ({}))) as {
+      const result = await fetchApiJsonWithNativeFallback<{
         configured?: boolean;
         url?: string;
         anonKey?: string;
-      };
+      }>(
+        '/api/auth/supabase-config',
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        },
+        (res, body) => res.ok && Boolean(body.configured && body.url && body.anonKey)
+      );
+      if (!result || !result.res.ok) return isSupabaseConfigured();
+      const { body } = result;
       if (body.configured && body.url && body.anonKey) {
         return applyRuntimeSupabaseConfig(body.url, body.anonKey);
       }
@@ -339,22 +440,54 @@ export async function ensureSupabaseSession(
 
   sessionPromise = (async () => {
     try {
+      // 1. Direct Supabase Auth (zero Render dependency) when Google OAuth ID Token is available
+      if (!directGoogleIdTokenDisabled) {
+        try {
+          const pureGoogleIdToken = await getPureGoogleIdToken();
+          if (pureGoogleIdToken) {
+            const { data, error } = await getAnonClient().auth.signInWithIdToken({
+              provider: 'google',
+              token: pureGoogleIdToken,
+            });
+            if (!error && data?.session?.access_token) {
+              const expiresAtMs = data.session.expires_at
+                ? data.session.expires_at * 1000
+                : Date.now() + Math.max(600, Number(data.session.expires_in || 3600)) * 1000;
+              cachedJwt = {
+                userKey,
+                token: data.session.access_token,
+                expiresAtMs,
+              };
+              lastSupabaseError = null;
+              getAuthedClient();
+              return { ok: true, userKey };
+            }
+            const errMsg = String(error?.message || '').toLowerCase();
+            if (
+              errMsg.includes('provider') ||
+              errMsg.includes('not enabled') ||
+              errMsg.includes('unacceptable') ||
+              errMsg.includes('nonce')
+            ) {
+              directGoogleIdTokenDisabled = true;
+            }
+          }
+        } catch {
+          // Fall through seamlessly to backend bridge
+        }
+      }
+
+      // 2. Backend token bridge fallback (Render / Kings Hub)
       const idToken = await getServerAuthToken();
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
+        Accept: 'application/json',
       };
       if (idToken) {
         headers.Authorization = `Bearer ${idToken}`;
       }
 
-      const res = await fetch(resolveApiEndpoint('/api/auth/supabase-token'), {
-        method: 'POST',
-        headers,
-        credentials: 'include',
-        body: JSON.stringify({ userKey }),
-      });
-
-      const body = (await res.json().catch(() => ({}))) as {
+      const result = await fetchApiJsonWithNativeFallback<{
         ok?: boolean;
         token?: string;
         userKey?: string;
@@ -363,8 +496,23 @@ export async function ensureSupabaseSession(
         configured?: boolean;
         supabaseUrl?: string;
         supabaseAnonKey?: string;
-      };
+      }>(
+        '/api/auth/supabase-token',
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ userKey }),
+        },
+        (res, body) => res.ok && Boolean(body.token)
+      );
 
+      if (!result) {
+        const reason = 'No se pudo conectar con el servidor de ChronoTask para autenticar Supabase.';
+        reportSupabaseError(reason);
+        return { ok: false, userKey, reason };
+      }
+
+      const { res, body } = result;
       if (!res.ok || !body.token) {
         const reason =
           body.error ||
