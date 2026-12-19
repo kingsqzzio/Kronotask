@@ -139,8 +139,37 @@ export function subscribeToSupabaseErrors(listener: SupabaseErrorListener): () =
   };
 }
 
+export function formatSupabaseErrorMessage(err: unknown): string {
+  if (!err) return 'Error de conexión con Supabase';
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === 'object') {
+    const anyErr = err as Record<string, any>;
+    if (typeof anyErr.message === 'string' && anyErr.message.trim()) {
+      const extra = anyErr.hint || anyErr.details;
+      return extra ? `${anyErr.message} (${extra})` : anyErr.message;
+    }
+    if (typeof anyErr.error === 'string' && anyErr.error.trim()) {
+      return anyErr.error;
+    }
+    if (typeof anyErr.error_description === 'string' && anyErr.error_description.trim()) {
+      return anyErr.error_description;
+    }
+    if (typeof anyErr.msg === 'string' && anyErr.msg.trim()) {
+      return anyErr.msg;
+    }
+    try {
+      const json = JSON.stringify(err);
+      if (json && json !== '{}' && json !== '[]') return json;
+    } catch {
+      // ignore serialization error
+    }
+  }
+  const str = String(err);
+  return str === '[object Object]' ? 'Error de consulta en Supabase' : str;
+}
+
 function reportSupabaseError(err: unknown): void {
-  const msg = err instanceof Error ? err.message : String(err || 'Error de conexión con Supabase');
+  const msg = formatSupabaseErrorMessage(err);
   lastSupabaseError = msg;
   supabaseErrorListeners.forEach((cb) => {
     try {
@@ -1291,8 +1320,12 @@ function toSharedTaskDbRow(shareId: string, taskRec: SharedTaskRecord) {
 
 export async function syncSharedBoardActiveTasksDiffInSupabase(
   shareId: string,
-  desiredTasks: SharedTaskRecord[]
+  desiredTasks: SharedTaskRecord[],
+  ownerKeyOrProfile?: string | { uid?: string; email?: string }
 ): Promise<void> {
+  if (ownerKeyOrProfile) {
+    await ensureSupabaseSession(ownerKeyOrProfile).catch(() => {});
+  }
   const client = cachedJwt ? getAuthedClient() : getAnonClient();
   const { data: existingRows, error: fetchErr } = await client
     .from('chronotask_shared_tasks')
@@ -1341,6 +1374,10 @@ export async function syncSharedBoardActiveTasksDiffInSupabase(
     if (changed) toUpsert.push(taskRec);
   });
 
+  if (idsToDelete.length === 0 && toUpsert.length === 0) {
+    return;
+  }
+
   if (idsToDelete.length > 0) {
     const { error: delErr } = await client
       .from('chronotask_shared_tasks')
@@ -1370,8 +1407,12 @@ export async function syncSharedBoardActiveTasksDiffInSupabase(
 
 export async function upsertSingleSharedTaskInSupabase(
   shareId: string,
-  sharedTask: SharedTaskRecord
+  sharedTask: SharedTaskRecord,
+  ownerKeyOrProfile?: string | { uid?: string; email?: string }
 ): Promise<void> {
+  if (ownerKeyOrProfile) {
+    await ensureSupabaseSession(ownerKeyOrProfile).catch(() => {});
+  }
   const client = cachedJwt ? getAuthedClient() : getAnonClient();
   const { error } = await client
     .from('chronotask_shared_tasks')

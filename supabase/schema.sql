@@ -116,7 +116,8 @@ STABLE
 AS $$
   SELECT COALESCE(
     NULLIF(auth.jwt() ->> 'user_key', ''),
-    NULLIF(auth.jwt() ->> 'sub', '')
+    NULLIF(auth.jwt() ->> 'sub', ''),
+    NULLIF(auth.jwt() ->> 'email', '')
   );
 $$;
 
@@ -132,50 +133,72 @@ DROP POLICY IF EXISTS chronotask_user_settings_owner_all ON public.chronotask_us
 CREATE POLICY chronotask_user_settings_owner_all
   ON public.chronotask_user_settings
   FOR ALL
-  USING (public.chronotask_current_user_key() = user_key)
-  WITH CHECK (public.chronotask_current_user_key() = user_key);
+  USING (
+    public.chronotask_current_user_key() = user_key
+    OR user_key = NULLIF(auth.jwt() ->> 'email', '')
+    OR email = NULLIF(auth.jwt() ->> 'email', '')
+  )
+  WITH CHECK (
+    public.chronotask_current_user_key() = user_key
+    OR user_key = NULLIF(auth.jwt() ->> 'email', '')
+    OR email = NULLIF(auth.jwt() ->> 'email', '')
+  );
 
 -- Politicas RLS: chronotask_tasks
 DROP POLICY IF EXISTS chronotask_tasks_owner_all ON public.chronotask_tasks;
 CREATE POLICY chronotask_tasks_owner_all
   ON public.chronotask_tasks
   FOR ALL
-  USING (public.chronotask_current_user_key() = user_key)
-  WITH CHECK (public.chronotask_current_user_key() = user_key);
+  USING (
+    public.chronotask_current_user_key() = user_key
+    OR user_key = NULLIF(auth.jwt() ->> 'email', '')
+  )
+  WITH CHECK (
+    public.chronotask_current_user_key() = user_key
+    OR user_key = NULLIF(auth.jwt() ->> 'email', '')
+  );
 
 -- Politicas RLS: chronotask_cloud_backups
 DROP POLICY IF EXISTS chronotask_cloud_backups_owner_all ON public.chronotask_cloud_backups;
 CREATE POLICY chronotask_cloud_backups_owner_all
   ON public.chronotask_cloud_backups
   FOR ALL
-  USING (public.chronotask_current_user_key() = user_key)
-  WITH CHECK (public.chronotask_current_user_key() = user_key);
+  USING (
+    public.chronotask_current_user_key() = user_key
+    OR user_key = NULLIF(auth.jwt() ->> 'email', '')
+  )
+  WITH CHECK (
+    public.chronotask_current_user_key() = user_key
+    OR user_key = NULLIF(auth.jwt() ->> 'email', '')
+  );
 
 -- Politicas RLS: chronotask_shared_boards
 DROP POLICY IF EXISTS chronotask_shared_boards_read_active_or_owner ON public.chronotask_shared_boards;
 CREATE POLICY chronotask_shared_boards_read_active_or_owner
   ON public.chronotask_shared_boards
   FOR SELECT
-  USING (active = true OR public.chronotask_current_user_key() = owner_key);
+  USING (
+    active = true
+    OR public.chronotask_current_user_key() = owner_key
+    OR owner_key = NULLIF(auth.jwt() ->> 'email', '')
+  );
 
+DROP POLICY IF EXISTS chronotask_shared_boards_owner_all ON public.chronotask_shared_boards;
 DROP POLICY IF EXISTS chronotask_shared_boards_owner_insert ON public.chronotask_shared_boards;
-CREATE POLICY chronotask_shared_boards_owner_insert
-  ON public.chronotask_shared_boards
-  FOR INSERT
-  WITH CHECK (public.chronotask_current_user_key() = owner_key);
-
 DROP POLICY IF EXISTS chronotask_shared_boards_owner_update ON public.chronotask_shared_boards;
-CREATE POLICY chronotask_shared_boards_owner_update
-  ON public.chronotask_shared_boards
-  FOR UPDATE
-  USING (public.chronotask_current_user_key() = owner_key)
-  WITH CHECK (public.chronotask_current_user_key() = owner_key);
-
 DROP POLICY IF EXISTS chronotask_shared_boards_owner_delete ON public.chronotask_shared_boards;
-CREATE POLICY chronotask_shared_boards_owner_delete
+
+CREATE POLICY chronotask_shared_boards_owner_all
   ON public.chronotask_shared_boards
-  FOR DELETE
-  USING (public.chronotask_current_user_key() = owner_key);
+  FOR ALL
+  USING (
+    public.chronotask_current_user_key() = owner_key
+    OR owner_key = NULLIF(auth.jwt() ->> 'email', '')
+  )
+  WITH CHECK (
+    public.chronotask_current_user_key() = owner_key
+    OR owner_key = NULLIF(auth.jwt() ->> 'email', '')
+  );
 
 -- Politicas RLS: chronotask_shared_tasks
 DROP POLICY IF EXISTS chronotask_shared_tasks_read_active ON public.chronotask_shared_tasks;
@@ -187,12 +210,48 @@ CREATE POLICY chronotask_shared_tasks_read_active
       SELECT 1
       FROM public.chronotask_shared_boards sb
       WHERE sb.share_id = chronotask_shared_tasks.share_id
-        AND (sb.active = true OR sb.owner_key = public.chronotask_current_user_key())
+        AND (
+          sb.active = true
+          OR sb.owner_key = public.chronotask_current_user_key()
+          OR sb.owner_key = NULLIF(auth.jwt() ->> 'email', '')
+        )
     )
   );
 
+DROP POLICY IF EXISTS chronotask_shared_tasks_owner_all ON public.chronotask_shared_tasks;
 DROP POLICY IF EXISTS chronotask_shared_tasks_write_owner_or_editor ON public.chronotask_shared_tasks;
-CREATE POLICY chronotask_shared_tasks_write_owner_or_editor
+DROP POLICY IF EXISTS chronotask_shared_tasks_update_owner_or_editor ON public.chronotask_shared_tasks;
+DROP POLICY IF EXISTS chronotask_shared_tasks_delete_owner_or_editor ON public.chronotask_shared_tasks;
+
+-- 1. Propietario del tablero tiene control total sobre las tareas de su tablero
+CREATE POLICY chronotask_shared_tasks_owner_all
+  ON public.chronotask_shared_tasks
+  FOR ALL
+  USING (
+    EXISTS (
+      SELECT 1
+      FROM public.chronotask_shared_boards sb
+      WHERE sb.share_id = chronotask_shared_tasks.share_id
+        AND (
+          sb.owner_key = public.chronotask_current_user_key()
+          OR sb.owner_key = NULLIF(auth.jwt() ->> 'email', '')
+        )
+    )
+  )
+  WITH CHECK (
+    EXISTS (
+      SELECT 1
+      FROM public.chronotask_shared_boards sb
+      WHERE sb.share_id = chronotask_shared_tasks.share_id
+        AND (
+          sb.owner_key = public.chronotask_current_user_key()
+          OR sb.owner_key = NULLIF(auth.jwt() ->> 'email', '')
+        )
+    )
+  );
+
+-- 2. Colaboradores con permiso de edicion en tableros activos
+CREATE POLICY chronotask_shared_tasks_editor_insert
   ON public.chronotask_shared_tasks
   FOR INSERT
   WITH CHECK (
@@ -201,12 +260,11 @@ CREATE POLICY chronotask_shared_tasks_write_owner_or_editor
       FROM public.chronotask_shared_boards sb
       WHERE sb.share_id = chronotask_shared_tasks.share_id
         AND sb.active = true
-        AND (sb.permission = 'edit' OR sb.owner_key = public.chronotask_current_user_key())
+        AND sb.permission = 'edit'
     )
   );
 
-DROP POLICY IF EXISTS chronotask_shared_tasks_update_owner_or_editor ON public.chronotask_shared_tasks;
-CREATE POLICY chronotask_shared_tasks_update_owner_or_editor
+CREATE POLICY chronotask_shared_tasks_editor_update
   ON public.chronotask_shared_tasks
   FOR UPDATE
   USING (
@@ -215,7 +273,7 @@ CREATE POLICY chronotask_shared_tasks_update_owner_or_editor
       FROM public.chronotask_shared_boards sb
       WHERE sb.share_id = chronotask_shared_tasks.share_id
         AND sb.active = true
-        AND (sb.permission = 'edit' OR sb.owner_key = public.chronotask_current_user_key())
+        AND sb.permission = 'edit'
     )
   )
   WITH CHECK (
@@ -224,12 +282,11 @@ CREATE POLICY chronotask_shared_tasks_update_owner_or_editor
       FROM public.chronotask_shared_boards sb
       WHERE sb.share_id = chronotask_shared_tasks.share_id
         AND sb.active = true
-        AND (sb.permission = 'edit' OR sb.owner_key = public.chronotask_current_user_key())
+        AND sb.permission = 'edit'
     )
   );
 
-DROP POLICY IF EXISTS chronotask_shared_tasks_delete_owner_or_editor ON public.chronotask_shared_tasks;
-CREATE POLICY chronotask_shared_tasks_delete_owner_or_editor
+CREATE POLICY chronotask_shared_tasks_editor_delete
   ON public.chronotask_shared_tasks
   FOR DELETE
   USING (
@@ -237,7 +294,8 @@ CREATE POLICY chronotask_shared_tasks_delete_owner_or_editor
       SELECT 1
       FROM public.chronotask_shared_boards sb
       WHERE sb.share_id = chronotask_shared_tasks.share_id
-        AND (sb.permission = 'edit' OR sb.owner_key = public.chronotask_current_user_key())
+        AND sb.active = true
+        AND sb.permission = 'edit'
     )
   );
 

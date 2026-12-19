@@ -595,19 +595,29 @@ export default function App() {
       config,
       patch
     );
-  const syncSharedBoardActiveTasksDiff = (shareId: string, desiredTasks: SharedTaskRecord[]) =>
+  const syncSharedBoardActiveTasksDiff = (
+    shareId: string,
+    desiredTasks: SharedTaskRecord[],
+    boardConfig?: SharedBoardConfig
+  ) =>
     syncSharedBoardActiveTasksDiffUnified(
       currentUserRef.current,
       effectiveCloudProviderRef.current,
       shareId,
-      desiredTasks
+      desiredTasks,
+      boardConfig
     );
-  const upsertSingleSharedTask = (shareId: string, sharedTask: SharedTaskRecord) =>
+  const upsertSingleSharedTask = (
+    shareId: string,
+    sharedTask: SharedTaskRecord,
+    boardConfig?: SharedBoardConfig
+  ) =>
     upsertSingleSharedTaskUnified(
       currentUserRef.current,
       effectiveCloudProviderRef.current,
       shareId,
-      sharedTask
+      sharedTask,
+      boardConfig
     );
   const revokeAndDeleteSharedBoard = (shareId: string) =>
     revokeAndDeleteSharedBoardUnified(
@@ -1594,7 +1604,7 @@ export default function App() {
       boardsRef.current,
       config.ownerKey
     );
-    await syncSharedBoardActiveTasksDiff(config.shareId, desiredTasks);
+    await syncSharedBoardActiveTasksDiff(config.shareId, desiredTasks, config);
     lastSyncedSharedFingerprintRef.current[config.shareId] = JSON.stringify(desiredTasks);
 
     const nextList = existing
@@ -1745,7 +1755,7 @@ export default function App() {
           if (lastSyncedSharedFingerprintRef.current[cfg.shareId] === fp) {
             return;
           }
-          await syncSharedBoardActiveTasksDiff(cfg.shareId, desired);
+          await syncSharedBoardActiveTasksDiff(cfg.shareId, desired, cfg);
           lastSyncedSharedFingerprintRef.current[cfg.shareId] = fp;
           try {
             localStorage.setItem(

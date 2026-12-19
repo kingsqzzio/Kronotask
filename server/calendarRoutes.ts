@@ -59,8 +59,13 @@ function toCanonicalUserKeyServer(emailOrKey: string): string {
   return clean;
 }
 
-function signSupabaseJwt(payload: Record<string, any>, secret: string): string {
-  const headerB64 = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+function signSupabaseJwt(payload: Record<string, any>, secret: string, kid?: string): string {
+  const header: Record<string, string> = { alg: 'HS256', typ: 'JWT' };
+  const resolvedKid = String(kid || process.env.SUPABASE_JWT_KID || '').trim();
+  if (resolvedKid) {
+    header.kid = resolvedKid;
+  }
+  const headerB64 = Buffer.from(JSON.stringify(header)).toString('base64url');
   const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sigB64 = crypto
     .createHmac('sha256', secret)

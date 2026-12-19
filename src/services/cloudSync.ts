@@ -447,7 +447,8 @@ export async function syncSharedBoardActiveTasksDiffUnified(
   user: UserProfile | null,
   mode: CloudProviderMode,
   shareId: string,
-  desiredTasks: SharedTaskRecord[]
+  desiredTasks: SharedTaskRecord[],
+  boardConfig?: SharedBoardConfig
 ): Promise<void> {
   if (mode === 'local') return;
   if (mode === 'firebase_drp') {
@@ -455,14 +456,24 @@ export async function syncSharedBoardActiveTasksDiffUnified(
     await syncFirebaseSharedBoardActiveTasksDiff(shareId, desiredTasks);
     return;
   }
-  await syncSharedBoardActiveTasksDiffInSupabase(shareId, desiredTasks);
+  if (boardConfig) {
+    await upsertSharedBoardConfigInSupabase(boardConfig).catch((err) => {
+      console.warn('[Supabase Sync] Pre-sync shared board notice:', err);
+    });
+  }
+  await syncSharedBoardActiveTasksDiffInSupabase(
+    shareId,
+    desiredTasks,
+    user || boardConfig?.ownerKey
+  );
 }
 
 export async function upsertSingleSharedTaskUnified(
   user: UserProfile | null,
   mode: CloudProviderMode,
   shareId: string,
-  sharedTask: SharedTaskRecord
+  sharedTask: SharedTaskRecord,
+  boardConfig?: SharedBoardConfig
 ): Promise<void> {
   if (mode === 'local') return;
   if (mode === 'firebase_drp') {
@@ -470,8 +481,11 @@ export async function upsertSingleSharedTaskUnified(
     await upsertFirebaseSingleSharedTask(shareId, sharedTask);
     return;
   }
+  if (boardConfig) {
+    await upsertSharedBoardConfigInSupabase(boardConfig).catch(() => {});
+  }
   try {
-    await upsertSingleSharedTaskInSupabase(shareId, sharedTask);
+    await upsertSingleSharedTaskInSupabase(shareId, sharedTask, user || boardConfig?.ownerKey);
   } catch (err) {
     // Allow collaborator writes to Firebase only if that share originated in legacy Firebase DRP
     if (isDrpOwnerAccount(user)) {
