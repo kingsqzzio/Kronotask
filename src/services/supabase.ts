@@ -250,9 +250,41 @@ function getAuthedClient(): SupabaseClient {
   return supabaseClientInstance;
 }
 
+const STORAGE_SUPA_REFRESH_TOKEN = 'kronotask_supa_refresh_token_v1';
+
+function readStoredRefreshToken(userKey: string): string {
+  try {
+    const raw = localStorage.getItem(STORAGE_SUPA_REFRESH_TOKEN);
+    if (!raw) return '';
+    const parsed = JSON.parse(raw) as { userKey?: string; refreshToken?: string };
+    if (parsed?.userKey === userKey && parsed?.refreshToken) {
+      return String(parsed.refreshToken);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return '';
+}
+
+function saveStoredRefreshToken(userKey: string, refreshToken?: string | null): void {
+  try {
+    if (userKey && refreshToken) {
+      localStorage.setItem(
+        STORAGE_SUPA_REFRESH_TOKEN,
+        JSON.stringify({ userKey, refreshToken })
+      );
+    } else {
+      localStorage.removeItem(STORAGE_SUPA_REFRESH_TOKEN);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function clearSupabaseSession(): void {
   cachedJwt = null;
   supabaseClientToken = '';
+  saveStoredRefreshToken('', null);
   if (supabaseClientInstance) {
     try {
       supabaseClientInstance.removeAllChannels();
@@ -440,6 +472,35 @@ export async function ensureSupabaseSession(
 
   sessionPromise = (async () => {
     try {
+      // 0. Direct Supabase Auth refresh_token (zero Render dependency, works across app restarts)
+      const storedRefreshToken = readStoredRefreshToken(userKey);
+      if (storedRefreshToken) {
+        try {
+          const { data, error } = await getAnonClient().auth.refreshSession({
+            refresh_token: storedRefreshToken,
+          });
+          if (!error && data?.session?.access_token) {
+            const expiresAtMs = data.session.expires_at
+              ? data.session.expires_at * 1000
+              : Date.now() + Math.max(600, Number(data.session.expires_in || 3600)) * 1000;
+            cachedJwt = {
+              userKey,
+              token: data.session.access_token,
+              expiresAtMs,
+            };
+            if (data.session.refresh_token) {
+              saveStoredRefreshToken(userKey, data.session.refresh_token);
+            }
+            lastSupabaseError = null;
+            getAuthedClient();
+            return { ok: true, userKey };
+          }
+          saveStoredRefreshToken('', null);
+        } catch {
+          saveStoredRefreshToken('', null);
+        }
+      }
+
       // 1. Direct Supabase Auth (zero Render dependency) when Google OAuth ID Token is available
       if (!directGoogleIdTokenDisabled) {
         try {
@@ -458,6 +519,9 @@ export async function ensureSupabaseSession(
                 token: data.session.access_token,
                 expiresAtMs,
               };
+              if (data.session.refresh_token) {
+                saveStoredRefreshToken(userKey, data.session.refresh_token);
+              }
               lastSupabaseError = null;
               getAuthedClient();
               return { ok: true, userKey };
