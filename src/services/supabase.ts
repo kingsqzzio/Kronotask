@@ -369,7 +369,7 @@ export async function ensureSupabaseSession(
         const reason =
           body.error ||
           (body.configured === false
-            ? 'Falta SUPABASE_JWT_SECRET en el servidor.'
+            ? 'Falta configurar SUPABASE_SECRET_KEY o SUPABASE_JWT_SECRET en el servidor.'
             : `No se pudo autenticar sesión en Supabase (HTTP ${res.status}).`);
         reportSupabaseError(reason);
         return { ok: false, userKey, reason };

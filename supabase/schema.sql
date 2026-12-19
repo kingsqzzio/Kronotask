@@ -108,7 +108,7 @@ ALTER TABLE public.chronotask_tasks REPLICA IDENTITY FULL;
 ALTER TABLE public.chronotask_shared_boards REPLICA IDENTITY FULL;
 ALTER TABLE public.chronotask_shared_tasks REPLICA IDENTITY FULL;
 
--- Helper para extraer user_key del JWT emitido tras verificar Google/Firebase Auth o Kings Hub
+-- Helper para extraer user_key tanto de JWT nativo de Supabase Auth (via email -> email_...) como de JWT personalizado
 CREATE OR REPLACE FUNCTION public.chronotask_current_user_key()
 RETURNS TEXT
 LANGUAGE SQL
@@ -116,8 +116,12 @@ STABLE
 AS $$
   SELECT COALESCE(
     NULLIF(auth.jwt() ->> 'user_key', ''),
-    NULLIF(auth.jwt() ->> 'sub', ''),
-    NULLIF(auth.jwt() ->> 'email', '')
+    CASE
+      WHEN NULLIF(auth.jwt() ->> 'email', '') IS NOT NULL
+      THEN 'email_' || regexp_replace(lower(auth.jwt() ->> 'email'), '[^a-z0-9]', '_', 'g')
+      ELSE NULL
+    END,
+    NULLIF(auth.jwt() ->> 'sub', '')
   );
 $$;
 
@@ -251,6 +255,7 @@ CREATE POLICY chronotask_shared_tasks_owner_all
   );
 
 -- 2. Colaboradores con permiso de edicion en tableros activos
+DROP POLICY IF EXISTS chronotask_shared_tasks_editor_insert ON public.chronotask_shared_tasks;
 CREATE POLICY chronotask_shared_tasks_editor_insert
   ON public.chronotask_shared_tasks
   FOR INSERT
@@ -264,6 +269,7 @@ CREATE POLICY chronotask_shared_tasks_editor_insert
     )
   );
 
+DROP POLICY IF EXISTS chronotask_shared_tasks_editor_update ON public.chronotask_shared_tasks;
 CREATE POLICY chronotask_shared_tasks_editor_update
   ON public.chronotask_shared_tasks
   FOR UPDATE
@@ -286,6 +292,7 @@ CREATE POLICY chronotask_shared_tasks_editor_update
     )
   );
 
+DROP POLICY IF EXISTS chronotask_shared_tasks_editor_delete ON public.chronotask_shared_tasks;
 CREATE POLICY chronotask_shared_tasks_editor_delete
   ON public.chronotask_shared_tasks
   FOR DELETE

@@ -62,7 +62,7 @@ function toCanonicalUserKeyServer(emailOrKey: string): string {
 function signSupabaseJwt(payload: Record<string, any>, secret: string, kid?: string): string {
   const header: Record<string, string> = { alg: 'HS256', typ: 'JWT' };
   const resolvedKid = String(kid || process.env.SUPABASE_JWT_KID || '').trim();
-  if (resolvedKid) {
+  if (resolvedKid && !resolvedKid.includes('..') && !resolvedKid.includes('***')) {
     header.kid = resolvedKid;
   }
   const headerB64 = Buffer.from(JSON.stringify(header)).toString('base64url');
@@ -86,14 +86,40 @@ function getSupabasePublicConfigServer(): { url: string; anonKey: string } {
   return { url, anonKey };
 }
 
+function getSupabaseAdminKeyServer(): string {
+  return String(
+    process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || ''
+  ).trim();
+}
+
+function getSupabaseAdminClient(): SupabaseClient | null {
+  const { url } = getSupabasePublicConfigServer();
+  const adminKey = getSupabaseAdminKeyServer();
+  if (!url || !adminKey) return null;
+  return createClient(url, adminKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+  });
+}
+
+function getSupabaseAnonClient(): SupabaseClient | null {
+  const { url, anonKey } = getSupabasePublicConfigServer();
+  if (!url || !anonKey) return null;
+  return createClient(url, anonKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+  });
+}
+
 function getServerSupabaseClient(): SupabaseClient | null {
   const { url, anonKey } = getSupabasePublicConfigServer();
-  const key = String(
-    process.env.SUPABASE_SECRET_KEY ||
-      process.env.SUPABASE_SERVICE_ROLE_KEY ||
-      anonKey ||
-      ''
-  ).trim();
+  const key = getSupabaseAdminKeyServer() || anonKey;
   if (!url || !key) return null;
   return createClient(url, key, {
     auth: {
@@ -102,6 +128,114 @@ function getServerSupabaseClient(): SupabaseClient | null {
       detectSessionInUrl: false,
     },
   });
+}
+
+interface MintedSupabaseTokenEntry {
+  token: string;
+  expiresAtMs: number;
+  authMode: 'native' | 'legacy';
+}
+
+const mintedSupabaseTokenCache = new Map<string, MintedSupabaseTokenEntry>();
+const mintingInFlight = new Map<string, Promise<MintedSupabaseTokenEntry | null>>();
+
+async function mintNativeSupabaseSessionToken(
+  emailRaw: string,
+  canonicalKey: string
+): Promise<{ entry: MintedSupabaseTokenEntry | null; error?: string }> {
+  const adminClient = getSupabaseAdminClient();
+  const anonClient = getSupabaseAnonClient();
+  const loginEmail = String(emailRaw || '').trim().toLowerCase();
+
+  if (!adminClient || !anonClient || !loginEmail.includes('@')) {
+    return { entry: null };
+  }
+
+  const cached = mintedSupabaseTokenCache.get(canonicalKey);
+  if (cached && cached.expiresAtMs - Date.now() > 10 * 60 * 1000) {
+    return { entry: cached };
+  }
+
+  const existingPromise = mintingInFlight.get(canonicalKey);
+  if (existingPromise) {
+    const res = await existingPromise;
+    return { entry: res };
+  }
+
+  let lastError = '';
+  const work = (async (): Promise<MintedSupabaseTokenEntry | null> => {
+    try {
+      let linkResult = await adminClient.auth.admin.generateLink({
+        type: 'magiclink',
+        email: loginEmail,
+      });
+
+      if (linkResult.error || !linkResult.data?.properties?.hashed_token) {
+        // Ensure user exists if signup via magiclink wasn't enabled or user is brand new
+        const createRes = await adminClient.auth.admin.createUser({
+          email: loginEmail,
+          email_confirm: true,
+          user_metadata: { user_key: canonicalKey },
+        });
+        if (
+          createRes.error &&
+          !/already/i.test(createRes.error.message || '') &&
+          !/exists/i.test(createRes.error.message || '')
+        ) {
+          lastError = createRes.error.message || 'No se pudo crear usuario en Supabase Auth.';
+        }
+        linkResult = await adminClient.auth.admin.generateLink({
+          type: 'magiclink',
+          email: loginEmail,
+        });
+      }
+
+      if (linkResult.error || !linkResult.data?.properties?.hashed_token) {
+        lastError = linkResult.error?.message || lastError || 'generateLink sin hashed_token.';
+        return null;
+      }
+
+      const hashedToken = linkResult.data.properties.hashed_token;
+      let verifyRes = await anonClient.auth.verifyOtp({
+        token_hash: hashedToken,
+        type: 'magiclink',
+      });
+
+      if (verifyRes.error || !verifyRes.data?.session?.access_token) {
+        verifyRes = await anonClient.auth.verifyOtp({
+          token_hash: hashedToken,
+          type: 'email',
+        });
+      }
+
+      const session = verifyRes.data?.session;
+      if (verifyRes.error || !session?.access_token) {
+        lastError = verifyRes.error?.message || 'verifyOtp no devolvió access_token.';
+        return null;
+      }
+
+      const expiresAtMs = session.expires_at
+        ? session.expires_at * 1000
+        : Date.now() + Math.max(600, Number(session.expires_in || 3600)) * 1000;
+
+      const entry: MintedSupabaseTokenEntry = {
+        token: session.access_token,
+        expiresAtMs,
+        authMode: 'native',
+      };
+      mintedSupabaseTokenCache.set(canonicalKey, entry);
+      return entry;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      return null;
+    } finally {
+      mintingInFlight.delete(canonicalKey);
+    }
+  })();
+
+  mintingInFlight.set(canonicalKey, work);
+  const entry = await work;
+  return { entry, error: lastError || undefined };
 }
 
 function isAllowedOriginHost(originHost: string, requestHost: string): boolean {
@@ -517,6 +651,9 @@ export function registerCalendarRoutes(app: Express): void {
     res.status(200).json({
       ok: true,
       configured: Boolean(url && anonKey),
+      hasServiceKey: Boolean(getSupabaseAdminKeyServer()),
+      hasJwtSecret: Boolean(String(process.env.SUPABASE_JWT_SECRET || '').trim()),
+      serviceName: process.env.RENDER_SERVICE_NAME || undefined,
       url,
       anonKey,
     });
@@ -546,17 +683,40 @@ export function registerCalendarRoutes(app: Express): void {
       return;
     }
 
+    const canonicalKey = toCanonicalUserKeyServer(account.email || account.key);
+    const { url, anonKey } = getSupabasePublicConfigServer();
+
+    // 1. Prefer native Supabase Auth JWT (signed directly by Supabase active ECC P-256 / current key)
+    const nativeMint = await mintNativeSupabaseSessionToken(account.email, canonicalKey);
+    if (nativeMint.entry) {
+      res.status(200).json({
+        ok: true,
+        configured: true,
+        authMode: 'native',
+        serviceName: process.env.RENDER_SERVICE_NAME || undefined,
+        token: nativeMint.entry.token,
+        userKey: canonicalKey,
+        expiresAt: nativeMint.entry.expiresAtMs,
+        supabaseUrl: url || undefined,
+        supabaseAnonKey: anonKey || undefined,
+      });
+      return;
+    }
+
+    // 2. Fallback to Legacy HS256 JWT if SUPABASE_JWT_SECRET is provided
     const jwtSecret = String(process.env.SUPABASE_JWT_SECRET || '').trim();
     if (!jwtSecret) {
       res.status(503).json({
         ok: false,
         configured: false,
-        error: 'Falta SUPABASE_JWT_SECRET en las variables del servidor.',
+        serviceName: process.env.RENDER_SERVICE_NAME || undefined,
+        error: nativeMint.error
+          ? `No se pudo emitir sesión nativa en Supabase (${nativeMint.error}) y falta SUPABASE_JWT_SECRET.`
+          : 'Falta SUPABASE_SECRET_KEY o SUPABASE_JWT_SECRET en las variables del servidor.',
       });
       return;
     }
 
-    const canonicalKey = toCanonicalUserKeyServer(account.email || account.key);
     const iat = Math.floor(Date.now() / 1000);
     const exp = iat + 7200; // 2 hours
     const token = signSupabaseJwt(
@@ -572,11 +732,12 @@ export function registerCalendarRoutes(app: Express): void {
       },
       jwtSecret
     );
-    const { url, anonKey } = getSupabasePublicConfigServer();
 
     res.status(200).json({
       ok: true,
       configured: true,
+      authMode: 'legacy',
+      serviceName: process.env.RENDER_SERVICE_NAME || undefined,
       token,
       userKey: canonicalKey,
       expiresAt: exp * 1000,
