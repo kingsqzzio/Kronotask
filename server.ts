@@ -151,11 +151,11 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`ChronoTask server listening on http://0.0.0.0:${PORT}${BASE_PATH}/`);
+    console.log(`Taskings server listening on http://0.0.0.0:${PORT}${BASE_PATH}/`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start ChronoTask server:', err);
+  console.error('Failed to start Taskings server:', err);
   process.exit(1);
 });

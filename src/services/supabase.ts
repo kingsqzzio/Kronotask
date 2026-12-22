@@ -578,7 +578,7 @@ export async function ensureSupabaseSession(
       );
 
       if (!result) {
-        const reason = 'No se pudo conectar con el servidor de ChronoTask para autenticar Supabase.';
+        const reason = 'No se pudo conectar con el servidor de Taskings para autenticar Supabase.';
         reportSupabaseError(reason);
         return { ok: false, userKey, reason };
       }
@@ -1464,7 +1464,7 @@ function mapSharedBoardRow(row: Record<string, any>): SharedBoardConfig {
   return {
     shareId: String(row.share_id),
     ownerKey: String(row.owner_key),
-    ownerName: String(row.owner_name || 'Usuario KronoTask'),
+    ownerName: String(row.owner_name || 'Usuario Taskings'),
     scope: row.scope === 'master' ? 'master' : 'board',
     sourceBoardId: String(row.source_board_id),
     sourceBoardName: String(row.source_board_name || 'Tablero'),
@@ -1488,7 +1488,7 @@ export async function upsertSharedBoardConfigInSupabase(
     {
       share_id: config.shareId,
       owner_key: session.userKey || config.ownerKey,
-      owner_name: (config.ownerName || 'Usuario KronoTask').slice(0, 120),
+      owner_name: (config.ownerName || 'Usuario Taskings').slice(0, 120),
       scope: config.scope,
       source_board_id: config.sourceBoardId,
       source_board_name: (config.sourceBoardName || 'Tablero').slice(0, 120),

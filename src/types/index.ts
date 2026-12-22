@@ -347,6 +347,7 @@ export interface CalendarSyncSettings {
   lastSyncSummary?: string;
   syncDaysAhead: number;
   syncDaysBehind: number;
+  dismissedEventIds?: string[];
   google: {
     enabled: boolean;
     boardId: string;
@@ -364,6 +365,7 @@ export const DEFAULT_CALENDAR_SYNC_SETTINGS: CalendarSyncSettings = {
   dailyAutoSyncTime: '08:30',
   syncDaysAhead: 30,
   syncDaysBehind: 1,
+  dismissedEventIds: [],
   google: {
     enabled: false,
     boardId: 'board-teams',

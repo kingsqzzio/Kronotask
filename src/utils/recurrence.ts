@@ -274,7 +274,7 @@ export function generateRecurringTaskSeries(
 
     usedIds.add(taskId);
 
-    return {
+    const cycleTask: TaskItem = {
       ...baseTask,
       id: taskId,
       title: baseTask.title,
@@ -292,6 +292,16 @@ export function generateRecurringTaskSeries(
       createdAt: isBaseOccurrence ? baseTask.createdAt : new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
+
+    if (!isBaseOccurrence) {
+      delete cycleTask.externalSource;
+      delete cycleTask.externalEventId;
+      delete cycleTask.externalCalendarId;
+      delete cycleTask.externalCalendarName;
+      delete cycleTask.lastSyncedAt;
+    }
+
+    return cycleTask;
   });
 }
 

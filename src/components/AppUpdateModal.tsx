@@ -119,7 +119,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ isOpen, onClose 
               <Smartphone className="w-4 h-4" />
             </div>
             <div>
-              <h3 className="text-sm font-bold text-slate-800">Actualizaciones de KronoTask</h3>
+              <h3 className="text-sm font-bold text-slate-800">Actualizaciones de Taskings</h3>
               <p className="text-[11px] text-slate-500">Versión y mantenimiento de la app</p>
             </div>
           </div>
@@ -178,7 +178,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ isOpen, onClose 
                         ¡Nueva versión disponible!
                       </span>
                       <h4 className="text-base font-black text-slate-900 tabular-nums">
-                        KronoTask v{releaseInfo.latestVersion}
+                        Taskings v{releaseInfo.latestVersion}
                         {releaseInfo.latestVersionCode ? ` · build ${releaseInfo.latestVersionCode}` : ''}
                       </h4>
                       <p className="text-[11px] text-slate-500 font-medium tabular-nums">
@@ -287,7 +287,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ isOpen, onClose 
                       Tienes instalada la versión más reciente
                     </h4>
                     <p className="text-xs text-emerald-700 mt-1 font-medium tabular-nums">
-                      KronoTask v{releaseInfo.currentVersion} está al día · Origen:{' '}
+                      Taskings v{releaseInfo.currentVersion} está al día · Origen:{' '}
                       {releaseInfo.source === 'github' ? 'GitHub Releases' : 'Kings Hub (respaldo)'}.
                     </p>
                   </div>

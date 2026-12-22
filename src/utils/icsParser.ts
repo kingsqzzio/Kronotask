@@ -78,6 +78,12 @@ function unescapeIcsText(val: string): string {
     .trim();
 }
 
+function isCancelledEventTitle(rawTitle?: string): boolean {
+  const clean = (rawTitle || '').trim();
+  if (!clean) return false;
+  return /^(?:cancelad[oa]|cancell?ed)\s*(?:[:\-–]|$)/i.test(clean);
+}
+
 const WINDOWS_TO_IANA_TZ: Record<string, string> = {
   'UTC': 'UTC',
   'Coordinated Universal Time': 'UTC',
@@ -400,6 +406,8 @@ export function parseIcsContentDetailed(
       const recParsed = parseIcsDateValue(recProp.value, recProp.params);
       if (recParsed) {
         const status = raw.props.STATUS?.value?.toUpperCase().trim() || '';
+        const summaryTitle = unescapeIcsText(raw.props.SUMMARY?.value || '');
+        const isCancelled = status === 'CANCELLED' || isCancelledEventTitle(summaryTitle);
         const recOccDateTag = recParsed.date.toISOString().slice(0, 10);
         const list = overridesByUid.get(uidRaw) || [];
         list.push({
@@ -407,11 +415,11 @@ export function parseIcsContentDetailed(
           recMs: recParsed.date.getTime(),
           recOccDateTag,
           isAllDay: recParsed.isAllDay,
-          cancelled: status === 'CANCELLED',
+          cancelled: isCancelled,
           raw,
         });
         overridesByUid.set(uidRaw, list);
-        if (status === 'CANCELLED') {
+        if (isCancelled) {
           cancelledEventIdSet.add(`${uidRaw}::${recOccDateTag}`);
           cancelledEventIdSet.add(`${uidRaw}::${recProp.value.trim()}`);
         }
@@ -425,13 +433,15 @@ export function parseIcsContentDetailed(
   for (const raw of regularAndMasterEvents) {
     const { props, exdates } = raw;
     const status = props.STATUS?.value?.toUpperCase().trim() || '';
+    const summaryTitle = unescapeIcsText(props.SUMMARY?.value || '');
+    const isCancelled = status === 'CANCELLED' || isCancelledEventTitle(summaryTitle);
     const dtInfo = parseStartAndEnd(props);
     const baseUid = (
       props.UID?.value ||
       (dtInfo ? `${dtInfo.startDate.toISOString()}-${props.SUMMARY?.value || ''}` : props.SUMMARY?.value || '')
     ).trim();
 
-    if (status === 'CANCELLED') {
+    if (isCancelled) {
       if (baseUid) {
         if (props.RRULE) {
           cancelledUidPrefixSet.add(`${baseUid}::`);
@@ -709,10 +719,10 @@ export function exportTasksToIcs(tasks: TaskItem[], options: ExportIcsOptions): 
   const lines: string[] = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
-    'PRODID:-//KronoTask//iCalendar Export 1.0//ES',
+    'PRODID:-//Taskings//iCalendar Export 1.0//ES',
     'CALSCALE:GREGORIAN',
     'METHOD:PUBLISH',
-    `X-WR-CALNAME:${escapeIcsText(calendarName || 'KronoTask')}`,
+    `X-WR-CALNAME:${escapeIcsText(calendarName || 'Taskings')}`,
     `X-KRONOTASK-SCOPE:${scope}`,
     `X-KRONOTASK-EXPORTED-AT:${new Date().toISOString()}`,
   ];
@@ -954,7 +964,8 @@ export function parseIcsToFullBackupPackage(
 
   rawEvents.forEach((raw, idx) => {
     const statusProp = (raw.props.STATUS?.value || '').trim().toUpperCase();
-    if (statusProp === 'CANCELLED') return;
+    const summaryTitle = unescapeIcsText(raw.props.SUMMARY?.value || '');
+    if (statusProp === 'CANCELLED' || isCancelledEventTitle(summaryTitle)) return;
 
     const dtInfo = parseStartAndEnd(raw.props);
     if (!dtInfo) return;

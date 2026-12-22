@@ -2,7 +2,7 @@ import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
   appId: 'com.chronotask.app',
-  appName: 'KronoTask',
+  appName: 'Taskings',
   webDir: 'dist',
   server: {
     androidScheme: 'https',

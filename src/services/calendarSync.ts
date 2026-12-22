@@ -230,7 +230,7 @@ async function fetchRawIcsFromUrl(normalizedUrl: string): Promise<string> {
     return text;
   }
 
-  // Allow direct fetch for same-origin KronoTask live .ics feeds (works on localhost & preview too)
+  // Allow direct fetch for same-origin Taskings live .ics feeds (works on localhost & preview too)
   if (
     typeof window !== 'undefined' &&
     (normalizedUrl.startsWith(window.location.origin) ||
@@ -391,12 +391,37 @@ export function parseLocalIcsFileToEvents(
   return deduplicateExternalEvents(mapped);
 }
 
+export function buildDismissedEventSet(dismissedEventIds?: string[]): Set<string> {
+  const set = new Set<string>();
+  if (!Array.isArray(dismissedEventIds)) return set;
+  for (const rawId of dismissedEventIds) {
+    const clean = String(rawId || '').trim();
+    if (!clean) continue;
+    set.add(clean);
+    const core = getCoreExternalEventId(clean);
+    if (core) set.add(core);
+  }
+  return set;
+}
+
+export function isExternalEventDismissed(
+  externalEventId: string | undefined,
+  dismissedSet: Set<string>
+): boolean {
+  if (!externalEventId || dismissedSet.size === 0) return false;
+  const clean = externalEventId.trim();
+  if (dismissedSet.has(clean)) return true;
+  const core = getCoreExternalEventId(clean);
+  return Boolean(core && dismissedSet.has(core));
+}
+
 export function applyCalendarImportWithMode(params: {
   existingTasks: TaskItem[];
   incomingEvents: ExternalCalendarEvent[];
   targetBoardId: string;
   mode: IcsImportMode;
   scopeCalendarId?: string;
+  dismissedEventIds?: string[];
 }): {
   nextTasks: TaskItem[];
   createdCount: number;
@@ -406,7 +431,7 @@ export function applyCalendarImportWithMode(params: {
   changedTasks: TaskItem[];
   removedTaskIds: string[];
 } {
-  const { existingTasks, incomingEvents, targetBoardId, mode, scopeCalendarId } = params;
+  const { existingTasks, incomingEvents, targetBoardId, mode, scopeCalendarId, dismissedEventIds } = params;
 
   const removedTaskIds: string[] = [];
   let filteredBaseTasks = existingTasks;
@@ -437,7 +462,12 @@ export function applyCalendarImportWithMode(params: {
     targetBoardId,
   }));
 
-  const upsert = upsertCalendarEventsIntoTasks(filteredBaseTasks, normalizedIncoming, targetBoardId);
+  const upsert = upsertCalendarEventsIntoTasks(
+    filteredBaseTasks,
+    normalizedIncoming,
+    targetBoardId,
+    dismissedEventIds
+  );
   const allRemovedIds = Array.from(new Set([...removedTaskIds, ...(upsert.removedTaskIds || [])]));
 
   return {
@@ -454,7 +484,8 @@ export function applyCalendarImportWithMode(params: {
 export function upsertCalendarEventsIntoTasks(
   existingTasks: TaskItem[],
   incomingEvents: ExternalCalendarEvent[],
-  fallbackBoardId: string
+  fallbackBoardId: string,
+  dismissedEventIds?: string[]
 ): {
   nextTasks: TaskItem[];
   createdCount: number;
@@ -464,6 +495,7 @@ export function upsertCalendarEventsIntoTasks(
   removedTaskIds: string[];
 } {
   const nowIso = new Date().toISOString();
+  const dismissedSet = buildDismissedEventSet(dismissedEventIds);
   // Clean pre-existing duplicate tasks first
   const { cleanTasks: baseTasks, removedTaskIds: baseRemovedIds } = deduplicateTaskList(existingTasks);
   const nextTasks = [...baseTasks];
@@ -494,7 +526,9 @@ export function upsertCalendarEventsIntoTasks(
   let unchangedCount = 0;
   const changedTasks: TaskItem[] = [];
 
-  const uniqueIncoming = deduplicateExternalEvents(incomingEvents);
+  const uniqueIncoming = deduplicateExternalEvents(incomingEvents).filter(
+    (ev) => !isExternalEventDismissed(ev.externalEventId, dismissedSet)
+  );
 
   for (const ev of uniqueIncoming) {
     const exactKey = `${ev.source}::${ev.externalEventId}`;
@@ -772,8 +806,9 @@ export async function runCalendarSyncAllEnabled(params: {
           feedInfo.cancelledUidPrefixes.some((prefix) => extId.startsWith(prefix));
         const isMissingInWindow = !feedInfo.activeEventIds.has(extId) && overlapsSyncWindow(t);
         const isLocallyCompleted = t.status === 'done' || Boolean(t.sharedLocalCompleted);
+        const isUserPeriodic = Boolean(t.recurrence?.enabled || t.recurrenceSeriesId);
 
-        if ((isExplicitlyCancelled || isMissingInWindow) && !isLocallyCompleted) {
+        if ((isExplicitlyCancelled || (isMissingInWindow && !isUserPeriodic)) && !isLocallyCompleted) {
           removedTaskIds.push(t.id);
           clearTaskNotificationCache(t.id);
           return false;
@@ -782,7 +817,8 @@ export async function runCalendarSyncAllEnabled(params: {
     } else if (t.externalSource === 'google' && googleSucceeded) {
       const extId = t.externalEventId || '';
       const isLocallyCompleted = t.status === 'done' || Boolean(t.sharedLocalCompleted);
-      if (!activeGoogleEventIds.has(extId) && overlapsSyncWindow(t) && !isLocallyCompleted) {
+      const isUserPeriodic = Boolean(t.recurrence?.enabled || t.recurrenceSeriesId);
+      if (!activeGoogleEventIds.has(extId) && overlapsSyncWindow(t) && !isLocallyCompleted && !isUserPeriodic) {
         removedTaskIds.push(t.id);
         clearTaskNotificationCache(t.id);
         return false;
@@ -795,7 +831,12 @@ export async function runCalendarSyncAllEnabled(params: {
     return true;
   });
 
-  const upsert = upsertCalendarEventsIntoTasks(baseTasks, collectedEvents, fallbackBoardId);
+  const upsert = upsertCalendarEventsIntoTasks(
+    baseTasks,
+    collectedEvents,
+    fallbackBoardId,
+    settings.dismissedEventIds
+  );
   const allRemovedIds = Array.from(new Set([...removedTaskIds, ...(upsert.removedTaskIds || [])]));
 
   return {

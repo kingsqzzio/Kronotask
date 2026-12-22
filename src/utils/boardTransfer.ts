@@ -116,7 +116,7 @@ export function exportBoardToIcs(
   const includeCompleted = options?.includeCompleted !== false;
   if (board === 'all') {
     return exportTasksToIcs(allTasks, {
-      calendarName: options?.customCalendarName || 'ChronoTask Respaldo Completo',
+      calendarName: options?.customCalendarName || 'Taskings Respaldo Completo',
       includeCompleted,
       scope: 'backup',
       boards: allBoards,
@@ -131,7 +131,7 @@ export function exportBoardToIcs(
     (t) => t.boardId === board.id || (!t.boardId && board.id === 'board-work')
   );
   return exportTasksToIcs(boardTasks, {
-    calendarName: options?.customCalendarName || `ChronoTask · ${board.name}`,
+    calendarName: options?.customCalendarName || `Taskings · ${board.name}`,
     includeCompleted,
     scope: 'board',
     boards: [board],

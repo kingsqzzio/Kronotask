@@ -147,7 +147,7 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
         <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3">
           <div className="min-w-0 space-y-1">
             <h3 className="text-base font-bold text-slate-900">
-              {isKronoShare ? 'Unirse a Tablero Compartido KronoTask' : 'Confirmar importación de calendario'}
+              {isKronoShare ? 'Unirse a Tablero Compartido Taskings' : 'Confirmar importación de calendario'}
             </h3>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 tabular-nums">
               <span className="font-semibold text-slate-700">{pending.calendarName}</span>
@@ -156,7 +156,7 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
               <span aria-hidden="true">·</span>
               <span>
                 {isKronoShare
-                  ? `${pending.shareMeta?.ownerName || 'KronoTask'} (${
+                  ? `${pending.shareMeta?.ownerName || 'Taskings'} (${
                       pending.shareMeta?.permission === 'edit' ? 'Edición compartida' : 'Solo ver'
                     })`
                   : pending.sourceType === 'url'

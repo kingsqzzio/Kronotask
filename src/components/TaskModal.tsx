@@ -801,7 +801,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     const newComment: TaskComment = {
       id: `comm-${Date.now()}-${Math.random()}`,
       authorName: currentUser?.displayName || 'Tú',
-      authorEmail: currentUser?.email || 'yo@chronotask.app',
+      authorEmail: currentUser?.email || 'yo@taskings.app',
       authorAvatar: currentUser?.photoURL,
       content: newCommentText.trim(),
       createdAt: new Date().toISOString(),

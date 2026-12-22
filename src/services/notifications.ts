@@ -397,7 +397,7 @@ function getChannelSpecForTone(
   if (tone.mode === 'silent') {
     return {
       channelId: SILENT_CHANNEL_ID,
-      channelName: 'Recordatorios Silenciosos KronoTask',
+      channelName: 'Recordatorios Silenciosos Taskings',
     };
   }
 
@@ -408,7 +408,7 @@ function getChannelSpecForTone(
     // Per-sound deterministic channel without prefix deletion so unrelated tasks keep their channels
     return {
       channelId: `kronotask_s_${hash}`,
-      channelName: `KronoTask · ${formatToneLabel(tone)}`,
+      channelName: `Taskings · ${formatToneLabel(tone)}`,
     };
   }
 
@@ -418,7 +418,7 @@ function getChannelSpecForTone(
     return {
       channelId: `${channelPrefix}${hash}`,
       channelPrefix,
-      channelName: `KronoTask · ${typeDef.name}`,
+      channelName: `Taskings · ${typeDef.name}`,
     };
   }
 
@@ -426,7 +426,7 @@ function getChannelSpecForTone(
   return {
     channelId: `${channelPrefix}${hash}`,
     channelPrefix,
-    channelName: 'Recordatorios KronoTask',
+    channelName: 'Recordatorios Taskings',
   };
 }
 
@@ -501,7 +501,7 @@ async function setupAndroidNotificationChannel(
         await LocalNotifications.deleteChannel({ id: 'kronotask_alerts' }).catch(() => {});
         await LocalNotifications.createChannel({
           id: ALERT_CHANNEL_ID,
-          name: 'Recordatorios KronoTask',
+          name: 'Recordatorios Taskings',
           description: 'Alertas de vencimiento y avisos de entrega',
           importance: 4,
           visibility: 1,
@@ -509,7 +509,7 @@ async function setupAndroidNotificationChannel(
         });
         await LocalNotifications.createChannel({
           id: SILENT_CHANNEL_ID,
-          name: 'Recordatorios Silenciosos KronoTask',
+          name: 'Recordatorios Silenciosos Taskings',
           description: 'Avisos discretos sin sonido durante llamadas o modo silencio',
           importance: 2,
           visibility: 1,

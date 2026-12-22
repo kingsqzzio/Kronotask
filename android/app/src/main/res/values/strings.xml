@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">ChronoTask</string>
-    <string name="title_activity_main">ChronoTask</string>
+    <string name="app_name">Taskings</string>
+    <string name="title_activity_main">Taskings</string>
     <string name="package_name">com.chronotask.app</string>
     <string name="custom_url_scheme">com.chronotask.app</string>
     <string name="server_client_id">538842635367-fa6080shvmnsa74hq23jg8ljoait6i1l.apps.googleusercontent.com</string>

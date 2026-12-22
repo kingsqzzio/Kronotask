@@ -238,7 +238,7 @@ export const AccountSyncSettingsTab: React.FC<AccountSyncSettingsTabProps> = ({
     const shareId = extractShareIdFromInput(joinShareInput);
     if (!shareId) {
       setJoinShareMsg({
-        text: 'Pega un enlace ?share=... o código sh-... válido de KronoTask.',
+        text: 'Pega un enlace ?share=... o código sh-... válido de Taskings.',
         isError: true,
       });
       return;
@@ -260,14 +260,14 @@ export const AccountSyncSettingsTab: React.FC<AccountSyncSettingsTabProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Live KronoTask Shared Boards Section */}
+      {/* Live Taskings Shared Boards Section */}
       <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-3">
         <div className="flex items-start justify-between gap-3 flex-wrap">
           <div className="space-y-0.5 min-w-0">
             <div className="flex items-center gap-2">
               <Users className="w-4 h-4 text-indigo-600 shrink-0" />
               <h4 className="text-sm font-bold text-slate-900">
-                Tableros compartidos en vivo (KronoTask)
+                Tableros compartidos en vivo (Taskings)
               </h4>
             </div>
             <p className="text-xs text-slate-500">
@@ -334,7 +334,7 @@ export const AccountSyncSettingsTab: React.FC<AccountSyncSettingsTabProps> = ({
                   <div className="min-w-0">
                     <div className="text-xs font-bold text-slate-900 truncate">{sub.title}</div>
                     <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 tabular-nums">
-                      <span>{sub.ownerName || 'KronoTask'}</span>
+                      <span>{sub.ownerName || 'Taskings'}</span>
                       <span aria-hidden="true">·</span>
                       <span>{sub.permission === 'edit' ? 'Edición compartida' : 'Solo ver'}</span>
                       <span aria-hidden="true">·</span>
@@ -465,6 +465,21 @@ export const AccountSyncSettingsTab: React.FC<AccountSyncSettingsTabProps> = ({
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
             )}
             <span>{syncFeedback.message}</span>
+          </div>
+        )}
+
+        {(settings.dismissedEventIds?.length || 0) > 0 && (
+          <div className="mt-2.5 pt-2.5 border-t border-slate-200/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+            <span>
+              Eventos descartados recordados: <strong className="text-slate-800">{settings.dismissedEventIds!.length}</strong> (no reaparecerán al sincronizar)
+            </span>
+            <button
+              type="button"
+              onClick={() => onChange({ ...settings, dismissedEventIds: [] })}
+              className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg font-semibold text-slate-700 cursor-pointer transition-colors"
+            >
+              Permitir reimportarlos
+            </button>
           </div>
         )}
       </div>

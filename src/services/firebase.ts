@@ -1532,7 +1532,7 @@ export async function upsertSharedBoardConfig(config: SharedBoardConfig): Promis
       JSON.stringify({
         shareId: config.shareId,
         ownerKey: config.ownerKey,
-        ownerName: (config.ownerName || 'Usuario KronoTask').slice(0, 120),
+        ownerName: (config.ownerName || 'Usuario Taskings').slice(0, 120),
         scope: config.scope,
         sourceBoardId: config.sourceBoardId,
         sourceBoardName: (config.sourceBoardName || 'Tablero').slice(0, 120),

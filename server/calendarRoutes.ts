@@ -485,7 +485,7 @@ async function fetchExternalIcsSafely(rawUrl: string): Promise<{ content: string
         signal: controller.signal,
         headers: {
           Accept: 'text/calendar, text/plain, */*',
-          'User-Agent': 'KronoTask-CalendarSync/1.0',
+          'User-Agent': 'Taskings-CalendarSync/1.0',
         },
       });
 
@@ -761,7 +761,7 @@ export function registerCalendarRoutes(app: Express): void {
     const cachedFeed = icsFeedCache.get(cacheKey);
     if (cachedFeed && cachedFeed.expiresAt > Date.now()) {
       res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
-      res.setHeader('Content-Disposition', `inline; filename="kronotask-${shareId}.ics"`);
+      res.setHeader('Content-Disposition', `inline; filename="taskings-${shareId}.ics"`);
       res.setHeader('Cache-Control', 'public, max-age=300');
       res.status(200).send(cachedFeed.icsBody);
       return;
@@ -869,14 +869,14 @@ export function registerCalendarRoutes(app: Express): void {
 
       const boardTitle =
         metaDoc.scope === 'master'
-          ? `KronoTask · Master (${metaDoc.ownerName || 'Compartido'})`
-          : `KronoTask · ${metaDoc.sourceBoardName || 'Tablero'}`;
+          ? `Taskings · Master (${metaDoc.ownerName || 'Compartido'})`
+          : `Taskings · ${metaDoc.sourceBoardName || 'Tablero'}`;
       const nowStamp = toIcsUtcServer();
 
       const lines: string[] = [
         'BEGIN:VCALENDAR',
         'VERSION:2.0',
-        'PRODID:-//KronoTask//Live Shared Feed 1.0//ES',
+        'PRODID:-//Taskings//Live Shared Feed 1.0//ES',
         'CALSCALE:GREGORIAN',
         'METHOD:PUBLISH',
         `X-WR-CALNAME:${escapeIcsTextServer(boardTitle)}`,
@@ -931,7 +931,7 @@ export function registerCalendarRoutes(app: Express): void {
       icsFeedCache.set(cacheKey, { icsBody, expiresAt: Date.now() + ICS_CACHE_TTL_MS });
 
       res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
-      res.setHeader('Content-Disposition', `inline; filename="kronotask-${shareId}.ics"`);
+      res.setHeader('Content-Disposition', `inline; filename="taskings-${shareId}.ics"`);
       res.setHeader('Cache-Control', 'public, max-age=300');
       res.status(200).send(icsBody);
     } catch (err) {

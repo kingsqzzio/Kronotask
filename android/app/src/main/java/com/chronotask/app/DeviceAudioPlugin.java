@@ -279,7 +279,7 @@ public class DeviceAudioPlugin extends Plugin {
     @PluginMethod
     public void ensureSoundChannel(PluginCall call) {
         String channelId = call.getString("channelId");
-        String channelName = call.getString("channelName", "Recordatorios KronoTask");
+        String channelName = call.getString("channelName", "Recordatorios Taskings");
         String channelPrefix = call.getString("channelPrefix");
         String mode = call.getString("mode", "preset");
         String presetId = call.getString("presetId", "crystal");
@@ -315,7 +315,7 @@ public class DeviceAudioPlugin extends Plugin {
                                 channelName,
                                 NotificationManager.IMPORTANCE_LOW
                             );
-                            silentCh.setDescription("Alertas silenciosas KronoTask");
+                            silentCh.setDescription("Alertas silenciosas Taskings");
                             silentCh.setSound(null, null);
                             silentCh.enableVibration(false);
                             silentCh.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
@@ -326,7 +326,7 @@ public class DeviceAudioPlugin extends Plugin {
                                 channelName,
                                 NotificationManager.IMPORTANCE_HIGH
                             );
-                            soundCh.setDescription("Alertas personalizadas KronoTask");
+                            soundCh.setDescription("Alertas personalizadas Taskings");
                             Uri soundUri = resolveSoundUri(mode, presetId, deviceUri);
                             AudioAttributes attrs = new AudioAttributes.Builder()
                                 .setUsage(AudioAttributes.USAGE_NOTIFICATION)

@@ -206,7 +206,7 @@ export function mergeIncomingSharedTasks(params: {
     const newBoard: Board = {
       id: newBoardId,
       name: originBoardName || subscription.title || 'Tablero Compartido',
-      description: `Tablero compartido desde ${subscription.ownerName || 'KronoTask'}`,
+      description: `Tablero compartido desde ${subscription.ownerName || 'Taskings'}`,
       color: palette[(nextBoards.length + createdBoards.length) % palette.length],
       includeInMaster: true,
       createdAt: nowIso,

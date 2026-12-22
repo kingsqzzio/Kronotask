@@ -147,11 +147,11 @@ jobs:
           NOTES=$(printf "versionName: %s | versionCode: %s\n\n%s" "$VER_NAME" "$VER_CODE" "$CHANGELOG")
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "ChronoTask $TAG" --notes "$NOTES"
+            gh release edit "$TAG" --title "Taskings $TAG" --notes "$NOTES"
             gh release upload "$TAG" "$APK_PATH" --clobber
           else
             gh release create "$TAG" "$APK_PATH" \
-              --title "ChronoTask $TAG" \
+              --title "Taskings $TAG" \
               --notes "$NOTES" \
               --latest
           fi

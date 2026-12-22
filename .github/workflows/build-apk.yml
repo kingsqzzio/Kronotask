@@ -92,7 +92,7 @@ jobs:
 
       - name: Renombrar y preparar APK
         run: |
-          cp android/app/build/outputs/apk/release/app-release.apk android/app/build/outputs/apk/release/KronoTask-v${{ env.VER_NAME }}.apk
+          cp android/app/build/outputs/apk/release/app-release.apk android/app/build/outputs/apk/release/Taskings-v${{ env.VER_NAME }}.apk
 
       # Extraer las novedades y cambios reales a partir de los commits
       - name: Generar notas de novedades (Changelog)
@@ -112,7 +112,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.VER_NAME }}
-          name: "KronoTask v${{ env.VER_NAME }}"
+          name: "Taskings v${{ env.VER_NAME }}"
           body: |
             versionName: ${{ env.VER_NAME }} | versionCode: ${{ env.VER_CODE }}
 
@@ -121,6 +121,6 @@ jobs:
           prerelease: false
           files: |
             android/app/build/outputs/apk/release/app-release.apk
-            android/app/build/outputs/apk/release/KronoTask-v${{ env.VER_NAME }}.apk
+            android/app/build/outputs/apk/release/Taskings-v${{ env.VER_NAME }}.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

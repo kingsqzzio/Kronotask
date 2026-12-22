@@ -186,8 +186,8 @@ export const ShareBoardModal: React.FC<ShareBoardModalProps> = ({
         : [];
     const calName =
       currentScope === 'master'
-        ? 'KronoTask · Tablero Master'
-        : `KronoTask · ${targetBoard?.name || 'Tablero'}`;
+        ? 'Taskings · Tablero Master'
+        : `Taskings · ${targetBoard?.name || 'Tablero'}`;
     const ics = exportTasksToIcs(sourceTasks, {
       calendarName: calName,
       includeCompleted: false,
@@ -197,7 +197,7 @@ export const ShareBoardModal: React.FC<ShareBoardModalProps> = ({
     const slug = (currentScope === 'master' ? 'master' : targetBoard?.name || 'tablero')
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-');
-    const fileName = `kronotask-${slug}-activas.ics`;
+    const fileName = `taskings-${slug}-activas.ics`;
     triggerIcsDownload(ics, fileName)
       .then((res) => {
         if (res.success) {
@@ -223,7 +223,7 @@ export const ShareBoardModal: React.FC<ShareBoardModalProps> = ({
     const extracted = extractShareIdFromInput(joinInput);
     if (!extracted) {
       setFeedback({
-        text: 'Ingresa un enlace en vivo de KronoTask (?share=...) o un código sh-...',
+        text: 'Ingresa un enlace en vivo de Taskings (?share=...) o un código sh-...',
         isError: true,
       });
       return;
@@ -255,7 +255,7 @@ export const ShareBoardModal: React.FC<ShareBoardModalProps> = ({
               <span>Compartir Tablero o Master</span>
             </h3>
             <p className="text-xs text-slate-500">
-              Comparte en vivo por enlace KronoTask o feed <code className="font-mono">.ics</code> con actualización automática.
+              Comparte en vivo por enlace Taskings o feed <code className="font-mono">.ics</code> con actualización automática.
             </p>
           </div>
           <button
@@ -302,7 +302,7 @@ export const ShareBoardModal: React.FC<ShareBoardModalProps> = ({
           {/* Permission Selector */}
           <div className="space-y-2 pt-3 border-t border-slate-100">
             <label className="text-xs font-bold text-slate-900 block">
-              2. Permisos para quien importe este enlace KronoTask
+              2. Permisos para quien importe este enlace Taskings
             </label>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <button
@@ -383,11 +383,11 @@ export const ShareBoardModal: React.FC<ShareBoardModalProps> = ({
                 </span>
               </div>
 
-              {/* KronoTask Live Link */}
+              {/* Taskings Live Link */}
               {links && (
                 <div className="space-y-1.5">
                   <label className="text-[11px] font-bold text-slate-700 block">
-                    Enlace en vivo KronoTask (tiempo real + permisos):
+                    Enlace en vivo Taskings (tiempo real + permisos):
                   </label>
                   <div className="flex items-center gap-2">
                     <input
@@ -414,7 +414,7 @@ export const ShareBoardModal: React.FC<ShareBoardModalProps> = ({
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <label className="text-[11px] font-bold text-slate-700 block">
-                      URL Feed <code className="font-mono">.ics</code> (Google Calendar, Outlook, Apple o KronoTask):
+                      URL Feed <code className="font-mono">.ics</code> (Google Calendar, Outlook, Apple o Taskings):
                     </label>
                     <button
                       type="button"
@@ -509,7 +509,7 @@ export const ShareBoardModal: React.FC<ShareBoardModalProps> = ({
           <form onSubmit={handleJoinSubmit} className="pt-4 border-t border-slate-200 space-y-2">
             <label className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
               <Link2 className="w-3.5 h-3.5 text-indigo-600" />
-              <span>¿Te compartieron un enlace o código KronoTask?</span>
+              <span>¿Te compartieron un enlace o código Taskings?</span>
             </label>
             <div className="flex items-center gap-2">
               <input

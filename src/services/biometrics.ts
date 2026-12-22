@@ -46,8 +46,8 @@ export async function registerBiometricCredential(userName: string): Promise<boo
     try {
       // Trigger native Android / iOS System Biometric / Fingerprint / PIN prompt
       await NativeBiometric.verifyIdentity({
-        reason: 'Registrar la huella dactilar o PIN del dispositivo para KronoTask',
-        title: 'Bóveda Biométrica KronoTask',
+        reason: 'Registrar la huella dactilar o PIN del dispositivo para Taskings',
+        title: 'Bóveda Biométrica Taskings',
         subtitle: 'Lector de Huella y PIN del Sistema',
         description: 'Escanear huella dactilar o ingresar PIN configurado en tu Android',
       });
@@ -80,13 +80,13 @@ export async function registerBiometricCredential(userName: string): Promise<boo
       const publicKeyCredentialCreationOptions: PublicKeyCredentialCreationOptions = {
         challenge,
         rp: {
-          name: 'KronoTask Kanban',
+          name: 'Taskings Kanban',
           id: window.location.hostname,
         },
         user: {
           id: userId,
-          name: userName || 'usuario@kronotask',
-          displayName: userName || 'Usuario KronoTask',
+          name: userName || 'usuario@taskings',
+          displayName: userName || 'Usuario Taskings',
         },
         pubKeyCredParams: [
           { alg: -7, type: 'public-key' },
@@ -148,7 +148,7 @@ export async function verifyBiometricCredential(): Promise<boolean> {
       // Trigger native Android System Fingerprint & PIN prompt modal
       await NativeBiometric.verifyIdentity({
         reason: 'Desbloquear acceso a tus tableros y tareas',
-        title: 'Bóveda Biométrica KronoTask',
+        title: 'Bóveda Biométrica Taskings',
         subtitle: 'Autenticación del Sistema',
         description: 'Usa tu huella dactilar o el PIN configurado en tu Android',
       });

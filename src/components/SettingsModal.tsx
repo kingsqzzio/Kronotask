@@ -402,14 +402,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const getExportSlug = () => {
     if (selectedExportBoardId === 'all') {
-      return `chronotask-respaldo-${new Date().toISOString().slice(0, 10)}`;
+      return `taskings-respaldo-${new Date().toISOString().slice(0, 10)}`;
     }
     const boardToExport = boards.find((b) => b.id === selectedExportBoardId);
     const slug = (boardToExport?.name || 'tablero')
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-|-$/g, '');
-    return `chronotask-${slug || 'tablero'}-${new Date().toISOString().slice(0, 10)}`;
+    return `taskings-${slug || 'tablero'}-${new Date().toISOString().slice(0, 10)}`;
   };
 
   const handleDownloadIcs = async (share = false) => {
@@ -1326,7 +1326,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               </div>
                             </div>
                             <p className="text-[11px] text-slate-600 leading-relaxed">
-                              Exporta todas tus fechas, tareas activas y completadas en estándar RFC 5545 listo para abrir en cualquier calendario o restaurar en ChronoTask.
+                              Exporta todas tus fechas, tareas activas y completadas en estándar RFC 5545 listo para abrir en cualquier calendario o restaurar en Taskings.
                             </p>
                           </div>
 
@@ -1513,7 +1513,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <p className="text-[11px] text-slate-500">
                           {importedFileName
                             ? `Archivo cargado: ${importedFileName}`
-                            : 'Admite respaldos completos de ChronoTask (.ctsk) o calendarios externos estándar'}
+                            : 'Admite respaldos completos de Taskings (.ctsk) o calendarios externos estándar'}
                         </p>
                       </div>
 

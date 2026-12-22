@@ -288,7 +288,7 @@ public class AppUpdaterPlugin extends Plugin {
     public void enqueueDownloadManager(PluginCall call) {
         String apkUrl = call.getString("url");
         String idToken = call.getString("idToken");
-        String fileName = call.getString("fileName", "chronotask-update.apk");
+        String fileName = call.getString("fileName", "taskings-update.apk");
         if (apkUrl == null || apkUrl.isEmpty()) {
             call.reject("URL del APK inválida");
             return;
@@ -305,7 +305,7 @@ public class AppUpdaterPlugin extends Plugin {
             if (idToken != null && !idToken.trim().isEmpty() && isKingsHubHost(parsedUri.getHost())) {
                 request.addRequestHeader("Authorization", "Bearer " + idToken.trim());
             }
-            request.setTitle("Actualización ChronoTask");
+            request.setTitle("Actualización Taskings");
             request.setDescription("Descargando nueva versión...");
             request.setMimeType("application/vnd.android.package-archive");
             request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
@@ -418,7 +418,7 @@ public class AppUpdaterPlugin extends Plugin {
                     if (idToken != null && !idToken.trim().isEmpty() && isKingsHubHost(parsedUri.getHost())) {
                         request.addRequestHeader("Authorization", "Bearer " + idToken.trim());
                     }
-                    request.setTitle("Actualización ChronoTask");
+                    request.setTitle("Actualización Taskings");
                     request.setDescription("Descargando nueva versión...");
                     request.setMimeType("application/vnd.android.package-archive");
                     request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);

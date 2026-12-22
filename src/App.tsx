@@ -67,6 +67,7 @@ import {
   runCalendarSyncAllEnabled,
   upsertCalendarEventsIntoTasks,
 } from './services/calendarSync';
+import { getCoreExternalEventId } from './utils/taskDeduplication';
 import { parseIcsContentDetailed } from './utils/icsParser';
 import { deduplicateTaskList } from './utils/taskDeduplication';
 import {
@@ -535,6 +536,26 @@ export default function App() {
     if (currentUserRef.current && realtimeSyncEnabledRef.current) {
       syncSettingsToCloud(currentUserRef.current, { calendarSyncSettings: next });
     }
+  };
+
+  const recordDismissedCalendarTasks = (deletedTasks: TaskItem[]) => {
+    const newKeys: string[] = [];
+    for (const t of deletedTasks) {
+      if (t?.externalSource && t?.externalEventId) {
+        newKeys.push(t.externalEventId);
+        const core = getCoreExternalEventId(t.externalEventId);
+        if (core) newKeys.push(core);
+      }
+    }
+    if (newKeys.length === 0) return;
+    const prevCfg = calendarSyncSettingsRef.current;
+    const merged = Array.from(
+      new Set([...(prevCfg.dismissedEventIds || []), ...newKeys])
+    ).slice(-500);
+    handleCalendarSyncSettingsChange({
+      ...prevCfg,
+      dismissedEventIds: merged,
+    });
   };
   const [supabaseConfiguredState, setSupabaseConfiguredState] = useState<boolean>(() =>
     isSupabaseConfigured()
@@ -1604,7 +1625,7 @@ export default function App() {
     const ownerName =
       currentUserRef.current?.displayName ||
       currentUserRef.current?.email?.split('@')[0] ||
-      'Usuario KronoTask';
+      'Usuario Taskings';
     const existing = sharedBoardsRef.current.find((s) =>
       params.scope === 'master'
         ? s.scope === 'master'
@@ -1682,7 +1703,7 @@ export default function App() {
   const handleJoinShareByInput = async (rawInput: string): Promise<void> => {
     const shareId = extractShareIdFromInput(rawInput) || rawInput.trim();
     if (!shareId) {
-      throw new Error('Ingresa un enlace en vivo de KronoTask o un código sh-...');
+      throw new Error('Ingresa un enlace en vivo de Taskings o un código sh-...');
     }
     const preview = await fetchSharedBoardPreview(shareId);
     if (!preview) {
@@ -2260,7 +2281,12 @@ export default function App() {
         }
       }
 
-      const upsert = upsertCalendarEventsIntoTasks(tasksRef.current, mappedEvents, finalBoardId);
+      const upsert = upsertCalendarEventsIntoTasks(
+        tasksRef.current,
+        mappedEvents,
+        finalBoardId,
+        calendarSyncSettingsRef.current.dismissedEventIds
+      );
       if (upsert.createdCount > 0 || upsert.updatedCount > 0) {
         updateTasks(upsert.nextTasks);
         if (currentUserRef.current && realtimeSyncEnabledRef.current) {
@@ -2284,6 +2310,7 @@ export default function App() {
       targetBoardId: finalBoardId,
       mode: choice.mode,
       scopeCalendarId: choice.pending.feedId,
+      dismissedEventIds: calendarSyncSettingsRef.current.dismissedEventIds,
     });
 
     if (result.createdCount > 0 || result.updatedCount > 0 || result.removedCount > 0) {
@@ -2368,7 +2395,8 @@ export default function App() {
     const upsert = upsertCalendarEventsIntoTasks(
       tasksRef.current,
       events,
-      targetBoardId || resolveTeamsBoardId(boardsRef.current)
+      targetBoardId || resolveTeamsBoardId(boardsRef.current),
+      calendarSyncSettingsRef.current.dismissedEventIds
     );
     if (
       upsert.createdCount > 0 ||
@@ -2787,7 +2815,7 @@ export default function App() {
             {
               id: `comm-rec-${Date.now()}`,
               authorName: 'Sistema de Periodicidad',
-              authorEmail: 'system@chronotask.app',
+              authorEmail: 'system@taskings.app',
               content: `Ciclo generado automáticamente tras completar el anterior.`,
               createdAt: new Date().toISOString(),
             },
@@ -2795,6 +2823,11 @@ export default function App() {
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         };
+        delete extraTask.externalSource;
+        delete extraTask.externalEventId;
+        delete extraTask.externalCalendarId;
+        delete extraTask.externalCalendarName;
+        delete extraTask.lastSyncedAt;
       }
     }
 
@@ -3321,6 +3354,7 @@ export default function App() {
         cancelText: 'Solo esta ocurrencia',
         isDestructive: true,
         onConfirm: () => {
+          recordDismissedCalendarTasks(seriesTasks);
           const updated = tasksRef.current.filter((t) => t.recurrenceSeriesId !== seriesId);
           updateTasks(updated);
           if (currentUser && realtimeSyncEnabled) {
@@ -3333,6 +3367,7 @@ export default function App() {
           setConfirmModal((prev) => ({ ...prev, isOpen: false }));
         },
         onCancel: () => {
+          if (taskToDelete) recordDismissedCalendarTasks([taskToDelete]);
           const remainingInSeries = tasksRef.current.filter(
             (t) => t.id !== taskId && t.recurrenceSeriesId === seriesId
           );
@@ -3367,6 +3402,7 @@ export default function App() {
       cancelText: 'Cancelar',
       isDestructive: true,
       onConfirm: () => {
+        if (taskToDelete) recordDismissedCalendarTasks([taskToDelete]);
         const updated = tasksRef.current.filter((t) => t.id !== taskId);
         updateTasks(updated);
         if (currentUser && realtimeSyncEnabled) {
