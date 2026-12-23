@@ -196,6 +196,8 @@ import {
   CalendarRange,
   RefreshCw,
   Upload,
+  CheckSquare,
+  Trash2,
 } from 'lucide-react';
 
 export default function App() {
@@ -293,6 +295,13 @@ export default function App() {
   const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
   const [waitingModalTask, setWaitingModalTask] = useState<TaskItem | null>(null);
   const [completionModalTask, setCompletionModalTask] = useState<TaskItem | null>(null);
+  const [isSelectionMode, setIsSelectionMode] = useState(false);
+  const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
+  const selectedTaskIdSet = useMemo(() => new Set(selectedTaskIds), [selectedTaskIds]);
+  const validSelectedTaskIds = useMemo(
+    () => selectedTaskIds.filter((id) => tasks.some((t) => t.id === id)),
+    [selectedTaskIds, tasks]
+  );
   const [confirmModal, setConfirmModal] = useState<{
     isOpen: boolean;
     title: string;
@@ -2040,6 +2049,9 @@ export default function App() {
       priority: ev.priority,
       type: ev.type,
       tags: ev.tags,
+      status: ev.kronoStatus,
+      completedAt: ev.completedAt,
+      completionOutcome: ev.completionOutcome,
     }));
 
     setPendingIcsImport({
@@ -2079,6 +2091,9 @@ export default function App() {
       priority: ev.priority,
       type: ev.type,
       tags: ev.tags,
+      status: ev.kronoStatus,
+      completedAt: ev.completedAt,
+      completionOutcome: ev.completionOutcome,
     }));
 
     setPendingIcsImport({
@@ -2873,9 +2888,10 @@ export default function App() {
           recurrence: updatedRecurrence,
           completedAt: newStatus === 'done' ? (completionDate || new Date().toISOString()) : null,
           completionOutcome: newStatus === 'done' ? (completionOutcome || 'completed') : null,
-          sharedLocalCompleted: t.sharedSourceId
-            ? newStatus === 'done'
-            : t.sharedLocalCompleted,
+          sharedLocalCompleted:
+            t.sharedSourceId || t.externalSource
+              ? newStatus === 'done'
+              : t.sharedLocalCompleted,
           updatedAt: new Date().toISOString(),
         };
       }
@@ -3408,6 +3424,87 @@ export default function App() {
         if (currentUser && realtimeSyncEnabled) {
           deleteSingleTaskFromCloud(currentUser, taskId);
         }
+        setConfirmModal((prev) => ({ ...prev, isOpen: false }));
+      },
+    });
+  };
+
+  const handleToggleSelectTask = (taskId: string) => {
+    setSelectedTaskIds((prev) =>
+      prev.includes(taskId) ? prev.filter((id) => id !== taskId) : [...prev, taskId]
+    );
+  };
+
+  const handleToggleSelectMany = (taskIds: string[], select: boolean) => {
+    if (taskIds.length === 0) return;
+    setSelectedTaskIds((prev) => {
+      if (select) {
+        const merged = new Set([...prev, ...taskIds]);
+        return Array.from(merged);
+      }
+      const removeSet = new Set(taskIds);
+      return prev.filter((id) => !removeSet.has(id));
+    });
+  };
+
+  const handleExitSelectionMode = () => {
+    setIsSelectionMode(false);
+    setSelectedTaskIds([]);
+  };
+
+  const handleDeleteMultipleTasks = (taskIdsToDelete: string[]) => {
+    const deleteSet = new Set(taskIdsToDelete);
+    const targets = tasksRef.current.filter((t) => deleteSet.has(t.id));
+    if (targets.length === 0) return;
+
+    const hasExternalCalendarTasks = targets.some((t) => Boolean(t.externalSource));
+    setConfirmModal({
+      isOpen: true,
+      title: `Eliminar ${targets.length} ${targets.length === 1 ? 'tarea' : 'tareas'}`,
+      message: `¿Estás seguro de que deseas eliminar permanentemente ${targets.length} ${
+        targets.length === 1 ? 'tarea seleccionada' : 'tareas seleccionadas'
+      }?${
+        hasExternalCalendarTasks
+          ? ' Los eventos importados de calendarios externos no volverán a aparecer al sincronizar.'
+          : ''
+      }`,
+      confirmText: `Eliminar (${targets.length})`,
+      cancelText: 'Cancelar',
+      isDestructive: true,
+      onConfirm: () => {
+        recordDismissedCalendarTasks(targets);
+        targets.forEach((t) => clearTaskNotificationCache(t.id));
+
+        const affectedSeriesIds = new Set(
+          targets.map((t) => t.recurrenceSeriesId).filter((s): s is string => Boolean(s))
+        );
+
+        let updated = tasksRef.current.filter((t) => !deleteSet.has(t.id));
+        const updatedLoneSiblings: TaskItem[] = [];
+
+        if (affectedSeriesIds.size > 0) {
+          affectedSeriesIds.forEach((seriesId) => {
+            const remaining = updated.filter((t) => t.recurrenceSeriesId === seriesId);
+            if (remaining.length === 1) {
+              const lone = { ...remaining[0] };
+              delete lone.recurrenceSeriesId;
+              delete lone.recurrenceIndex;
+              delete lone.recurrenceTotal;
+              updatedLoneSiblings.push(lone);
+              updated = updated.map((t) => (t.id === lone.id ? lone : t));
+            }
+          });
+        }
+
+        updateTasks(updated);
+        if (currentUser && realtimeSyncEnabled) {
+          syncTaskMutationsBatch(
+            currentUser,
+            updatedLoneSiblings,
+            targets.map((t) => t.id)
+          );
+        }
+        handleExitSelectionMode();
         setConfirmModal((prev) => ({ ...prev, isOpen: false }));
       },
     });
@@ -4420,6 +4517,31 @@ export default function App() {
               )}
             </div>
 
+            {/* Multi-Select Mode Toggle (Matriz, Tabla, Historial) */}
+            {(viewMode === 'eisenhower' || viewMode === 'table' || viewMode === 'history') && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (isSelectionMode) {
+                    handleExitSelectionMode();
+                  } else {
+                    setIsSelectionMode(true);
+                  }
+                }}
+                className={`p-1.5 sm:px-2.5 sm:py-1.5 rounded-xl border transition-colors cursor-pointer shrink-0 flex items-center gap-1.5 text-xs font-bold ${
+                  isSelectionMode
+                    ? 'bg-blue-600 border-blue-600 text-white shadow-xs'
+                    : 'bg-white/90 border-slate-200 text-slate-600 hover:bg-slate-50'
+                }`}
+                title={isSelectionMode ? 'Salir de selección múltiple' : 'Seleccionar múltiples tareas para eliminar'}
+              >
+                <CheckSquare className={`w-3.5 h-3.5 ${isSelectionMode ? 'text-white' : 'text-blue-600'}`} />
+                <span className="text-[11px] hidden sm:inline">
+                  {isSelectionMode ? 'Listo' : 'Seleccionar'}
+                </span>
+              </button>
+            )}
+
             {/* Quick Semáforo modal trigger button */}
             <button
               type="button"
@@ -4465,6 +4587,10 @@ export default function App() {
             }}
             onStatusChange={handleTaskStatusChange}
             bgTone={bgTone}
+            selectionMode={isSelectionMode}
+            selectedTaskIds={selectedTaskIdSet}
+            onToggleSelectTask={handleToggleSelectTask}
+            onToggleSelectMany={handleToggleSelectMany}
           />
         )}
 
@@ -4514,6 +4640,10 @@ export default function App() {
             filterPriority={filterPriority}
             filterType={filterType}
             filterTag={filterTag}
+            selectionMode={isSelectionMode}
+            selectedTaskIds={selectedTaskIdSet}
+            onToggleSelectTask={handleToggleSelectTask}
+            onToggleSelectMany={handleToggleSelectMany}
             onSelectTask={(task) => {
               setSelectedTask(task);
               setIsTaskModalOpen(true);
@@ -4626,6 +4756,10 @@ export default function App() {
               setIsTaskModalOpen(true);
             }}
             onReopenTask={(taskId) => handleTaskStatusChange(taskId, 'todo')}
+            selectionMode={isSelectionMode}
+            selectedTaskIds={selectedTaskIdSet}
+            onToggleSelectTask={handleToggleSelectTask}
+            onToggleSelectMany={handleToggleSelectMany}
           />
         )}
 
@@ -4645,21 +4779,82 @@ export default function App() {
         )}
       </main>
 
+      {/* Multi-Select Floating Action Bar */}
+      {isSelectionMode && (viewMode === 'eisenhower' || viewMode === 'table' || viewMode === 'history') && (
+        <div className="fixed bottom-16 md:bottom-6 left-3 right-3 sm:left-1/2 sm:-translate-x-1/2 sm:w-auto sm:min-w-[440px] max-w-xl z-[45] bg-slate-900/95 backdrop-blur-md text-white rounded-2xl border border-slate-700/80 shadow-2xl px-3.5 py-2.5 flex items-center justify-between gap-2.5 animate-in fade-in slide-in-from-bottom-2 duration-150">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="inline-flex items-center justify-center min-w-[26px] h-6 px-2 rounded-lg bg-blue-600 text-white text-xs font-black tabular-nums shrink-0">
+              {validSelectedTaskIds.length}
+            </span>
+            <span className="text-xs font-bold truncate">
+              {validSelectedTaskIds.length === 1 ? 'tarea seleccionada' : 'tareas seleccionadas'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {validSelectedTaskIds.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setSelectedTaskIds([])}
+                className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-slate-200 bg-slate-800 hover:bg-slate-700 transition-colors cursor-pointer"
+              >
+                Limpiar
+              </button>
+            ) : (
+              (() => {
+                const candidateTasks = viewMode === 'history' ? completedTasks : filteredActiveTasks;
+                if (candidateTasks.length === 0) return null;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSelectMany(candidateTasks.map((t) => t.id), true)}
+                    className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-slate-200 bg-slate-800 hover:bg-slate-700 transition-colors cursor-pointer"
+                  >
+                    Selec. todas
+                  </button>
+                );
+              })()
+            )}
+
+            <button
+              type="button"
+              disabled={validSelectedTaskIds.length === 0}
+              onClick={() => handleDeleteMultipleTasks(validSelectedTaskIds)}
+              className="px-3 py-1.5 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 disabled:opacity-40 disabled:cursor-not-allowed text-white flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Eliminar</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExitSelectionMode}
+              className="p-1.5 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+              title="Salir de selección"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Floating Action Button (FAB) for Pocket Quick Add */}
-      <button
-        type="button"
-        onClick={() => {
-          const targetBoard = currentBoardId === 'master' ? (boards[0]?.id || 'board-work') : currentBoardId;
-          setSelectedTask(null);
-          setInitialStatusForNewTask('todo');
-          setInitialBoardForNewTask(targetBoard);
-          setIsTaskModalOpen(true);
-        }}
-        className="fixed bottom-18 right-4 md:bottom-6 md:right-8 z-40 w-12 h-12 rounded-full bg-blue-600 hover:bg-blue-700 text-white shadow-xl shadow-blue-300 flex items-center justify-center cursor-pointer transition-transform active:scale-95"
-        title="Crear nueva tarea"
-      >
-        <Plus className="w-6 h-6" />
-      </button>
+      {!(isSelectionMode && (viewMode === 'eisenhower' || viewMode === 'table' || viewMode === 'history')) && (
+        <button
+          type="button"
+          onClick={() => {
+            const targetBoard = currentBoardId === 'master' ? (boards[0]?.id || 'board-work') : currentBoardId;
+            setSelectedTask(null);
+            setInitialStatusForNewTask('todo');
+            setInitialBoardForNewTask(targetBoard);
+            setIsTaskModalOpen(true);
+          }}
+          className="fixed bottom-18 right-4 md:bottom-6 md:right-8 z-40 w-12 h-12 rounded-full bg-blue-600 hover:bg-blue-700 text-white shadow-xl shadow-blue-300 flex items-center justify-center cursor-pointer transition-transform active:scale-95"
+          title="Crear nueva tarea"
+        >
+          <Plus className="w-6 h-6" />
+        </button>
+      )}
 
       {/* Mobile Pocket Bottom Navigation Bar */}
       <nav className={`md:hidden fixed bottom-0 left-0 right-0 z-40 ${

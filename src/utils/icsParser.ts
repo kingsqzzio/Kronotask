@@ -84,6 +84,22 @@ function isCancelledEventTitle(rawTitle?: string): boolean {
   return /^(?:cancelad[oa]|cancell?ed)\s*(?:[:\-–]|$)/i.test(clean);
 }
 
+export type TitleStatusPrefixKind = 'followup' | 'completed';
+
+export function detectTitleStatusPrefix(
+  rawTitle?: string
+): { kind: TitleStatusPrefixKind; status: TaskStatus } | null {
+  const clean = (rawTitle || '').replace(/^[\s\u200B\uFEFF]+/, '');
+  if (!clean) return null;
+  if (/^(?:✅|✔️|☑️|✔|☑)\uFE0F?/u.test(clean)) {
+    return { kind: 'completed', status: 'done' };
+  }
+  if (/^🚩\uFE0F?/u.test(clean)) {
+    return { kind: 'followup', status: 'todo' };
+  }
+  return null;
+}
+
 const WINDOWS_TO_IANA_TZ: Record<string, string> = {
   'UTC': 'UTC',
   'Coordinated Universal Time': 'UTC',
@@ -249,18 +265,22 @@ function extractCommonEventFields(current: Record<string, RawIcsProp>) {
 
   const rawStatus = (current['X-KRONOTASK-STATUS']?.value || '').trim();
   const stdStatus = (current.STATUS?.value || '').trim().toUpperCase();
+  const prefixStatus = detectTitleStatusPrefix(title);
   const kronoStatus: TaskStatus | undefined =
     rawStatus && ['todo', 'in_progress', 'waiting', 'in_review', 'done'].includes(rawStatus)
       ? (rawStatus as TaskStatus)
       : stdStatus === 'COMPLETED'
       ? 'done'
-      : undefined;
+      : prefixStatus?.status;
 
   const completedAtRaw = (current['X-KRONOTASK-COMPLETED-AT']?.value || '').trim();
   const completedProp = current.COMPLETED
     ? parseIcsDateValue(current.COMPLETED.value, current.COMPLETED.params)?.date.toISOString()
     : undefined;
-  const completedAt = completedAtRaw || completedProp || (kronoStatus === 'done' ? new Date().toISOString() : undefined);
+  const completedAt =
+    completedAtRaw ||
+    completedProp ||
+    (kronoStatus === 'done' && !prefixStatus ? new Date().toISOString() : undefined);
 
   const outcomeRaw = (current['X-KRONOTASK-OUTCOME']?.value || '').trim();
   const completionOutcome: 'completed' | 'missed' | undefined =
@@ -282,6 +302,14 @@ function extractCommonEventFields(current: Record<string, RawIcsProp>) {
     } catch {
       // ignore invalid tags
     }
+  }
+
+  if (prefixStatus?.kind === 'followup') {
+    const mergedTags = Array.isArray(tags) ? [...tags] : [];
+    if (!mergedTags.some((t) => t.toLowerCase() === 'seguimiento')) {
+      mergedTags.push('Seguimiento');
+    }
+    tags = mergedTags;
   }
 
   return {
@@ -330,11 +358,16 @@ function parseStartAndEnd(current: Record<string, RawIcsProp>): { startDate: Dat
   return { startDate: startParsed.date, endDate, isAllDay: startParsed.isAllDay };
 }
 
+export interface ParseIcsOptions {
+  alwaysIncludeEventIds?: Set<string>;
+}
+
 export function parseIcsContentDetailed(
   icsRaw: string,
   calendarName: string,
   windowStartMs: number,
-  windowEndMs: number
+  windowEndMs: number,
+  options?: ParseIcsOptions
 ): ParsedIcsResult {
   const lines = unfoldIcsLines(icsRaw);
   const rawEvents: RawVEvent[] = [];
@@ -504,12 +537,18 @@ export function parseIcsContentDetailed(
         );
 
         const occEndMs = ms + durationMs;
-        if (!isExcludedByExdate && !hasOverride && occEndMs >= windowStartMs) {
+        const occExternalId = `${baseUid}::${occDateTag}`;
+        const isFollowUp = detectTitleStatusPrefix(fields.title)?.kind === 'followup';
+        const isKnownOcc = Boolean(options?.alwaysIncludeEventIds?.has(occExternalId));
+        if (!isExcludedByExdate && !hasOverride && (isFollowUp || isKnownOcc || occEndMs >= windowStartMs)) {
+          const occEndIso = new Date(occEndMs).toISOString();
           events.push({
-            externalEventId: `${baseUid}::${occDateTag}`,
+            externalEventId: occExternalId,
             ...fields,
+            completedAt:
+              fields.kronoStatus === 'done' ? fields.completedAt || occEndIso : null,
             startDate: new Date(ms).toISOString(),
-            endDate: new Date(occEndMs).toISOString(),
+            endDate: occEndIso,
             calendarName: calTitle,
           });
         }
@@ -527,12 +566,17 @@ export function parseIcsContentDetailed(
     } else {
       const ms = startDate.getTime();
       const endMs = endDate.getTime();
-      if (endMs >= windowStartMs && ms <= windowEndMs) {
+      const isFollowUp = detectTitleStatusPrefix(fields.title)?.kind === 'followup';
+      const isKnownSingle = Boolean(options?.alwaysIncludeEventIds?.has(baseUid));
+      if (isFollowUp || isKnownSingle || (endMs >= windowStartMs && ms <= windowEndMs)) {
+        const endIso = endDate.toISOString();
         events.push({
           externalEventId: baseUid,
           ...fields,
+          completedAt:
+            fields.kronoStatus === 'done' ? fields.completedAt || endIso : null,
           startDate: startDate.toISOString(),
-          endDate: endDate.toISOString(),
+          endDate: endIso,
           calendarName: calTitle,
         });
       }
@@ -548,13 +592,19 @@ export function parseIcsContentDetailed(
 
       const ms = dtInfo.startDate.getTime();
       const endMs = dtInfo.endDate.getTime();
-      if (endMs >= windowStartMs && ms <= windowEndMs) {
-        const fields = extractCommonEventFields(ov.raw.props);
+      const fields = extractCommonEventFields(ov.raw.props);
+      const ovExternalId = `${uid}::${ov.recOccDateTag}`;
+      const isFollowUp = detectTitleStatusPrefix(fields.title)?.kind === 'followup';
+      const isKnownOv = Boolean(options?.alwaysIncludeEventIds?.has(ovExternalId));
+      if (isFollowUp || isKnownOv || (endMs >= windowStartMs && ms <= windowEndMs)) {
+        const endIso = dtInfo.endDate.toISOString();
         events.push({
-          externalEventId: `${uid}::${ov.recOccDateTag}`,
+          externalEventId: ovExternalId,
           ...fields,
+          completedAt:
+            fields.kronoStatus === 'done' ? fields.completedAt || endIso : null,
           startDate: dtInfo.startDate.toISOString(),
-          endDate: dtInfo.endDate.toISOString(),
+          endDate: endIso,
           calendarName: calTitle,
         });
       }

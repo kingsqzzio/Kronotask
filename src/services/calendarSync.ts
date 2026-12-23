@@ -5,13 +5,19 @@ import {
   IcsFeedSource,
   IcsImportMode,
   TaskItem,
+  TaskStatus,
 } from '../types';
 import {
   clearGoogleCalendarAccessToken,
   getGoogleCalendarAccessToken,
   getServerAuthToken,
 } from './firebase';
-import { DetectedOriginBoard, parseIcsContent, parseIcsContentDetailed } from '../utils/icsParser';
+import {
+  DetectedOriginBoard,
+  detectTitleStatusPrefix,
+  parseIcsContent,
+  parseIcsContentDetailed,
+} from '../utils/icsParser';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { clearTaskNotificationCache } from './notifications';
 import {
@@ -37,6 +43,9 @@ export interface ExternalCalendarEvent {
   priority?: string;
   type?: string;
   tags?: string[];
+  status?: TaskStatus;
+  completedAt?: string | null;
+  completionOutcome?: 'completed' | 'missed' | null;
 }
 
 export interface CalendarSyncRunResult {
@@ -310,7 +319,8 @@ export interface FetchedIcsFeedDetailed {
 export async function fetchIcsFeedDetailed(
   feed: IcsFeedSource,
   startIso: string,
-  endIso: string
+  endIso: string,
+  alwaysIncludeCoreEventIds?: Set<string>
 ): Promise<FetchedIcsFeedDetailed> {
   if (!feed.url) {
     return { events: [], cancelledEventIds: [], cancelledUidPrefixes: [], originBoards: [] };
@@ -322,7 +332,8 @@ export async function fetchIcsFeedDetailed(
     rawContent,
     feed.name || 'Calendario ICS',
     new Date(startIso).getTime(),
-    new Date(endIso).getTime()
+    new Date(endIso).getTime(),
+    alwaysIncludeCoreEventIds ? { alwaysIncludeEventIds: alwaysIncludeCoreEventIds } : undefined
   );
 
   return {
@@ -342,6 +353,9 @@ export async function fetchIcsFeedDetailed(
       priority: ev.priority,
       type: ev.type,
       tags: ev.tags,
+      status: ev.kronoStatus,
+      completedAt: ev.completedAt,
+      completionOutcome: ev.completionOutcome,
     })),
     cancelledEventIds: parsed.cancelledEventIds.map((id) => `${feed.id}::${id}`),
     cancelledUidPrefixes: parsed.cancelledUidPrefixes.map((p) => `${feed.id}::${p}`),
@@ -386,6 +400,9 @@ export function parseLocalIcsFileToEvents(
     priority: ev.priority,
     type: ev.type,
     tags: ev.tags,
+    status: ev.kronoStatus,
+    completedAt: ev.completedAt,
+    completionOutcome: ev.completionOutcome,
   }));
 
   return deduplicateExternalEvents(mapped);
@@ -564,6 +581,58 @@ export function upsertCalendarEventsIntoTasks(
     if (existingIdx !== undefined) {
       const current = nextTasks[existingIdx];
       const nextBoardId = current.boardId || ev.targetBoardId || fallbackBoardId;
+      const titlePrefix = detectTitleStatusPrefix(ev.title);
+      const externalStatus = ev.status || titlePrefix?.status;
+      const externalSaysDone = externalStatus === 'done';
+      const externalSaysFollowUp = titlePrefix?.kind === 'followup';
+      const isLocallyCompleted =
+        current.status === 'done' || Boolean(current.sharedLocalCompleted);
+      const remoteReopened =
+        externalStatus === 'todo' &&
+        current.status === 'done' &&
+        !current.sharedLocalCompleted &&
+        detectTitleStatusPrefix(current.title)?.kind === 'completed';
+
+      const nextStatus: TaskStatus = externalSaysDone
+        ? 'done'
+        : remoteReopened
+        ? 'todo'
+        : isLocallyCompleted
+        ? 'done'
+        : current.status;
+
+      const nextCompletedAt =
+        nextStatus === 'done'
+          ? current.completedAt || ev.completedAt || nowIso
+          : null;
+      const nextCompletionOutcome =
+        nextStatus === 'done'
+          ? current.completionOutcome || ev.completionOutcome || 'completed'
+          : null;
+
+      const existingTags = Array.isArray(current.tags) ? current.tags : [];
+      let nextTags = existingTags;
+      const shouldHaveFollowUpTag =
+        externalSaysFollowUp ||
+        Boolean(ev.tags?.some((tag) => tag.toLowerCase() === 'seguimiento'));
+      if (
+        nextStatus !== 'done' &&
+        shouldHaveFollowUpTag &&
+        !existingTags.some((tag) => tag.toLowerCase() === 'seguimiento')
+      ) {
+        nextTags = [...existingTags, 'Seguimiento'];
+      } else if (
+        externalSaysDone &&
+        existingTags.some((tag) => tag.toLowerCase() === 'seguimiento')
+      ) {
+        nextTags = existingTags.filter((tag) => tag.toLowerCase() !== 'seguimiento');
+      }
+
+      const statusChanged = current.status !== nextStatus;
+      const tagsChanged =
+        nextTags.length !== existingTags.length ||
+        nextTags.some((tag, i) => tag !== existingTags[i]);
+
       const hasChanges =
         current.title !== ev.title ||
         current.description !== ev.description ||
@@ -571,18 +640,22 @@ export function upsertCalendarEventsIntoTasks(
         current.endDate !== ev.endDate ||
         (current.meetingUrl || '') !== (ev.meetingUrl || '') ||
         (current.externalCalendarName || '') !== ev.externalCalendarName ||
-        current.externalEventId !== ev.externalEventId;
+        current.externalEventId !== ev.externalEventId ||
+        statusChanged ||
+        tagsChanged;
 
       if (hasChanges) {
         const datesChanged = current.startDate !== ev.startDate || current.endDate !== ev.endDate;
-        const isLocallyCompleted =
-          current.status === 'done' || Boolean(current.sharedLocalCompleted);
+        const transitionedToDone = current.status !== 'done' && nextStatus === 'done';
         const updatedTask: TaskItem = {
           ...current,
           boardId: nextBoardId,
           title: ev.title,
           description: ev.description,
-          status: isLocallyCompleted ? 'done' : current.status,
+          status: nextStatus,
+          completedAt: nextCompletedAt,
+          completionOutcome: nextCompletionOutcome,
+          tags: nextTags,
           startDate: ev.startDate,
           endDate: ev.endDate,
           meetingUrl: ev.meetingUrl || current.meetingUrl,
@@ -590,12 +663,20 @@ export function upsertCalendarEventsIntoTasks(
           externalEventId: ev.externalEventId,
           externalCalendarId: ev.externalCalendarId || current.externalCalendarId,
           externalCalendarName: ev.externalCalendarName || current.externalCalendarName,
-          sharedLocalCompleted: isLocallyCompleted ? true : current.sharedLocalCompleted,
+          sharedLocalCompleted:
+            nextStatus === 'done'
+              ? transitionedToDone && externalSaysDone
+                ? false
+                : current.sharedLocalCompleted
+              : false,
           lastSyncedAt: nowIso,
-          updatedAt: isLocallyCompleted ? current.updatedAt : nowIso,
+          updatedAt:
+            nextStatus === 'done' && current.status === 'done' && !statusChanged
+              ? current.updatedAt
+              : nowIso,
         };
         nextTasks[existingIdx] = updatedTask;
-        if (datesChanged && !isLocallyCompleted) {
+        if ((datesChanged && nextStatus !== 'done') || transitionedToDone) {
           clearTaskNotificationCache(updatedTask.id);
         }
         changedTasks.push(updatedTask);
@@ -605,26 +686,43 @@ export function upsertCalendarEventsIntoTasks(
       }
     } else {
       const safeSlug = getCoreExternalEventId(ev.externalEventId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'evt';
+      const titlePrefix = detectTitleStatusPrefix(ev.title);
+      const initialStatus: TaskStatus = ev.status || titlePrefix?.status || 'todo';
+      const initialTags = Array.isArray(ev.tags) ? [...ev.tags] : [];
+      if (
+        initialStatus !== 'done' &&
+        titlePrefix?.kind === 'followup' &&
+        !initialTags.some((tag) => tag.toLowerCase() === 'seguimiento')
+      ) {
+        initialTags.push('Seguimiento');
+      }
       const newTask: TaskItem = {
         id: `task-cal-${ev.source}-${Date.now()}-${createdCount}-${safeSlug}`,
         boardId: ev.targetBoardId || fallbackBoardId,
         title: ev.title,
         description: ev.description,
-        status: 'todo',
+        status: initialStatus,
         startDate: ev.startDate,
         endDate: ev.endDate,
+        completedAt:
+          initialStatus === 'done' ? ev.completedAt || ev.endDate || nowIso : null,
+        completionOutcome:
+          initialStatus === 'done' ? ev.completionOutcome || 'completed' : null,
         priority: ev.priority || 'media',
         type: ev.type || 'evento',
-        tags: ev.tags || [],
+        tags: initialTags,
         attachments: [],
         comments: [],
-        reminders: [
-          {
-            id: `rem-15-${Date.now()}-${createdCount}`,
-            offsetMinutes: 15,
-            label: '15 min antes',
-          },
-        ],
+        reminders:
+          initialStatus === 'done'
+            ? []
+            : [
+                {
+                  id: `rem-15-${Date.now()}-${createdCount}`,
+                  offsetMinutes: 15,
+                  label: '15 min antes',
+                },
+              ],
         externalSource: ev.source,
         externalEventId: ev.externalEventId,
         externalCalendarId: ev.externalCalendarId,
@@ -765,7 +863,14 @@ export async function runCalendarSyncAllEnabled(params: {
     for (const feed of settings.ics.feeds) {
       if (!feed.enabled || !feed.url) continue;
       try {
-        const detailed = await fetchIcsFeedDetailed(feed, startIso, endIso);
+        const knownIdsForFeed = new Set<string>();
+        for (const t of tasks) {
+          if (t.externalSource === 'ics' && t.externalCalendarId === feed.id && t.externalEventId) {
+            const coreId = getCoreExternalEventId(t.externalEventId);
+            if (coreId) knownIdsForFeed.add(coreId);
+          }
+        }
+        const detailed = await fetchIcsFeedDetailed(feed, startIso, endIso, knownIdsForFeed);
         collectedEvents.push(...detailed.events);
         succeededIcsFeeds.set(feed.id, {
           activeEventIds: new Set(detailed.events.map((ev) => ev.externalEventId)),

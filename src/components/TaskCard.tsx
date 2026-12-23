@@ -6,6 +6,7 @@ import { formatRecurrenceLabel } from '../utils/recurrence';
 import { PriorityIcon } from './PriorityIcon';
 import { formatShortDateWithDayInitial } from '../utils/dateFormat';
 import {
+  Check,
   CheckCircle2,
   Paperclip,
   Repeat,
@@ -58,6 +59,9 @@ interface TaskCardProps {
   onStatusChange: (taskId: string, newStatus: TaskItem['status']) => void;
   onDragStart?: (e: React.DragEvent, taskId: string) => void;
   bgTone?: BackgroundTone;
+  selectionMode?: boolean;
+  isSelected?: boolean;
+  onToggleSelection?: (taskId: string) => void;
 }
 
 export const TaskCard: React.FC<TaskCardProps> = ({
@@ -71,6 +75,9 @@ export const TaskCard: React.FC<TaskCardProps> = ({
   onStatusChange,
   onDragStart,
   bgTone = 'cream',
+  selectionMode = false,
+  isSelected = false,
+  onToggleSelection,
 }) => {
   const isDone = task.status === 'done';
   const isMissed = isDone && task.completionOutcome === 'missed';
@@ -157,28 +164,60 @@ export const TaskCard: React.FC<TaskCardProps> = ({
 
   return (
     <div
-      draggable
-      onDragStart={(e) => onDragStart && onDragStart(e, task.id)}
-      onClick={() => onSelect(task)}
-      className={`group relative rounded-lg border px-2 py-1 transition-all duration-150 hover:shadow-2xs cursor-pointer select-none active:scale-[0.99] animate-in fade-in duration-200 ${getCardColorClass()}`}
-      title="Toca para ver o editar la información completa"
+      draggable={!selectionMode}
+      onDragStart={(e) => {
+        if (selectionMode) return;
+        if (onDragStart) onDragStart(e, task.id);
+      }}
+      onClick={() => {
+        if (selectionMode && onToggleSelection) {
+          onToggleSelection(task.id);
+          return;
+        }
+        onSelect(task);
+      }}
+      className={`group relative rounded-lg border px-2 py-1 transition-all duration-150 hover:shadow-2xs cursor-pointer select-none active:scale-[0.99] animate-in fade-in duration-200 ${getCardColorClass()} ${
+        selectionMode && isSelected
+          ? 'ring-2 ring-blue-600 border-blue-500 bg-blue-50/70'
+          : ''
+      }`}
+      title={
+        selectionMode
+          ? isSelected
+            ? 'Toca para deseleccionar'
+            : 'Toca para seleccionar'
+          : 'Toca para ver o editar la información completa'
+      }
     >
       {/* Fila 1 (Arriba): Checkbox + Nombre Completo de la Tarea + Fecha Inicio */}
       <div className="flex items-center gap-1.5 min-w-0">
-        <button
-          type="button"
-          onClick={handleComplete}
-          className={`shrink-0 p-0 transition-colors cursor-pointer ${
-            isMissed
-              ? 'text-rose-600 hover:text-rose-700'
-              : isDone
-              ? 'text-emerald-600 hover:text-emerald-700'
-              : 'text-slate-300 hover:text-emerald-600'
-          }`}
-          title={isDone ? (isMissed ? 'No Cumplida (Vencida). Clic para reabrir.' : 'Completada. Clic para reabrir.') : 'Marcar como completada'}
-        >
-          {isMissed ? <XCircle className="w-3.5 h-3.5" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-        </button>
+        {selectionMode ? (
+          <span
+            aria-hidden="true"
+            className={`shrink-0 w-4 h-4 rounded border flex items-center justify-center transition-colors ${
+              isSelected
+                ? 'bg-blue-600 border-blue-600 text-white'
+                : 'bg-white border-slate-300 text-transparent'
+            }`}
+          >
+            <Check className="w-3 h-3 stroke-[3]" />
+          </span>
+        ) : (
+          <button
+            type="button"
+            onClick={handleComplete}
+            className={`shrink-0 p-0 transition-colors cursor-pointer ${
+              isMissed
+                ? 'text-rose-600 hover:text-rose-700'
+                : isDone
+                ? 'text-emerald-600 hover:text-emerald-700'
+                : 'text-slate-300 hover:text-emerald-600'
+            }`}
+            title={isDone ? (isMissed ? 'No Cumplida (Vencida). Clic para reabrir.' : 'Completada. Clic para reabrir.') : 'Marcar como completada'}
+          >
+            {isMissed ? <XCircle className="w-3.5 h-3.5" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+          </button>
+        )}
 
         <h3
           className={`text-xs font-bold leading-tight break-words flex-1 min-w-0 ${

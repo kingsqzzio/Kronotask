@@ -431,13 +431,23 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
 
           {/* Event Preview */}
           <div className="pt-3 border-t border-slate-100 space-y-2">
-            <div className="flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
-              <span className="font-semibold text-slate-700 flex items-center gap-1.5">
-                <Calendar className="w-3.5 h-3.5 text-slate-500" />
-                Vista previa de elementos detectados
-              </span>
-              <span>{pending.events.length} activos</span>
-            </div>
+            {(() => {
+              const completedPreviewCount = pending.events.filter((e) => e.status === 'done').length;
+              const activePreviewCount = pending.events.length - completedPreviewCount;
+              return (
+                <div className="flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
+                  <span className="font-semibold text-slate-700 flex items-center gap-1.5">
+                    <Calendar className="w-3.5 h-3.5 text-slate-500" />
+                    Vista previa de elementos detectados
+                  </span>
+                  <span>
+                    {completedPreviewCount > 0
+                      ? `${activePreviewCount} activos · ${completedPreviewCount} completados`
+                      : `${pending.events.length} activos`}
+                  </span>
+                </div>
+              );
+            })()}
 
             {previewEvents.length === 0 ? (
               <p className="text-xs text-slate-500 py-2">
@@ -447,10 +457,26 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
               <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl bg-slate-50/50">
                 {previewEvents.map((ev) => (
                   <div key={ev.externalEventId} className="px-3 py-2 flex items-center justify-between gap-3 text-xs">
-                    <div className="min-w-0 truncate">
-                      <span className="font-semibold text-slate-800">{ev.title}</span>
+                    <div className="min-w-0 truncate flex items-center gap-1.5">
+                      <span
+                        className={`font-semibold ${
+                          ev.status === 'done' ? 'line-through text-slate-400' : 'text-slate-800'
+                        }`}
+                      >
+                        {ev.title}
+                      </span>
+                      {ev.status === 'done' && (
+                        <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
+                          Completada
+                        </span>
+                      )}
+                      {ev.status !== 'done' && ev.tags?.includes('Seguimiento') && (
+                        <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
+                          Seguimiento
+                        </span>
+                      )}
                       {ev.originBoardName && (
-                        <span className="text-[11px] text-slate-500 ml-1.5">· {ev.originBoardName}</span>
+                        <span className="text-[11px] text-slate-500 ml-1">· {ev.originBoardName}</span>
                       )}
                     </div>
                     <span className="text-[11px] text-slate-500 shrink-0 tabular-nums">

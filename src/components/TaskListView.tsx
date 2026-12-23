@@ -23,6 +23,7 @@ import {
   AlertTriangle,
   Zap,
   XCircle,
+  Minus,
 } from 'lucide-react';
 
 interface TaskListViewProps {
@@ -34,6 +35,10 @@ interface TaskListViewProps {
   onSelectTask: (task: TaskItem) => void;
   onStatusChange: (taskId: string, newStatus: TaskStatus) => void;
   bgTone?: BackgroundTone;
+  selectionMode?: boolean;
+  selectedTaskIds?: Set<string>;
+  onToggleSelectTask?: (taskId: string) => void;
+  onToggleSelectMany?: (taskIds: string[], select: boolean) => void;
 }
 
 type DeliveryFilterType = 'all' | 'overdue' | 'this_week' | 'next_week' | 'this_month';
@@ -47,6 +52,10 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
   onSelectTask,
   onStatusChange,
   bgTone = 'cream',
+  selectionMode = false,
+  selectedTaskIds,
+  onToggleSelectTask,
+  onToggleSelectMany,
 }) => {
   const [deliveryFilter, setDeliveryFilter] = useState<DeliveryFilterType>('all');
   const [completionFilter, setCompletionFilter] = useState<'all' | 'pending' | 'done'>('all');
@@ -240,6 +249,22 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
     return sortTasksByPriorityAndUrgency(filteredTasks, allPriorities);
   }, [filteredTasks, allPriorities]);
 
+  const visibleSelectableIds = useMemo(() => {
+    const ids: string[] = [];
+    sortedTasks.forEach((t) => {
+      const entry = entryByDisplayId.get(t.id);
+      const cycles = entry?.cycles || [t];
+      cycles.forEach((c) => ids.push(c.id));
+    });
+    return Array.from(new Set(ids));
+  }, [sortedTasks, entryByDisplayId]);
+
+  const allVisibleSelected =
+    visibleSelectableIds.length > 0 &&
+    visibleSelectableIds.every((id) => selectedTaskIds?.has(id));
+  const someVisibleSelected =
+    !allVisibleSelected && visibleSelectableIds.some((id) => selectedTaskIds?.has(id));
+
   // Count tallies for quick badges
   const overdueCount = useMemo(() => {
     const now = Date.now();
@@ -421,7 +446,26 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                 : 'bg-slate-50 border-slate-200 text-slate-500'
             }`}>
               <tr>
-                <th className="py-3 px-4 w-10"></th>
+                <th className="py-3 px-4 w-10">
+                  {selectionMode && visibleSelectableIds.length > 0 && onToggleSelectMany && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleSelectMany(visibleSelectableIds, !allVisibleSelected)}
+                      className={`w-4 h-4 rounded border flex items-center justify-center transition-colors cursor-pointer ${
+                        allVisibleSelected || someVisibleSelected
+                          ? 'bg-blue-600 border-blue-600 text-white'
+                          : 'bg-white border-slate-300 text-transparent hover:border-blue-400'
+                      }`}
+                      title={allVisibleSelected ? 'Deseleccionar todas' : 'Seleccionar todas las visibles'}
+                    >
+                      {allVisibleSelected ? (
+                        <Check className="w-3 h-3 stroke-[3]" />
+                      ) : someVisibleSelected ? (
+                        <Minus className="w-3 h-3 stroke-[3]" />
+                      ) : null}
+                    </button>
+                  )}
+                </th>
                 <th className="py-3 px-4 whitespace-nowrap">Semáforo de Tiempo</th>
                 <th className="py-3 px-4 min-w-[300px] sm:min-w-[360px]">Nombre Completo de la Tarea</th>
                 {isMasterView && <th className="py-3 px-4 whitespace-nowrap">Tablero</th>}
@@ -461,13 +505,24 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                   const isMissed = isDone && task.completionOutcome === 'missed';
                   const timeCalc = calculateTimeLevel(task.startDate, task.endDate, Date.now(), isDone, task.completionOutcome);
                   const taskBoard = allBoards?.find((b) => b.id === task.boardId);
+                  const entryIds = cycles.map((c) => c.id);
+                  const allEntrySelected = entryIds.length > 0 && entryIds.every((id) => selectedTaskIds?.has(id));
+                  const someEntrySelected = !allEntrySelected && entryIds.some((id) => selectedTaskIds?.has(id));
 
                   return (
                     <React.Fragment key={entry?.key || `${task.id}-${idx}`}>
                       <tr
-                        onClick={() => onSelectTask(actionTask)}
+                        onClick={() => {
+                          if (selectionMode && onToggleSelectMany) {
+                            onToggleSelectMany(entryIds, !allEntrySelected);
+                            return;
+                          }
+                          onSelectTask(actionTask);
+                        }}
                         className={`cursor-pointer transition-colors ${
-                          isMissed
+                          selectionMode && (allEntrySelected || someEntrySelected)
+                            ? 'bg-blue-50/75 hover:bg-blue-100/70'
+                            : isMissed
                             ? 'bg-rose-50/40 hover:bg-rose-50/70'
                             : bgTone === 'cream'
                             ? 'hover:bg-[#f3efe4]'
@@ -477,30 +532,57 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                         }`}
                       >
                         <td className="py-3 px-4" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            type="button"
-                            onClick={() => onStatusChange(actionTask.id, actionTask.status === 'done' ? 'todo' : 'done')}
-                            className={`p-1 rounded-md cursor-pointer ${
-                              isMissed
-                                ? 'text-rose-600 hover:text-rose-700'
-                                : isDone
-                                ? 'text-emerald-600'
-                                : 'text-slate-300 hover:text-emerald-500'
-                            }`}
-                            title={
-                              isGroupedSeries
-                                ? isDone
-                                  ? 'Serie completada. Clic para reabrir último ciclo.'
-                                  : `Completar ciclo ${actionTask.recurrenceIndex || 1} de ${cycles.length}`
-                                : isDone
-                                ? isMissed
-                                  ? 'No Cumplida (Vencida). Clic para reabrir.'
-                                  : 'Completada. Clic para reabrir.'
-                                : 'Marcar como completada'
-                            }
-                          >
-                            {isMissed ? <XCircle className="w-4 h-4" /> : <CheckCircle2 className="w-4 h-4" />}
-                          </button>
+                          {selectionMode && onToggleSelectMany ? (
+                            <button
+                              type="button"
+                              onClick={() => onToggleSelectMany(entryIds, !allEntrySelected)}
+                              className={`w-4 h-4 rounded border flex items-center justify-center transition-colors cursor-pointer ${
+                                allEntrySelected || someEntrySelected
+                                  ? 'bg-blue-600 border-blue-600 text-white'
+                                  : 'bg-white border-slate-300 text-transparent hover:border-blue-400'
+                              }`}
+                              title={
+                                isGroupedSeries
+                                  ? allEntrySelected
+                                    ? 'Deseleccionar toda la serie'
+                                    : `Seleccionar ${cycles.length} ciclos de la serie`
+                                  : allEntrySelected
+                                  ? 'Deseleccionar'
+                                  : 'Seleccionar'
+                              }
+                            >
+                              {allEntrySelected ? (
+                                <Check className="w-3 h-3 stroke-[3]" />
+                              ) : someEntrySelected ? (
+                                <Minus className="w-3 h-3 stroke-[3]" />
+                              ) : null}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => onStatusChange(actionTask.id, actionTask.status === 'done' ? 'todo' : 'done')}
+                              className={`p-1 rounded-md cursor-pointer ${
+                                isMissed
+                                  ? 'text-rose-600 hover:text-rose-700'
+                                  : isDone
+                                  ? 'text-emerald-600'
+                                  : 'text-slate-300 hover:text-emerald-500'
+                              }`}
+                              title={
+                                isGroupedSeries
+                                  ? isDone
+                                    ? 'Serie completada. Clic para reabrir último ciclo.'
+                                    : `Completar ciclo ${actionTask.recurrenceIndex || 1} de ${cycles.length}`
+                                  : isDone
+                                  ? isMissed
+                                    ? 'No Cumplida (Vencida). Clic para reabrir.'
+                                    : 'Completada. Clic para reabrir.'
+                                  : 'Marcar como completada'
+                              }
+                            >
+                              {isMissed ? <XCircle className="w-4 h-4" /> : <CheckCircle2 className="w-4 h-4" />}
+                            </button>
+                          )}
                         </td>
 
                         {/* 1. Semáforo de Tiempo FIRST */}
@@ -698,26 +780,51 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                             cycleDone,
                             cycle.completionOutcome
                           );
+                          const cycleSelected = Boolean(selectedTaskIds?.has(cycle.id));
                           return (
                             <tr
                               key={cycle.id}
-                              onClick={() => onSelectTask(cycle)}
-                              className="cursor-pointer bg-indigo-50/35 hover:bg-indigo-50/70 transition-colors text-[11px]"
+                              onClick={() => {
+                                if (selectionMode && onToggleSelectTask) {
+                                  onToggleSelectTask(cycle.id);
+                                  return;
+                                }
+                                onSelectTask(cycle);
+                              }}
+                              className={`cursor-pointer transition-colors text-[11px] ${
+                                selectionMode && cycleSelected
+                                  ? 'bg-blue-50/90 hover:bg-blue-100/80'
+                                  : 'bg-indigo-50/35 hover:bg-indigo-50/70'
+                              }`}
                             >
                               <td className="py-2 px-4 pl-6" onClick={(e) => e.stopPropagation()}>
-                                <button
-                                  type="button"
-                                  onClick={() => onStatusChange(cycle.id, cycleDone ? 'todo' : 'done')}
-                                  className={`p-0.5 rounded cursor-pointer ${
-                                    cycleMissed
-                                      ? 'text-rose-600'
-                                      : cycleDone
-                                      ? 'text-emerald-600'
-                                      : 'text-slate-300 hover:text-emerald-500'
-                                  }`}
-                                >
-                                  {cycleMissed ? <XCircle className="w-3.5 h-3.5" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-                                </button>
+                                {selectionMode && onToggleSelectTask ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => onToggleSelectTask(cycle.id)}
+                                    className={`w-3.5 h-3.5 rounded border flex items-center justify-center transition-colors cursor-pointer ${
+                                      cycleSelected
+                                        ? 'bg-blue-600 border-blue-600 text-white'
+                                        : 'bg-white border-slate-300 text-transparent hover:border-blue-400'
+                                    }`}
+                                  >
+                                    {cycleSelected && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => onStatusChange(cycle.id, cycleDone ? 'todo' : 'done')}
+                                    className={`p-0.5 rounded cursor-pointer ${
+                                      cycleMissed
+                                        ? 'text-rose-600'
+                                        : cycleDone
+                                        ? 'text-emerald-600'
+                                        : 'text-slate-300 hover:text-emerald-500'
+                                    }`}
+                                  >
+                                    {cycleMissed ? <XCircle className="w-3.5 h-3.5" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                                  </button>
+                                )}
                               </td>
                               <td className="py-2 px-4 whitespace-nowrap">
                                 <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-semibold border text-[10px] tabular-nums ${cycleTime.badgeBg}`}>

@@ -39,6 +39,10 @@ interface EisenhowerMatrixViewProps {
   filterPriority?: string;
   filterType?: string;
   filterTag?: string;
+  selectionMode?: boolean;
+  selectedTaskIds?: Set<string>;
+  onToggleSelectTask?: (taskId: string) => void;
+  onToggleSelectMany?: (taskIds: string[], select: boolean) => void;
 }
 
 export interface Quadrant3x3Definition {
@@ -286,6 +290,10 @@ export const EisenhowerMatrixView: React.FC<EisenhowerMatrixViewProps> = ({
   filterPriority = 'all',
   filterType = 'all',
   filterTag = 'all',
+  selectionMode = false,
+  selectedTaskIds,
+  onToggleSelectTask,
+  onToggleSelectMany,
 }) => {
   const quadrants = getQuadrants3x3(quadrantConfig);
 
@@ -371,7 +379,7 @@ export const EisenhowerMatrixView: React.FC<EisenhowerMatrixViewProps> = ({
                 onDrop={(e) => handleDropOn3x3Cell(e, q.id)}
                 className={`rounded-2xl border-2 ${q.borderColor} ${quadrantBgClass} p-2 sm:p-2.5 flex flex-col min-h-[60px] max-w-full resize-y overflow-auto transition-all shadow-2xs relative group`}
               >
-                {/* Cell Header */}
+                  {/* Cell Header */}
                 <div className="flex items-center justify-between gap-2 mb-2 pb-2 border-b border-slate-200/80">
                   <div className="flex items-center gap-2 min-w-0">
                     <div className={`p-1.5 rounded-xl ${iconBgClass} shadow-2xs shrink-0 ${q.accentColor}`}>
@@ -393,6 +401,29 @@ export const EisenhowerMatrixView: React.FC<EisenhowerMatrixViewProps> = ({
                       </span>
                     </div>
                   </div>
+                  {selectionMode && cellTasks.length > 0 && onToggleSelectMany && (
+                    (() => {
+                      const allCellSelected = cellTasks.every((t) => selectedTaskIds?.has(t.id));
+                      return (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onToggleSelectMany(
+                              cellTasks.map((t) => t.id),
+                              !allCellSelected
+                            )
+                          }
+                          className={`shrink-0 px-2 py-0.5 rounded-lg text-[10px] font-bold border transition-colors cursor-pointer ${
+                            allCellSelected
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'bg-white/90 text-slate-700 border-slate-300 hover:bg-slate-100'
+                          }`}
+                        >
+                          {allCellSelected ? 'Quitar' : 'Selec. todo'}
+                        </button>
+                      );
+                    })()
+                  )}
                 </div>
 
                 {/* Task List */}
@@ -416,6 +447,9 @@ export const EisenhowerMatrixView: React.FC<EisenhowerMatrixViewProps> = ({
                         onStatusChange={onStatusChange}
                         onDragStart={handleDragStart}
                         bgTone={bgTone}
+                        selectionMode={selectionMode}
+                        isSelected={Boolean(selectedTaskIds?.has(task.id))}
+                        onToggleSelection={onToggleSelectTask}
                       />
                     ))
                   )}

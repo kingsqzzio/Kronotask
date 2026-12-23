@@ -12,6 +12,7 @@ import {
   Info,
   Filter,
   XCircle,
+  Check,
 } from 'lucide-react';
 
 interface HistoryViewProps {
@@ -21,6 +22,10 @@ interface HistoryViewProps {
   isMasterView?: boolean;
   onSelectTask: (task: TaskItem) => void;
   onReopenTask: (taskId: string) => void;
+  selectionMode?: boolean;
+  selectedTaskIds?: Set<string>;
+  onToggleSelectTask?: (taskId: string) => void;
+  onToggleSelectMany?: (taskIds: string[], select: boolean) => void;
 }
 
 export const HistoryView: React.FC<HistoryViewProps> = ({
@@ -30,6 +35,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   isMasterView,
   onSelectTask,
   onReopenTask,
+  selectionMode = false,
+  selectedTaskIds,
+  onToggleSelectTask,
+  onToggleSelectMany,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'recurring' | 'single'>('all');
@@ -128,42 +137,68 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           />
         </div>
 
-        {/* Filter Toggle: All vs Periodic vs Single */}
-        <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs font-bold shrink-0">
-          <button
-            type="button"
-            onClick={() => setFilterMode('all')}
-            className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${
-              filterMode === 'all'
-                ? 'bg-white text-slate-900 shadow-2xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Todas ({completedTasks.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setFilterMode('recurring')}
-            className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer flex items-center gap-1 ${
-              filterMode === 'recurring'
-                ? 'bg-white text-indigo-700 shadow-2xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Repeat className="w-3 h-3 text-indigo-600" />
-            <span>Periódicas ({recurringCount})</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setFilterMode('single')}
-            className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${
-              filterMode === 'single'
-                ? 'bg-white text-slate-900 shadow-2xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Únicas ({completedTasks.length - recurringCount})
-          </button>
+        <div className="flex items-center gap-2 flex-wrap shrink-0">
+          {selectionMode && filtered.length > 0 && onToggleSelectMany && (
+            (() => {
+              const allVisibleSelected = filtered.every((t) => selectedTaskIds?.has(t.id));
+              return (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onToggleSelectMany(
+                      filtered.map((t) => t.id),
+                      !allVisibleSelected
+                    )
+                  }
+                  className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                    allVisibleSelected
+                      ? 'bg-blue-600 text-white border-blue-600'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {allVisibleSelected ? 'Quitar selección' : `Selec. visibles (${filtered.length})`}
+                </button>
+              );
+            })()
+          )}
+
+          {/* Filter Toggle: All vs Periodic vs Single */}
+          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs font-bold shrink-0">
+            <button
+              type="button"
+              onClick={() => setFilterMode('all')}
+              className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${
+                filterMode === 'all'
+                  ? 'bg-white text-slate-900 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Todas ({completedTasks.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode('recurring')}
+              className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer flex items-center gap-1 ${
+                filterMode === 'recurring'
+                  ? 'bg-white text-indigo-700 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Repeat className="w-3 h-3 text-indigo-600" />
+              <span>Periódicas ({recurringCount})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode('single')}
+              className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${
+                filterMode === 'single'
+                  ? 'bg-white text-slate-900 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Únicas ({completedTasks.length - recurringCount})
+            </button>
+          </div>
         </div>
       </div>
 
@@ -184,16 +219,39 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             const diffHours = Math.abs(completed - end) / (1000 * 60 * 60);
 
             const taskBoard = allBoards?.find((b) => b.id === task.boardId);
+            const isSelected = Boolean(selectedTaskIds?.has(task.id));
 
             return (
               <div
                 key={`${task.id}-${idx}`}
-                onClick={() => onSelectTask(task)}
+                onClick={() => {
+                  if (selectionMode && onToggleSelectTask) {
+                    onToggleSelectTask(task.id);
+                    return;
+                  }
+                  onSelectTask(task);
+                }}
                 className={`py-3 px-2 rounded-xl cursor-pointer flex items-center justify-between gap-3 transition-colors group ${
-                  isMissed ? 'hover:bg-rose-50/70 bg-rose-50/30' : 'hover:bg-slate-50/80'
+                  selectionMode && isSelected
+                    ? 'bg-blue-50/80 ring-1 ring-blue-300'
+                    : isMissed
+                    ? 'hover:bg-rose-50/70 bg-rose-50/30'
+                    : 'hover:bg-slate-50/80'
                 }`}
               >
                 <div className="flex items-center gap-3 min-w-0">
+                  {selectionMode && (
+                    <span
+                      aria-hidden="true"
+                      className={`shrink-0 w-4 h-4 rounded border flex items-center justify-center transition-colors ${
+                        isSelected
+                          ? 'bg-blue-600 border-blue-600 text-white'
+                          : 'bg-white border-slate-300 text-transparent'
+                      }`}
+                    >
+                      <Check className="w-3 h-3 stroke-[3]" />
+                    </span>
+                  )}
                   <div className={`p-1.5 rounded-lg shrink-0 ${
                     isMissed ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'
                   }`}>
