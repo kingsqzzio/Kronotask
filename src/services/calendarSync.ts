@@ -571,7 +571,7 @@ export function upsertCalendarEventsIntoTasks(
   removedTaskIds: string[];
 } {
   const nowIso = new Date().toISOString();
-  const dismissedSet = buildDismissedEventSet(dismissedEventIds);
+  void dismissedEventIds;
   // Clean pre-existing duplicate tasks first
   const { cleanTasks: baseTasks, removedTaskIds: baseRemovedIds } = deduplicateTaskList(existingTasks);
   const nextTasks = [...baseTasks];
@@ -602,9 +602,7 @@ export function upsertCalendarEventsIntoTasks(
   let unchangedCount = 0;
   const changedTasks: TaskItem[] = [];
 
-  const uniqueIncoming = deduplicateExternalEvents(incomingEvents).filter(
-    (ev) => !isExternalEventDismissed(ev.externalEventId, dismissedSet)
-  );
+  const uniqueIncoming = deduplicateExternalEvents(incomingEvents);
 
   // Pre-compute Tier 1-3 matches so Tier 4 (1-to-1 same-calendar title reschedule) only pairs truly unmatched entries
   const preMatchedTaskIndices = new Set<number>();
@@ -764,6 +762,15 @@ export function upsertCalendarEventsIntoTasks(
         nextTags = existingTags.filter((tag) => tag.toLowerCase() !== 'seguimiento');
       }
 
+      const isPeriodicFollowUpAnchor =
+        Boolean(current.recurrence?.enabled || current.recurrenceSeriesId) &&
+        shouldHaveFollowUpTag;
+      const incomingStartMs = new Date(ev.startDate).getTime();
+      const effectiveEndDate =
+        isPeriodicFollowUpAnchor && !isNaN(incomingStartMs)
+          ? new Date(incomingStartMs + 2 * 60 * 60 * 1000).toISOString()
+          : ev.endDate;
+
       const statusChanged = current.status !== nextStatus;
       const tagsChanged =
         nextTags.length !== existingTags.length ||
@@ -773,7 +780,7 @@ export function upsertCalendarEventsIntoTasks(
         current.title !== ev.title ||
         current.description !== ev.description ||
         current.startDate !== ev.startDate ||
-        current.endDate !== ev.endDate ||
+        current.endDate !== effectiveEndDate ||
         (current.meetingUrl || '') !== (ev.meetingUrl || '') ||
         (current.externalCalendarName || '') !== ev.externalCalendarName ||
         current.externalEventId !== ev.externalEventId ||
@@ -781,7 +788,7 @@ export function upsertCalendarEventsIntoTasks(
         tagsChanged;
 
       if (hasChanges) {
-        const datesChanged = current.startDate !== ev.startDate || current.endDate !== ev.endDate;
+        const datesChanged = current.startDate !== ev.startDate || current.endDate !== effectiveEndDate;
         const transitionedToDone = current.status !== 'done' && nextStatus === 'done';
         const updatedTask: TaskItem = {
           ...current,
@@ -793,7 +800,7 @@ export function upsertCalendarEventsIntoTasks(
           completionOutcome: nextCompletionOutcome,
           tags: nextTags,
           startDate: ev.startDate,
-          endDate: ev.endDate,
+          endDate: effectiveEndDate,
           meetingUrl: ev.meetingUrl || current.meetingUrl,
           externalSource: ev.source,
           externalEventId: ev.externalEventId,

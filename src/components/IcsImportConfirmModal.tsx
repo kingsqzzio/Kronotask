@@ -128,6 +128,11 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
     return map;
   }, [boards, allTasks]);
 
+  const effectiveEvents = useMemo(() => {
+    if (!pending) return [];
+    return onlyFlaggedFollowUps ? flaggedEvents : pending.events;
+  }, [pending, onlyFlaggedFollowUps, flaggedEvents]);
+
   if (!pending) return null;
 
   const isKronoShare = pending.sourceType === 'krono_share';
@@ -140,11 +145,6 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
     boardChoice === 'new'
       ? newBoardName.trim() || 'Nuevo tablero'
       : boards.find((b) => b.id === targetBoardId)?.name || 'Tablero';
-
-  const effectiveEvents = useMemo(() => {
-    if (!pending) return [];
-    return onlyFlaggedFollowUps ? flaggedEvents : pending.events;
-  }, [pending, onlyFlaggedFollowUps, flaggedEvents]);
 
   const previewEvents = effectiveEvents.slice(0, 6);
 
@@ -472,7 +472,7 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
                   className="mt-0.5 h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
                 />
                 <span className="text-xs text-slate-700 leading-relaxed">
-                  <strong>Crear seguimiento periódico automático:</strong> cada 3 días hábiles · 6 tareas por cada 🚩 importada.
+                  <strong>Crear seguimiento periódico automático:</strong> cada 3 días hábiles · 6 tareas de 2 horas por cada 🚩 importada.
                 </span>
               </label>
             </div>
@@ -540,7 +540,7 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
                       )}
                       {ev.status !== 'done' && ev.tags?.includes('Seguimiento') && (
                         <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
-                          {autoPeriodicFollowUp ? 'Seguimiento · 3d×6' : 'Seguimiento'}
+                          {autoPeriodicFollowUp ? 'Seguimiento · 2h · 3d×6' : 'Seguimiento'}
                         </span>
                       )}
                       {ev.originBoardName && (

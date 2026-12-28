@@ -468,20 +468,6 @@ export const AccountSyncSettingsTab: React.FC<AccountSyncSettingsTabProps> = ({
           </div>
         )}
 
-        {(settings.dismissedEventIds?.length || 0) > 0 && (
-          <div className="mt-2.5 pt-2.5 border-t border-slate-200/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
-            <span>
-              Eventos descartados recordados: <strong className="text-slate-800">{settings.dismissedEventIds!.length}</strong> (no reaparecerán al sincronizar)
-            </span>
-            <button
-              type="button"
-              onClick={() => onChange({ ...settings, dismissedEventIds: [] })}
-              className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg font-semibold text-slate-700 cursor-pointer transition-colors"
-            >
-              Permitir reimportarlos
-            </button>
-          </div>
-        )}
       </div>
 
       {/* Connector Cards Container (locked visually when master switch is OFF) */}
@@ -668,9 +654,9 @@ export const AccountSyncSettingsTab: React.FC<AccountSyncSettingsTabProps> = ({
                                 ? 'bg-indigo-50 border-indigo-300 text-indigo-800'
                                 : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
                             }`}
-                            title="Convertir nuevas tareas 🚩 en serie periódica cada 3 días hábiles (6 tareas)"
+                            title="Convertir nuevas tareas 🚩 en serie periódica de 2 horas cada 3 días hábiles (6 tareas)"
                           >
-                            {feed.autoPeriodicFollowUp ? 'Periódica 3d×6' : 'Única'}
+                            {feed.autoPeriodicFollowUp ? 'Periódica 2h · 3d×6' : 'Única'}
                           </button>
                           <button
                             type="button"

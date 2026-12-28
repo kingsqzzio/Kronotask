@@ -697,26 +697,6 @@ export default function App() {
       syncSettingsToCloud(currentUserRef.current, { calendarSyncSettings: next });
     }
   };
-
-  const recordDismissedCalendarTasks = (deletedTasks: TaskItem[]) => {
-    const newKeys: string[] = [];
-    for (const t of deletedTasks) {
-      if (t?.externalSource && t?.externalEventId) {
-        newKeys.push(t.externalEventId);
-        const core = getCoreExternalEventId(t.externalEventId);
-        if (core) newKeys.push(core);
-      }
-    }
-    if (newKeys.length === 0) return;
-    const prevCfg = calendarSyncSettingsRef.current;
-    const merged = Array.from(
-      new Set([...(prevCfg.dismissedEventIds || []), ...newKeys])
-    ).slice(-500);
-    handleCalendarSyncSettingsChange({
-      ...prevCfg,
-      dismissedEventIds: merged,
-    });
-  };
   const [supabaseConfiguredState, setSupabaseConfiguredState] = useState<boolean>(() =>
     isSupabaseConfigured()
   );
@@ -3579,17 +3559,21 @@ export default function App() {
     const taskToDelete = tasks.find((t) => t.id === taskId);
     const seriesId = taskToDelete?.recurrenceSeriesId;
     const seriesTasks = seriesId ? tasks.filter((t) => t.recurrenceSeriesId === seriesId) : [];
+    const seriesHasExternalCalendar = seriesTasks.some((t) => Boolean(t.externalSource));
 
     if (seriesId && seriesTasks.length > 1) {
       setConfirmModal({
         isOpen: true,
         title: 'Eliminar Tarea Periódica',
-        message: `Esta tarea forma parte de una serie de ${seriesTasks.length} repeticiones. ¿Deseas eliminar solo esta ocurrencia o toda la serie?`,
+        message: `Esta tarea forma parte de una serie de ${seriesTasks.length} repeticiones. ¿Deseas eliminar solo esta ocurrencia o toda la serie?${
+          seriesHasExternalCalendar
+            ? ' Si eliminas toda la serie y sigue activa en tu calendario, volverá a crearse al sincronizar.'
+            : ''
+        }`,
         confirmText: 'Eliminar toda la serie',
         cancelText: 'Solo esta ocurrencia',
         isDestructive: true,
         onConfirm: () => {
-          recordDismissedCalendarTasks(seriesTasks);
           const updated = tasksRef.current.filter((t) => t.recurrenceSeriesId !== seriesId);
           updateTasks(updated);
           if (currentUser && realtimeSyncEnabled) {
@@ -3602,19 +3586,37 @@ export default function App() {
           setConfirmModal((prev) => ({ ...prev, isOpen: false }));
         },
         onCancel: () => {
-          if (taskToDelete) recordDismissedCalendarTasks([taskToDelete]);
-          const remainingInSeries = tasksRef.current.filter(
-            (t) => t.id !== taskId && t.recurrenceSeriesId === seriesId
-          );
+          const remainingInSeries = tasksRef.current
+            .filter((t) => t.id !== taskId && t.recurrenceSeriesId === seriesId)
+            .sort((a, b) => {
+              const idxA = typeof a.recurrenceIndex === 'number' ? a.recurrenceIndex : 999;
+              const idxB = typeof b.recurrenceIndex === 'number' ? b.recurrenceIndex : 999;
+              if (idxA !== idxB) return idxA - idxB;
+              return new Date(a.startDate).getTime() - new Date(b.startDate).getTime();
+            });
           let updated = tasksRef.current.filter((t) => t.id !== taskId);
           let updatedSibling: TaskItem | null = null;
-          if (remainingInSeries.length === 1) {
-            const lone = { ...remainingInSeries[0] };
-            delete lone.recurrenceSeriesId;
-            delete lone.recurrenceIndex;
-            delete lone.recurrenceTotal;
-            updatedSibling = lone;
-            updated = updated.map((t) => (t.id === lone.id ? lone : t));
+          if (remainingInSeries.length > 0) {
+            const nextAnchor = { ...remainingInSeries[0] };
+            let anchorChanged = false;
+            if (taskToDelete?.externalSource && taskToDelete?.externalEventId) {
+              nextAnchor.externalSource = taskToDelete.externalSource;
+              nextAnchor.externalEventId = taskToDelete.externalEventId;
+              nextAnchor.externalCalendarId = taskToDelete.externalCalendarId;
+              nextAnchor.externalCalendarName = taskToDelete.externalCalendarName;
+              nextAnchor.lastSyncedAt = taskToDelete.lastSyncedAt;
+              anchorChanged = true;
+            }
+            if (remainingInSeries.length === 1) {
+              delete nextAnchor.recurrenceSeriesId;
+              delete nextAnchor.recurrenceIndex;
+              delete nextAnchor.recurrenceTotal;
+              anchorChanged = true;
+            }
+            if (anchorChanged) {
+              updatedSibling = nextAnchor;
+              updated = updated.map((t) => (t.id === nextAnchor.id ? nextAnchor : t));
+            }
           }
           updateTasks(updated);
           if (currentUser && realtimeSyncEnabled) {
@@ -3632,12 +3634,15 @@ export default function App() {
     setConfirmModal({
       isOpen: true,
       title: 'Eliminar Tarea',
-      message: '¿Estás seguro de que deseas eliminar esta tarea permanentemente?',
+      message: `¿Estás seguro de que deseas eliminar esta tarea permanentemente?${
+        taskToDelete?.externalSource
+          ? ' Si aún sigue activa en tu calendario externo, volverá a crearse al sincronizar (márcala como lista en tu calendario para cerrarla).'
+          : ''
+      }`,
       confirmText: 'Eliminar',
       cancelText: 'Cancelar',
       isDestructive: true,
       onConfirm: () => {
-        if (taskToDelete) recordDismissedCalendarTasks([taskToDelete]);
         const updated = tasksRef.current.filter((t) => t.id !== taskId);
         updateTasks(updated);
         if (currentUser && realtimeSyncEnabled) {
@@ -3684,14 +3689,13 @@ export default function App() {
         targets.length === 1 ? 'tarea seleccionada' : 'tareas seleccionadas'
       }?${
         hasExternalCalendarTasks
-          ? ' Los eventos importados de calendarios externos no volverán a aparecer al sincronizar.'
+          ? ' Si aún siguen activas en tu calendario externo, volverán a crearse al sincronizar (para quitarlas, márcalas como listas en tu calendario).'
           : ''
       }`,
       confirmText: `Eliminar (${targets.length})`,
       cancelText: 'Cancelar',
       isDestructive: true,
       onConfirm: () => {
-        recordDismissedCalendarTasks(targets);
         targets.forEach((t) => clearTaskNotificationCache(t.id));
 
         const affectedSeriesIds = new Set(
@@ -3699,18 +3703,44 @@ export default function App() {
         );
 
         let updated = tasksRef.current.filter((t) => !deleteSet.has(t.id));
-        const updatedLoneSiblings: TaskItem[] = [];
+        const updatedSiblings: TaskItem[] = [];
 
         if (affectedSeriesIds.size > 0) {
           affectedSeriesIds.forEach((seriesId) => {
-            const remaining = updated.filter((t) => t.recurrenceSeriesId === seriesId);
-            if (remaining.length === 1) {
-              const lone = { ...remaining[0] };
-              delete lone.recurrenceSeriesId;
-              delete lone.recurrenceIndex;
-              delete lone.recurrenceTotal;
-              updatedLoneSiblings.push(lone);
-              updated = updated.map((t) => (t.id === lone.id ? lone : t));
+            const deletedAnchor = targets.find(
+              (t) =>
+                t.recurrenceSeriesId === seriesId &&
+                Boolean(t.externalSource && t.externalEventId)
+            );
+            const remaining = updated
+              .filter((t) => t.recurrenceSeriesId === seriesId)
+              .sort((a, b) => {
+                const idxA = typeof a.recurrenceIndex === 'number' ? a.recurrenceIndex : 999;
+                const idxB = typeof b.recurrenceIndex === 'number' ? b.recurrenceIndex : 999;
+                if (idxA !== idxB) return idxA - idxB;
+                return new Date(a.startDate).getTime() - new Date(b.startDate).getTime();
+              });
+            if (remaining.length > 0) {
+              const nextAnchor = { ...remaining[0] };
+              let changed = false;
+              if (deletedAnchor?.externalSource && deletedAnchor?.externalEventId) {
+                nextAnchor.externalSource = deletedAnchor.externalSource;
+                nextAnchor.externalEventId = deletedAnchor.externalEventId;
+                nextAnchor.externalCalendarId = deletedAnchor.externalCalendarId;
+                nextAnchor.externalCalendarName = deletedAnchor.externalCalendarName;
+                nextAnchor.lastSyncedAt = deletedAnchor.lastSyncedAt;
+                changed = true;
+              }
+              if (remaining.length === 1) {
+                delete nextAnchor.recurrenceSeriesId;
+                delete nextAnchor.recurrenceIndex;
+                delete nextAnchor.recurrenceTotal;
+                changed = true;
+              }
+              if (changed) {
+                updatedSiblings.push(nextAnchor);
+                updated = updated.map((t) => (t.id === nextAnchor.id ? nextAnchor : t));
+              }
             }
           });
         }
@@ -3719,7 +3749,7 @@ export default function App() {
         if (currentUser && realtimeSyncEnabled) {
           syncTaskMutationsBatch(
             currentUser,
-            updatedLoneSiblings,
+            updatedSiblings,
             targets.map((t) => t.id)
           );
         }

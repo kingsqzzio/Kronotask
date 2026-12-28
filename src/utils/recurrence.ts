@@ -318,14 +318,20 @@ export function createFollowUpPeriodicRule(): RecurrenceRule {
 
 export function expandTaskToFollowUpPeriodicSeries(
   baseTask: TaskItem,
-  options?: { seriesId?: string }
+  options?: { seriesId?: string; durationHours?: number }
 ): TaskItem[] {
   const existingTags = Array.isArray(baseTask.tags) ? [...baseTask.tags] : [];
   if (!existingTags.some((t) => t.toLowerCase() === 'seguimiento')) {
     existingTags.push('Seguimiento');
   }
+  const durationHours = options?.durationHours ?? 2;
+  const startMs = new Date(baseTask.startDate).getTime();
+  const normalizedEndDate = !isNaN(startMs)
+    ? new Date(startMs + durationHours * 60 * 60 * 1000).toISOString()
+    : baseTask.endDate;
   const enrichedTask: TaskItem = {
     ...baseTask,
+    endDate: normalizedEndDate,
     tags: existingTags,
     recurrence: createFollowUpPeriodicRule(),
   };
