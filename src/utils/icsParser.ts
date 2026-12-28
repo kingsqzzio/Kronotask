@@ -265,11 +265,12 @@ function extractCommonEventFields(current: Record<string, RawIcsProp>) {
 
   const rawStatus = (current['X-KRONOTASK-STATUS']?.value || '').trim();
   const stdStatus = (current.STATUS?.value || '').trim().toUpperCase();
+  const percentComplete = Number(current['PERCENT-COMPLETE']?.value || '0');
   const prefixStatus = detectTitleStatusPrefix(title);
   const kronoStatus: TaskStatus | undefined =
     rawStatus && ['todo', 'in_progress', 'waiting', 'in_review', 'done'].includes(rawStatus)
       ? (rawStatus as TaskStatus)
-      : stdStatus === 'COMPLETED'
+      : stdStatus === 'COMPLETED' || percentComplete >= 100
       ? 'done'
       : prefixStatus?.status;
 
@@ -331,19 +332,46 @@ function extractCommonEventFields(current: Record<string, RawIcsProp>) {
 
 function parseStartAndEnd(current: Record<string, RawIcsProp>): { startDate: Date; endDate: Date; isAllDay: boolean } | null {
   const dtStartRaw = current.DTSTART;
+  const dueRaw = current.DUE;
+
+  if (!dtStartRaw && dueRaw) {
+    const dueParsed = parseIcsDateValue(dueRaw.value, dueRaw.params);
+    if (!dueParsed) return null;
+    if (dueParsed.isAllDay) {
+      return {
+        startDate: dueParsed.date,
+        endDate: new Date(dueParsed.date.getTime() + 12 * 60 * 60 * 1000),
+        isAllDay: true,
+      };
+    }
+    return {
+      startDate: new Date(dueParsed.date.getTime() - 60 * 60 * 1000),
+      endDate: dueParsed.date,
+      isAllDay: false,
+    };
+  }
+
   if (!dtStartRaw) return null;
   const startParsed = parseIcsDateValue(dtStartRaw.value, dtStartRaw.params);
   if (!startParsed) return null;
 
   let endDate: Date;
-  if (current.DTEND) {
-    const endParsed = parseIcsDateValue(current.DTEND.value, current.DTEND.params);
+  const endProp = current.DTEND || current.DUE;
+  if (endProp) {
+    const endParsed = parseIcsDateValue(endProp.value, endProp.params);
     if (endParsed) {
-      endDate = startParsed.isAllDay
-        ? new Date(endParsed.date.getTime() - 60 * 1000)
-        : endParsed.date;
+      if (startParsed.isAllDay && endParsed.isAllDay) {
+        // RFC 5545 DTEND for VALUE=DATE is exclusive (next day 09:00); map inclusive day end to 21:00
+        endDate = new Date(endParsed.date.getTime() - 12 * 60 * 60 * 1000);
+      } else {
+        endDate = startParsed.isAllDay
+          ? new Date(endParsed.date.getTime() - 60 * 1000)
+          : endParsed.date;
+      }
     } else {
-      endDate = new Date(startParsed.date.getTime() + 60 * 60 * 1000);
+      endDate = startParsed.isAllDay
+        ? new Date(startParsed.date.getTime() + 12 * 60 * 60 * 1000)
+        : new Date(startParsed.date.getTime() + 60 * 60 * 1000);
     }
   } else {
     endDate = startParsed.isAllDay
@@ -352,7 +380,9 @@ function parseStartAndEnd(current: Record<string, RawIcsProp>): { startDate: Dat
   }
 
   if (endDate.getTime() <= startParsed.date.getTime()) {
-    endDate = new Date(startParsed.date.getTime() + 30 * 60 * 1000);
+    endDate = startParsed.isAllDay
+      ? new Date(startParsed.date.getTime() + 12 * 60 * 60 * 1000)
+      : new Date(startParsed.date.getTime() + 30 * 60 * 1000);
   }
 
   return { startDate: startParsed.date, endDate, isAllDay: startParsed.isAllDay };
@@ -373,32 +403,36 @@ export function parseIcsContentDetailed(
   const rawEvents: RawVEvent[] = [];
   let calTitle = calendarName;
 
-  let inEvent = false;
+  let inBlock: 'VEVENT' | 'VTODO' | null = null;
   let current: RawVEvent = { props: {}, exdates: [] };
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
 
-    if (!inEvent && trimmed.toUpperCase().startsWith('X-WR-CALNAME:')) {
+    if (!inBlock && trimmed.toUpperCase().startsWith('X-WR-CALNAME:')) {
       const nameVal = unescapeIcsText(trimmed.slice('X-WR-CALNAME:'.length));
       if (nameVal) calTitle = nameVal;
       continue;
     }
 
-    if (trimmed.toUpperCase() === 'BEGIN:VEVENT') {
-      inEvent = true;
+    const upperTrimmed = trimmed.toUpperCase();
+    if (upperTrimmed === 'BEGIN:VEVENT' || upperTrimmed === 'BEGIN:VTODO') {
+      inBlock = upperTrimmed === 'BEGIN:VTODO' ? 'VTODO' : 'VEVENT';
       current = { props: {}, exdates: [] };
       continue;
     }
 
-    if (trimmed.toUpperCase() === 'END:VEVENT') {
-      inEvent = false;
+    if (
+      (inBlock === 'VEVENT' && upperTrimmed === 'END:VEVENT') ||
+      (inBlock === 'VTODO' && upperTrimmed === 'END:VTODO')
+    ) {
+      inBlock = null;
       rawEvents.push(current);
       continue;
     }
 
-    if (!inEvent) continue;
+    if (!inBlock) continue;
 
     const colonIdx = line.indexOf(':');
     if (colonIdx <= 0) continue;
@@ -514,7 +548,7 @@ export function parseIcsContentDetailed(
 
       const uidOverrides = overridesByUid.get(baseUid) || [];
       let cursorStart = new Date(startDate.getTime());
-      const hardMaxCount = Math.min(rrule.count || 90, 90);
+      const hardMaxCount = rrule.count ? Math.min(rrule.count, 500) : 400;
 
       for (let idx = 0; idx < hardMaxCount; idx++) {
         const ms = cursorStart.getTime();

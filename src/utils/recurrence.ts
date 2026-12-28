@@ -305,6 +305,33 @@ export function generateRecurringTaskSeries(
   });
 }
 
+export function createFollowUpPeriodicRule(): RecurrenceRule {
+  return {
+    enabled: true,
+    interval: 3,
+    unit: 'workdays',
+    endCondition: 'count',
+    repeatCount: 6,
+    generateInstances: true,
+  };
+}
+
+export function expandTaskToFollowUpPeriodicSeries(
+  baseTask: TaskItem,
+  options?: { seriesId?: string }
+): TaskItem[] {
+  const existingTags = Array.isArray(baseTask.tags) ? [...baseTask.tags] : [];
+  if (!existingTags.some((t) => t.toLowerCase() === 'seguimiento')) {
+    existingTags.push('Seguimiento');
+  }
+  const enrichedTask: TaskItem = {
+    ...baseTask,
+    tags: existingTags,
+    recurrence: createFollowUpPeriodicRule(),
+  };
+  return generateRecurringTaskSeries(enrichedTask, options);
+}
+
 export type RecurrenceCompletionAction =
   | { type: 'continue' }
   | { type: 'extend'; extraCycles: number }

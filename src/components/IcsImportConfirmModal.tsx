@@ -8,7 +8,7 @@ import {
   TaskItem,
 } from '../types';
 import { ExternalCalendarEvent } from '../services/calendarSync';
-import { DetectedOriginBoard } from '../utils/icsParser';
+import { DetectedOriginBoard, detectTitleStatusPrefix } from '../utils/icsParser';
 import { AlertTriangle, Calendar, Check, FolderPlus, Layers, ShieldCheck, Users, X } from 'lucide-react';
 
 export interface PendingIcsImport {
@@ -37,6 +37,9 @@ export interface IcsImportConfirmationChoice {
   newBoardName: string;
   mode: IcsImportMode;
   saveRecurringFeed: boolean;
+  onlyFlaggedFollowUps: boolean;
+  autoPeriodicFollowUp: boolean;
+  filteredEvents: ExternalCalendarEvent[];
 }
 
 interface IcsImportConfirmModalProps {
@@ -60,6 +63,8 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
   const [newBoardName, setNewBoardName] = useState<string>('');
   const [mode, setMode] = useState<IcsImportMode>('merge');
   const [saveRecurringFeed, setSaveRecurringFeed] = useState<boolean>(true);
+  const [onlyFlaggedFollowUps, setOnlyFlaggedFollowUps] = useState<boolean>(false);
+  const [autoPeriodicFollowUp, setAutoPeriodicFollowUp] = useState<boolean>(false);
 
   const detectedOriginBoards = useMemo(() => {
     if (!pending) return [];
@@ -82,6 +87,16 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
   const hasMultipleOriginBoards =
     detectedOriginBoards.length > 1 || pending?.shareMeta?.scope === 'master';
 
+  const hasFlaggedOrTodoMarkers = useMemo(() => {
+    if (!pending) return false;
+    return pending.events.some((ev) => detectTitleStatusPrefix(ev.title) !== null);
+  }, [pending]);
+
+  const flaggedEvents = useMemo(() => {
+    if (!pending) return [];
+    return pending.events.filter((ev) => detectTitleStatusPrefix(ev.title)?.kind === 'followup');
+  }, [pending]);
+
   useEffect(() => {
     if (!pending) return;
     setTargetMode('single_board');
@@ -90,6 +105,11 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
     setNewBoardName(pending.calendarName || 'Calendario Importado');
     setMode(pending.defaultMode || 'merge');
     setSaveRecurringFeed(pending.sourceType === 'url');
+    const isFlaggedCalendar =
+      pending.sourceType !== 'krono_share' &&
+      pending.events.some((ev) => detectTitleStatusPrefix(ev.title) !== null);
+    setOnlyFlaggedFollowUps(isFlaggedCalendar);
+    setAutoPeriodicFollowUp(isFlaggedCalendar);
   }, [pending, boards]);
 
   const boardStats = useMemo(() => {
@@ -121,7 +141,12 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
       ? newBoardName.trim() || 'Nuevo tablero'
       : boards.find((b) => b.id === targetBoardId)?.name || 'Tablero';
 
-  const previewEvents = pending.events.slice(0, 4);
+  const effectiveEvents = useMemo(() => {
+    if (!pending) return [];
+    return onlyFlaggedFollowUps ? flaggedEvents : pending.events;
+  }, [pending, onlyFlaggedFollowUps, flaggedEvents]);
+
+  const previewEvents = effectiveEvents.slice(0, 6);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -134,6 +159,9 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
       newBoardName: newBoardName.trim() || pending.calendarName || 'Calendario Importado',
       mode: targetMode === 'per_origin_board' || boardChoice === 'new' ? 'merge' : mode,
       saveRecurringFeed,
+      onlyFlaggedFollowUps,
+      autoPeriodicFollowUp,
+      filteredEvents: effectiveEvents,
     });
   };
 
@@ -152,7 +180,14 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 tabular-nums">
               <span className="font-semibold text-slate-700">{pending.calendarName}</span>
               <span aria-hidden="true">·</span>
-              <span>{pending.events.length} {isKronoShare ? 'tareas activas' : 'eventos detectados'}</span>
+              <span>
+                {effectiveEvents.length}{' '}
+                {isKronoShare
+                  ? 'tareas activas'
+                  : onlyFlaggedFollowUps
+                  ? 'con bandera 🚩 en seguimiento'
+                  : 'eventos detectados'}
+              </span>
               <span aria-hidden="true">·</span>
               <span>
                 {isKronoShare
@@ -414,6 +449,35 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
             </div>
           )}
 
+          {/* Flagged To Do Follow-up Options */}
+          {!isKronoShare && (hasFlaggedOrTodoMarkers || flaggedEvents.length > 0) && (
+            <div className="pt-3 border-t border-slate-100 space-y-2">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={onlyFlaggedFollowUps}
+                  onChange={(e) => setOnlyFlaggedFollowUps(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                />
+                <span className="text-xs text-slate-700 leading-relaxed">
+                  <strong>Mostrar e importar solo tareas con bandera 🚩</strong> (en seguimiento; oculta las marcadas como completadas ✅).
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoPeriodicFollowUp}
+                  onChange={(e) => setAutoPeriodicFollowUp(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span className="text-xs text-slate-700 leading-relaxed">
+                  <strong>Crear seguimiento periódico automático:</strong> cada 3 días hábiles · 6 tareas por cada 🚩 importada.
+                </span>
+              </label>
+            </div>
+          )}
+
           {/* Recurring feed save toggle for URL */}
           {pending.sourceType === 'url' && pending.url && targetMode === 'single_board' && (
             <label className="pt-3 border-t border-slate-100 flex items-start gap-2.5 cursor-pointer">
@@ -432,18 +496,20 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
           {/* Event Preview */}
           <div className="pt-3 border-t border-slate-100 space-y-2">
             {(() => {
-              const completedPreviewCount = pending.events.filter((e) => e.status === 'done').length;
-              const activePreviewCount = pending.events.length - completedPreviewCount;
+              const completedPreviewCount = effectiveEvents.filter((e) => e.status === 'done').length;
+              const activePreviewCount = effectiveEvents.length - completedPreviewCount;
               return (
                 <div className="flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
                   <span className="font-semibold text-slate-700 flex items-center gap-1.5">
                     <Calendar className="w-3.5 h-3.5 text-slate-500" />
-                    Vista previa de elementos detectados
+                    {onlyFlaggedFollowUps
+                      ? 'Tareas en seguimiento (solo 🚩)'
+                      : 'Vista previa de elementos detectados'}
                   </span>
                   <span>
                     {completedPreviewCount > 0
                       ? `${activePreviewCount} activos · ${completedPreviewCount} completados`
-                      : `${pending.events.length} activos`}
+                      : `${effectiveEvents.length} en seguimiento`}
                   </span>
                 </div>
               );
@@ -451,7 +517,9 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
 
             {previewEvents.length === 0 ? (
               <p className="text-xs text-slate-500 py-2">
-                No hay elementos activos todavía; si te suscribes recibirás nuevas tareas cuando el creador las agregue.
+                {onlyFlaggedFollowUps
+                  ? 'No hay tareas pendientes con bandera 🚩 en este momento; si te suscribes se importarán en cuanto aparezcan.'
+                  : 'No hay elementos activos todavía; si te suscribes recibirás nuevas tareas cuando el creador las agregue.'}
               </p>
             ) : (
               <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl bg-slate-50/50">
@@ -472,7 +540,7 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
                       )}
                       {ev.status !== 'done' && ev.tags?.includes('Seguimiento') && (
                         <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
-                          Seguimiento
+                          {autoPeriodicFollowUp ? 'Seguimiento · 3d×6' : 'Seguimiento'}
                         </span>
                       )}
                       {ev.originBoardName && (
@@ -489,9 +557,9 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
                     </span>
                   </div>
                 ))}
-                {pending.events.length > previewEvents.length && (
+                {effectiveEvents.length > previewEvents.length && (
                   <div className="px-3 py-1.5 text-[11px] text-slate-500 tabular-nums">
-                    + {pending.events.length - previewEvents.length} elementos adicionales
+                    + {effectiveEvents.length - previewEvents.length} elementos adicionales
                   </div>
                 )}
               </div>
@@ -514,8 +582,8 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
             className="min-h-[40px] px-4 py-2 bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer tabular-nums"
           >
             {isKronoShare
-              ? `Conectar en vivo (${pending.events.length})`
-              : `Importar (${pending.events.length})`}
+              ? `Conectar en vivo (${effectiveEvents.length})`
+              : `Importar (${effectiveEvents.length})`}
           </button>
         </div>
       </form>

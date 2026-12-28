@@ -25,7 +25,16 @@ import {
   deduplicateTaskList,
   getCoreExternalEventId,
   getSemanticTaskFingerprint,
+  normalizeTaskTitle,
 } from '../utils/taskDeduplication';
+import { expandTaskToFollowUpPeriodicSeries } from '../utils/recurrence';
+
+function normalizeCalendarMatchTitle(title?: string): string {
+  const stripped = (title || '')
+    .replace(/^[\s\u200B\uFEFF]+/, '')
+    .replace(/^(?:✅|✔️|☑️|✔|☑|🚩)\uFE0F?\s*/u, '');
+  return normalizeTaskTitle(stripped);
+}
 
 export interface ExternalCalendarEvent {
   source: ExternalCalendarSource;
@@ -48,6 +57,19 @@ export interface ExternalCalendarEvent {
   completionOutcome?: 'completed' | 'missed' | null;
 }
 
+export interface MissingCalendarPeriodicPrompt {
+  seriesKey: string;
+  recurrenceSeriesId?: string;
+  anchorTaskId: string;
+  title: string;
+  calendarName: string;
+  externalCalendarId: string;
+  externalEventId: string;
+  pendingTaskIds: string[];
+  pendingCount: number;
+  reason: 'completed_in_calendar' | 'missing_from_calendar';
+}
+
 export interface CalendarSyncRunResult {
   skipped?: boolean;
   reason?: string;
@@ -63,6 +85,7 @@ export interface CalendarSyncRunResult {
   googleNeedsAuth?: boolean;
   googleSyncedAt?: string;
   syncedIcsFeedIds: string[];
+  missingPeriodicPrompts?: MissingCalendarPeriodicPrompt[];
 }
 
 export function getApiBasePrefix(): string {
@@ -226,12 +249,18 @@ async function fetchRawIcsFromUrl(normalizedUrl: string): Promise<string> {
       url: normalizedUrl,
       headers: {
         Accept: 'text/calendar, text/plain, */*',
+        'Cache-Control': 'no-cache, no-store, max-age=0',
+        Pragma: 'no-cache',
       },
       connectTimeout: 15000,
       readTimeout: 15000,
     });
     const text = typeof res.data === 'string' ? res.data : String(res.data || '');
-    if (res.status < 200 || res.status >= 300 || !text.includes('BEGIN:VCALENDAR')) {
+    if (
+      res.status < 200 ||
+      res.status >= 300 ||
+      (!text.includes('BEGIN:VCALENDAR') && !text.includes('BEGIN:VEVENT') && !text.includes('BEGIN:VTODO'))
+    ) {
       throw new Error(
         `No se pudo descargar el calendario .ics (HTTP ${res.status || 'error'}). Verifica que el enlace de Outlook sea público.`
       );
@@ -251,12 +280,16 @@ async function fetchRawIcsFromUrl(normalizedUrl: string): Promise<string> {
         ? normalizedUrl
         : normalizedUrl;
       const directRes = await fetch(sameOriginUrl, {
-        headers: { Accept: 'text/calendar, text/plain, */*' },
+        headers: {
+          Accept: 'text/calendar, text/plain, */*',
+          'Cache-Control': 'no-cache, no-store, max-age=0',
+          Pragma: 'no-cache',
+        },
         cache: 'no-store',
       });
       if (directRes.ok) {
         const text = await directRes.text();
-        if (text.includes('BEGIN:VCALENDAR')) {
+        if (text.includes('BEGIN:VCALENDAR') || text.includes('BEGIN:VEVENT') || text.includes('BEGIN:VTODO')) {
           return text;
         }
       }
@@ -378,13 +411,20 @@ export function parseLocalIcsFileToEvents(
   feedId: string,
   targetBoardId: string,
   daysBehind = 1,
-  daysAhead = 30
+  daysAhead = 30,
+  alwaysIncludeCoreEventIds?: Set<string>
 ): ExternalCalendarEvent[] {
   const now = Date.now();
   const windowStart = now - daysBehind * 24 * 60 * 60 * 1000;
   const windowEnd = now + daysAhead * 24 * 60 * 60 * 1000;
 
-  const mapped = parseIcsContentDetailed(icsContent, calendarName, windowStart, windowEnd).events.map((ev) => ({
+  const mapped = parseIcsContentDetailed(
+    icsContent,
+    calendarName,
+    windowStart,
+    windowEnd,
+    alwaysIncludeCoreEventIds ? { alwaysIncludeEventIds: alwaysIncludeCoreEventIds } : undefined
+  ).events.map((ev) => ({
     source: 'ics' as const,
     externalEventId: `${feedId}::${ev.externalEventId}`,
     externalCalendarId: feedId,
@@ -439,6 +479,7 @@ export function applyCalendarImportWithMode(params: {
   mode: IcsImportMode;
   scopeCalendarId?: string;
   dismissedEventIds?: string[];
+  autoPeriodicFollowUp?: boolean;
 }): {
   nextTasks: TaskItem[];
   createdCount: number;
@@ -448,7 +489,15 @@ export function applyCalendarImportWithMode(params: {
   changedTasks: TaskItem[];
   removedTaskIds: string[];
 } {
-  const { existingTasks, incomingEvents, targetBoardId, mode, scopeCalendarId, dismissedEventIds } = params;
+  const {
+    existingTasks,
+    incomingEvents,
+    targetBoardId,
+    mode,
+    scopeCalendarId,
+    dismissedEventIds,
+    autoPeriodicFollowUp,
+  } = params;
 
   const removedTaskIds: string[] = [];
   let filteredBaseTasks = existingTasks;
@@ -479,11 +528,20 @@ export function applyCalendarImportWithMode(params: {
     targetBoardId,
   }));
 
+  const autoFeedIds = autoPeriodicFollowUp
+    ? new Set(
+        normalizedIncoming
+          .map((ev) => ev.externalCalendarId)
+          .filter((id): id is string => Boolean(id))
+      )
+    : undefined;
+
   const upsert = upsertCalendarEventsIntoTasks(
     filteredBaseTasks,
     normalizedIncoming,
     targetBoardId,
-    dismissedEventIds
+    dismissedEventIds,
+    autoFeedIds ? { autoPeriodicFollowUpFeedIds: autoFeedIds } : undefined
   );
   const allRemovedIds = Array.from(new Set([...removedTaskIds, ...(upsert.removedTaskIds || [])]));
 
@@ -502,7 +560,8 @@ export function upsertCalendarEventsIntoTasks(
   existingTasks: TaskItem[],
   incomingEvents: ExternalCalendarEvent[],
   fallbackBoardId: string,
-  dismissedEventIds?: string[]
+  dismissedEventIds?: string[],
+  options?: { autoPeriodicFollowUpFeedIds?: Set<string> }
 ): {
   nextTasks: TaskItem[];
   createdCount: number;
@@ -547,6 +606,71 @@ export function upsertCalendarEventsIntoTasks(
     (ev) => !isExternalEventDismissed(ev.externalEventId, dismissedSet)
   );
 
+  // Pre-compute Tier 1-3 matches so Tier 4 (1-to-1 same-calendar title reschedule) only pairs truly unmatched entries
+  const preMatchedTaskIndices = new Set<number>();
+  const unmatchedIncomingCountByFeedTitle = new Map<string, number>();
+
+  for (const ev of uniqueIncoming) {
+    const exactKey = `${ev.source}::${ev.externalEventId}`;
+    const coreKey = `${ev.source}::${getCoreExternalEventId(ev.externalEventId)}`;
+    const syntheticTask: TaskItem = {
+      id: '',
+      boardId: ev.targetBoardId || fallbackBoardId,
+      title: ev.title,
+      description: ev.description,
+      status: 'todo',
+      startDate: ev.startDate,
+      endDate: ev.endDate,
+      priority: 'media',
+      type: 'evento',
+      tags: [],
+      attachments: [],
+      comments: [],
+      reminders: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const semanticKey = getSemanticTaskFingerprint(syntheticTask);
+    let mIdx = indexByExact.get(exactKey);
+    if (mIdx === undefined && getCoreExternalEventId(ev.externalEventId)) {
+      mIdx = indexByCore.get(coreKey);
+    }
+    if (mIdx === undefined) {
+      mIdx = indexBySemantic.get(semanticKey);
+    }
+    if (mIdx !== undefined) {
+      preMatchedTaskIndices.add(mIdx);
+    } else if (ev.source === 'ics' && ev.externalCalendarId) {
+      const normTitle = normalizeCalendarMatchTitle(ev.title);
+      if (normTitle) {
+        const feedTitleKey = `${ev.externalCalendarId}::${normTitle}`;
+        unmatchedIncomingCountByFeedTitle.set(
+          feedTitleKey,
+          (unmatchedIncomingCountByFeedTitle.get(feedTitleKey) || 0) + 1
+        );
+      }
+    }
+  }
+
+  const unmatchedTaskIndicesByFeedTitle = new Map<string, number[]>();
+  nextTasks.forEach((task, idx) => {
+    if (
+      preMatchedTaskIndices.has(idx) ||
+      task.externalSource !== 'ics' ||
+      !task.externalCalendarId ||
+      task.status === 'done' ||
+      task.sharedLocalCompleted
+    ) {
+      return;
+    }
+    const normTitle = normalizeCalendarMatchTitle(task.title);
+    if (!normTitle) return;
+    const feedTitleKey = `${task.externalCalendarId}::${normTitle}`;
+    const list = unmatchedTaskIndicesByFeedTitle.get(feedTitleKey) || [];
+    list.push(idx);
+    unmatchedTaskIndicesByFeedTitle.set(feedTitleKey, list);
+  });
+
   for (const ev of uniqueIncoming) {
     const exactKey = `${ev.source}::${ev.externalEventId}`;
     const coreKey = `${ev.source}::${getCoreExternalEventId(ev.externalEventId)}`;
@@ -569,13 +693,25 @@ export function upsertCalendarEventsIntoTasks(
     };
     const semanticKey = getSemanticTaskFingerprint(syntheticTask);
 
-    // Multi-tier lookup: Exact ID -> Core UID -> Semantic (board + title + start/end)
+    // Multi-tier lookup: Exact ID -> Core UID -> Semantic (board + title + start/end) -> 1-to-1 same-calendar title reschedule
     let existingIdx = indexByExact.get(exactKey);
     if (existingIdx === undefined && getCoreExternalEventId(ev.externalEventId)) {
       existingIdx = indexByCore.get(coreKey);
     }
     if (existingIdx === undefined) {
       existingIdx = indexBySemantic.get(semanticKey);
+    }
+    if (existingIdx === undefined && ev.source === 'ics' && ev.externalCalendarId) {
+      const normTitle = normalizeCalendarMatchTitle(ev.title);
+      if (normTitle) {
+        const feedTitleKey = `${ev.externalCalendarId}::${normTitle}`;
+        const candidateList = unmatchedTaskIndicesByFeedTitle.get(feedTitleKey);
+        const unmatchedInc = unmatchedIncomingCountByFeedTitle.get(feedTitleKey) || 0;
+        if (candidateList && candidateList.length === 1 && unmatchedInc === 1) {
+          existingIdx = candidateList[0];
+          unmatchedTaskIndicesByFeedTitle.delete(feedTitleKey);
+        }
+      }
     }
 
     if (existingIdx !== undefined) {
@@ -732,13 +868,33 @@ export function upsertCalendarEventsIntoTasks(
         createdAt: nowIso,
         updatedAt: nowIso,
       };
-      nextTasks.unshift(newTask);
-      const reindexed = buildIndexes();
-      indexByExact = reindexed.exact;
-      indexByCore = reindexed.core;
-      indexBySemantic = reindexed.semantic;
-      changedTasks.push(newTask);
-      createdCount++;
+      const shouldExpandFollowUpPeriodic =
+        initialStatus !== 'done' &&
+        ev.source === 'ics' &&
+        Boolean(ev.externalCalendarId && options?.autoPeriodicFollowUpFeedIds?.has(ev.externalCalendarId)) &&
+        (titlePrefix?.kind === 'followup' ||
+          initialTags.some((tag) => tag.toLowerCase() === 'seguimiento'));
+
+      if (shouldExpandFollowUpPeriodic) {
+        const seriesTasks = expandTaskToFollowUpPeriodicSeries(newTask);
+        for (let i = seriesTasks.length - 1; i >= 0; i--) {
+          nextTasks.unshift(seriesTasks[i]);
+          changedTasks.push(seriesTasks[i]);
+        }
+        const reindexed = buildIndexes();
+        indexByExact = reindexed.exact;
+        indexByCore = reindexed.core;
+        indexBySemantic = reindexed.semantic;
+        createdCount += seriesTasks.length;
+      } else {
+        nextTasks.unshift(newTask);
+        const reindexed = buildIndexes();
+        indexByExact = reindexed.exact;
+        indexByCore = reindexed.core;
+        indexBySemantic = reindexed.semantic;
+        changedTasks.push(newTask);
+        createdCount++;
+      }
     }
   }
 
@@ -823,7 +979,9 @@ export async function runCalendarSyncAllEnabled(params: {
   const syncedIcsFeedIds: string[] = [];
 
   interface SucceededIcsFeedInfo {
+    feedName: string;
     activeEventIds: Set<string>;
+    completedEventMap: Map<string, ExternalCalendarEvent>;
     cancelledEventIds: Set<string>;
     cancelledUidPrefixes: string[];
     importMode: IcsImportMode;
@@ -831,6 +989,7 @@ export async function runCalendarSyncAllEnabled(params: {
   }
   const succeededIcsFeeds = new Map<string, SucceededIcsFeedInfo>();
   const overwriteBoardIds = new Set<string>();
+  const autoPeriodicFollowUpFeedIds = new Set<string>();
 
   // 1. Google Calendar (only if explicitly enabled)
   if (settings.google.enabled) {
@@ -871,9 +1030,40 @@ export async function runCalendarSyncAllEnabled(params: {
           }
         }
         const detailed = await fetchIcsFeedDetailed(feed, startIso, endIso, knownIdsForFeed);
-        collectedEvents.push(...detailed.events);
+        const hasPrefixMarkers = detailed.events.some(
+          (ev) => detectTitleStatusPrefix(ev.title) !== null
+        );
+        const allHavePrefixMarkers =
+          detailed.events.length > 0 &&
+          detailed.events.every((ev) => detectTitleStatusPrefix(ev.title) !== null);
+        const isFlaggedOnlyFeed =
+          feed.onlyFlaggedFollowUps === true ||
+          (feed.onlyFlaggedFollowUps === undefined && hasPrefixMarkers && allHavePrefixMarkers);
+
+        const activeFeedEvents = isFlaggedOnlyFeed
+          ? detailed.events.filter((ev) => detectTitleStatusPrefix(ev.title)?.kind === 'followup')
+          : detailed.events;
+        const completedEventMap = new Map<string, ExternalCalendarEvent>();
+        if (isFlaggedOnlyFeed) {
+          for (const ev of detailed.events) {
+            const prefix = detectTitleStatusPrefix(ev.title);
+            if (prefix?.kind === 'completed' || ev.status === 'done') {
+              completedEventMap.set(ev.externalEventId, ev);
+            }
+          }
+        }
+
+        collectedEvents.push(...activeFeedEvents);
+        const isAutoPeriodicFollowUp =
+          feed.autoPeriodicFollowUp === true ||
+          (feed.autoPeriodicFollowUp === undefined && isFlaggedOnlyFeed);
+        if (isAutoPeriodicFollowUp) {
+          autoPeriodicFollowUpFeedIds.add(feed.id);
+        }
         succeededIcsFeeds.set(feed.id, {
-          activeEventIds: new Set(detailed.events.map((ev) => ev.externalEventId)),
+          feedName: feed.name || 'Calendario ICS',
+          activeEventIds: new Set(activeFeedEvents.map((ev) => ev.externalEventId)),
+          completedEventMap,
           cancelledEventIds: new Set(detailed.cancelledEventIds),
           cancelledUidPrefixes: detailed.cancelledUidPrefixes,
           importMode: feed.importMode || 'merge',
@@ -883,7 +1073,7 @@ export async function runCalendarSyncAllEnabled(params: {
           overwriteBoardIds.add(feed.boardId);
         }
         syncedIcsFeedIds.push(feed.id);
-        providerMessages.push(`${feed.name}: ${detailed.events.length}`);
+        providerMessages.push(`${feed.name}: ${activeFeedEvents.length}`);
       } catch (err: any) {
         errors.push(err?.message || `Error en feed .ics "${feed.name}".`);
       }
@@ -899,7 +1089,75 @@ export async function runCalendarSyncAllEnabled(params: {
     return effEnd >= windowStartMs && effStart <= windowEndMs;
   };
 
-  // Reconcile cancellations, deletions, and reschedules cleanly in all modes
+  // Track 1-to-1 same-calendar reschedules whose UID or occurrence date tag changed so we update in-place instead of deleting & recreating
+  const incomingIdsByFeed = new Set<string>();
+  const incomingCoreIdsByFeed = new Set<string>();
+  for (const ev of collectedEvents) {
+    if (ev.source === 'ics' && ev.externalCalendarId) {
+      incomingIdsByFeed.add(`${ev.externalCalendarId}::${ev.externalEventId}`);
+      const cId = getCoreExternalEventId(ev.externalEventId);
+      if (cId) incomingCoreIdsByFeed.add(`${ev.externalCalendarId}::${cId}`);
+    }
+  }
+
+  const existingIdsByFeed = new Set<string>();
+  const existingCoreIdsByFeed = new Set<string>();
+  for (const t of tasks) {
+    if (t.externalSource === 'ics' && t.externalCalendarId && t.externalEventId) {
+      existingIdsByFeed.add(`${t.externalCalendarId}::${t.externalEventId}`);
+      const cId = getCoreExternalEventId(t.externalEventId);
+      if (cId) existingCoreIdsByFeed.add(`${t.externalCalendarId}::${cId}`);
+    }
+  }
+
+  const unmatchedIncomingCounts = new Map<string, number>();
+  for (const ev of collectedEvents) {
+    if (ev.source !== 'ics' || !ev.externalCalendarId) continue;
+    const hasExact = existingIdsByFeed.has(`${ev.externalCalendarId}::${ev.externalEventId}`);
+    const cId = getCoreExternalEventId(ev.externalEventId);
+    const hasCore = Boolean(cId && existingCoreIdsByFeed.has(`${ev.externalCalendarId}::${cId}`));
+    if (!hasExact && !hasCore) {
+      const normTitle = normalizeCalendarMatchTitle(ev.title);
+      if (normTitle) {
+        const key = `${ev.externalCalendarId}::${normTitle}`;
+        unmatchedIncomingCounts.set(key, (unmatchedIncomingCounts.get(key) || 0) + 1);
+      }
+    }
+  }
+
+  const missingFromFeedCounts = new Map<string, number>();
+  for (const t of tasks) {
+    if (t.externalSource !== 'ics' || !t.externalCalendarId) continue;
+    const feedInfo = succeededIcsFeeds.get(t.externalCalendarId);
+    if (!feedInfo) continue;
+    const extId = t.externalEventId || '';
+    const isExplicitlyCancelled =
+      feedInfo.cancelledEventIds.has(extId) ||
+      feedInfo.cancelledUidPrefixes.some((prefix) => extId.startsWith(prefix));
+    const isMissingFromFeed = !feedInfo.activeEventIds.has(extId);
+    const isLocallyCompleted = t.status === 'done' || Boolean(t.sharedLocalCompleted);
+    const isUserPeriodic = Boolean(t.recurrence?.enabled || t.recurrenceSeriesId);
+    if (isMissingFromFeed && !isExplicitlyCancelled && !isLocallyCompleted && !isUserPeriodic) {
+      const normTitle = normalizeCalendarMatchTitle(t.title);
+      if (normTitle) {
+        const key = `${t.externalCalendarId}::${normTitle}`;
+        missingFromFeedCounts.set(key, (missingFromFeedCounts.get(key) || 0) + 1);
+      }
+    }
+  }
+
+  const pendingTasksBySeriesId = new Map<string, TaskItem[]>();
+  for (const t of tasks) {
+    if (t.recurrenceSeriesId && t.status !== 'done') {
+      const list = pendingTasksBySeriesId.get(t.recurrenceSeriesId) || [];
+      list.push(t);
+      pendingTasksBySeriesId.set(t.recurrenceSeriesId, list);
+    }
+  }
+
+  const missingPeriodicPromptsMap = new Map<string, MissingCalendarPeriodicPrompt>();
+
+  // Reconcile cancellations, deletions, completed non-periodic tasks, and reschedules cleanly
   const removedTaskIds: string[] = [];
   const baseTasks = tasks.filter((t) => {
     if (t.externalSource === 'ics' && t.externalCalendarId) {
@@ -909,11 +1167,60 @@ export async function runCalendarSyncAllEnabled(params: {
         const isExplicitlyCancelled =
           feedInfo.cancelledEventIds.has(extId) ||
           feedInfo.cancelledUidPrefixes.some((prefix) => extId.startsWith(prefix));
-        const isMissingInWindow = !feedInfo.activeEventIds.has(extId) && overlapsSyncWindow(t);
+        const isMissingFromFeed = !feedInfo.activeEventIds.has(extId);
         const isLocallyCompleted = t.status === 'done' || Boolean(t.sharedLocalCompleted);
         const isUserPeriodic = Boolean(t.recurrence?.enabled || t.recurrenceSeriesId);
 
-        if ((isExplicitlyCancelled || (isMissingInWindow && !isUserPeriodic)) && !isLocallyCompleted) {
+        const normTitle = normalizeCalendarMatchTitle(t.title);
+        const feedTitleKey = normTitle ? `${t.externalCalendarId}::${normTitle}` : '';
+        const isOneToOneReschedule =
+          !isExplicitlyCancelled &&
+          Boolean(feedTitleKey) &&
+          unmatchedIncomingCounts.get(feedTitleKey) === 1 &&
+          missingFromFeedCounts.get(feedTitleKey) === 1;
+
+        if (isUserPeriodic && isMissingFromFeed && !isOneToOneReschedule) {
+          const pendingForSeries = t.recurrenceSeriesId
+            ? pendingTasksBySeriesId.get(t.recurrenceSeriesId) || []
+            : t.status !== 'done'
+            ? [t]
+            : [];
+          if (pendingForSeries.length > 0) {
+            const seriesKey = t.recurrenceSeriesId || t.id;
+            if (!missingPeriodicPromptsMap.has(seriesKey)) {
+              missingPeriodicPromptsMap.set(seriesKey, {
+                seriesKey,
+                recurrenceSeriesId: t.recurrenceSeriesId,
+                anchorTaskId: t.id,
+                title: t.title,
+                calendarName: t.externalCalendarName || feedInfo.feedName,
+                externalCalendarId: t.externalCalendarId,
+                externalEventId: extId,
+                pendingTaskIds: pendingForSeries.map((p) => p.id),
+                pendingCount: pendingForSeries.length,
+                reason: feedInfo.completedEventMap.has(extId)
+                  ? 'completed_in_calendar'
+                  : 'missing_from_calendar',
+              });
+            }
+          }
+          // Keep periodic series alive until user confirms finishing it
+          return true;
+        }
+
+        if (!isUserPeriodic && !isExplicitlyCancelled && isMissingFromFeed) {
+          const completedRemoteEvent = feedInfo.completedEventMap.get(extId);
+          if (completedRemoteEvent && !isLocallyCompleted) {
+            // Update existing non-periodic task to done without importing brand-new ✅ events
+            collectedEvents.push(completedRemoteEvent);
+            return true;
+          }
+        }
+
+        if (
+          (isExplicitlyCancelled || (isMissingFromFeed && !isUserPeriodic && !isOneToOneReschedule)) &&
+          !isLocallyCompleted
+        ) {
           removedTaskIds.push(t.id);
           clearTaskNotificationCache(t.id);
           return false;
@@ -940,7 +1247,10 @@ export async function runCalendarSyncAllEnabled(params: {
     baseTasks,
     collectedEvents,
     fallbackBoardId,
-    settings.dismissedEventIds
+    settings.dismissedEventIds,
+    autoPeriodicFollowUpFeedIds.size > 0
+      ? { autoPeriodicFollowUpFeedIds }
+      : undefined
   );
   const allRemovedIds = Array.from(new Set([...removedTaskIds, ...(upsert.removedTaskIds || [])]));
 
@@ -957,6 +1267,7 @@ export async function runCalendarSyncAllEnabled(params: {
     googleNeedsAuth,
     googleSyncedAt,
     syncedIcsFeedIds,
+    missingPeriodicPrompts: Array.from(missingPeriodicPromptsMap.values()),
   };
 }
 

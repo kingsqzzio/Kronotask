@@ -61,6 +61,7 @@ import {
   ExternalCalendarEvent,
   getLocalDateKey,
   isPastDailyScheduleTime,
+  MissingCalendarPeriodicPrompt,
   parseLocalIcsFileToEvents,
   previewRemoteIcsFeed,
   resolveTeamsBoardId,
@@ -198,6 +199,9 @@ import {
   Upload,
   CheckSquare,
   Trash2,
+  AlertTriangle,
+  Repeat,
+  CheckCircle2,
 } from 'lucide-react';
 
 export default function App() {
@@ -469,6 +473,9 @@ export default function App() {
     isError?: boolean;
   } | null>(null);
   const [pendingIcsImport, setPendingIcsImport] = useState<PendingIcsImport | null>(null);
+  const [pendingMissingPeriodicPrompts, setPendingMissingPeriodicPrompts] = useState<
+    MissingCalendarPeriodicPrompt[]
+  >([]);
   const [sharedBoards, setSharedBoards] = useState<SharedBoardConfig[]>(() => loadSharedBoards());
   const [sharedSubscriptions, setSharedSubscriptions] = useState<SharedBoardSubscription[]>(() =>
     loadSharedSubscriptions()
@@ -538,6 +545,150 @@ export default function App() {
     calendarSyncSettingsRef.current = next;
     setCalendarSyncSettings(next);
     saveCalendarSyncSettings(next);
+  };
+
+  const ACK_MISSING_PERIODIC_KEY = 'taskings_ack_missing_periodic_v1';
+  const loadAckMissingPeriodicSeries = (): Set<string> => {
+    try {
+      const raw = localStorage.getItem(ACK_MISSING_PERIODIC_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return new Set(parsed.filter((v): v is string => typeof v === 'string'));
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return new Set<string>();
+  };
+  const saveAckMissingPeriodicSeries = (keys: Set<string>) => {
+    try {
+      localStorage.setItem(ACK_MISSING_PERIODIC_KEY, JSON.stringify(Array.from(keys)));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleResolveMissingPeriodicPrompt = (
+    prompt: MissingCalendarPeriodicPrompt,
+    action: 'finish' | 'keep'
+  ) => {
+    setPendingMissingPeriodicPrompts((prev) =>
+      prev.filter((item) => item.seriesKey !== prompt.seriesKey)
+    );
+    const ackSet = loadAckMissingPeriodicSeries();
+
+    if (action === 'keep') {
+      ackSet.add(prompt.seriesKey);
+      saveAckMissingPeriodicSeries(ackSet);
+      setCalendarSyncFeedback({
+        message: `Se mantuvieron ${prompt.pendingCount} tareas periódicas de "${prompt.title}" en Taskings.`,
+        isError: false,
+      });
+      return;
+    }
+
+    if (ackSet.has(prompt.seriesKey)) {
+      ackSet.delete(prompt.seriesKey);
+      saveAckMissingPeriodicSeries(ackSet);
+    }
+
+    const nowIso = new Date().toISOString();
+    const pendingSet = new Set(prompt.pendingTaskIds);
+    const seriesTasks = tasksRef.current.filter((t) =>
+      prompt.recurrenceSeriesId
+        ? t.recurrenceSeriesId === prompt.recurrenceSeriesId ||
+          t.id === prompt.anchorTaskId ||
+          pendingSet.has(t.id)
+        : t.id === prompt.anchorTaskId || pendingSet.has(t.id)
+    );
+
+    const pendingSeriesTasks = seriesTasks
+      .filter((t) => t.status !== 'done')
+      .sort((a, b) => {
+        const idxA = typeof a.recurrenceIndex === 'number' ? a.recurrenceIndex : 999;
+        const idxB = typeof b.recurrenceIndex === 'number' ? b.recurrenceIndex : 999;
+        if (idxA !== idxB) return idxA - idxB;
+        return new Date(a.startDate).getTime() - new Date(b.startDate).getTime();
+      });
+
+    if (pendingSeriesTasks.length === 0) return;
+
+    const representative = pendingSeriesTasks[0];
+    const futureToRemoveIds = pendingSeriesTasks.slice(1).map((t) => t.id);
+    const removedSet = new Set(futureToRemoveIds);
+    const alreadyDoneCount = seriesTasks.filter((t) => t.status === 'done').length;
+    const totalKeptCount = alreadyDoneCount + 1;
+
+    const closedRepresentative: TaskItem = {
+      ...representative,
+      status: 'done',
+      completedAt: nowIso,
+      completionOutcome: 'completed',
+      waitingSince: null,
+      updatedAt: nowIso,
+      tags: (representative.tags || []).filter((tag) => tag !== 'Seguimiento'),
+      recurrence: representative.recurrence
+        ? { ...representative.recurrence, enabled: false }
+        : undefined,
+      ...(totalKeptCount <= 1
+        ? {
+            recurrenceSeriesId: undefined,
+            recurrenceIndex: undefined,
+            recurrenceTotal: undefined,
+          }
+        : { recurrenceTotal: totalKeptCount }),
+    };
+
+    const changedTasks: TaskItem[] = [closedRepresentative];
+    const nextTasks = tasksRef.current
+      .filter((t) => !removedSet.has(t.id))
+      .map((t) => {
+        if (t.id === closedRepresentative.id) return closedRepresentative;
+        if (
+          prompt.recurrenceSeriesId &&
+          t.recurrenceSeriesId === prompt.recurrenceSeriesId &&
+          t.status === 'done'
+        ) {
+          const updatedDone: TaskItem = {
+            ...t,
+            recurrence: t.recurrence ? { ...t.recurrence, enabled: false } : undefined,
+            recurrenceTotal: totalKeptCount,
+            updatedAt: nowIso,
+          };
+          changedTasks.push(updatedDone);
+          return updatedDone;
+        }
+        return t;
+      });
+
+    [closedRepresentative.id, ...futureToRemoveIds].forEach((id) =>
+      clearTaskNotificationCache(id)
+    );
+    updateTasks(nextTasks);
+    if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+      syncTaskMutationsBatch(currentUserRef.current, changedTasks, futureToRemoveIds);
+    }
+
+    setCalendarSyncFeedback({
+      message: `Ciclo de seguimiento finalizado para "${prompt.title}".`,
+      isError: false,
+    });
+    setInAppNotifications((prev) => [
+      {
+        id: `notif-cal-finish-${Date.now()}`,
+        title: 'Ciclo de seguimiento finalizado',
+        body:
+          futureToRemoveIds.length > 0
+            ? `Se cerró "${prompt.title}" y se cancelaron ${futureToRemoveIds.length} ciclos futuros pendientes.`
+            : `Se finalizó el ciclo de seguimiento de "${prompt.title}".`,
+        type: 'success',
+        timestamp: nowIso,
+        taskId: closedRepresentative.id,
+      },
+      ...prev,
+    ]);
   };
 
   const handleCalendarSyncSettingsChange = (next: CalendarSyncSettings) => {
@@ -1569,6 +1720,45 @@ export default function App() {
         }
       }
 
+      if (result.missingPeriodicPrompts && result.missingPeriodicPrompts.length > 0) {
+        const ackSet = loadAckMissingPeriodicSeries();
+        const surfacedPrompts =
+          mode === 'auto'
+            ? result.missingPeriodicPrompts.filter((p) => !ackSet.has(p.seriesKey))
+            : result.missingPeriodicPrompts;
+
+        if (surfacedPrompts.length > 0) {
+          setPendingMissingPeriodicPrompts((prev) => {
+            const existingKeys = new Set(prev.map((p) => p.seriesKey));
+            const additions = surfacedPrompts.filter((p) => !existingKeys.has(p.seriesKey));
+            return additions.length > 0 ? [...prev, ...additions] : prev;
+          });
+
+          const firstPrompt = surfacedPrompts[0];
+          const reasonLabel =
+            firstPrompt.reason === 'completed_in_calendar'
+              ? 'fue marcada como completada (✅) en el calendario'
+              : 'ya no existe activa en el calendario';
+          setInAppNotifications((prev) => [
+            {
+              id: `notif-cal-missing-periodic-${Date.now()}`,
+              title:
+                surfacedPrompts.length === 1
+                  ? 'Tarea periódica sin seguimiento en calendario'
+                  : `${surfacedPrompts.length} tareas periódicas ya no están en calendario`,
+              body:
+                surfacedPrompts.length === 1
+                  ? `"${firstPrompt.title}" ${reasonLabel}, pero aquí quedan ${firstPrompt.pendingCount} tareas periódicas. Confirma si deseas finalizar el ciclo.`
+                  : `"${firstPrompt.title}" y otras ${surfacedPrompts.length - 1} ya no están en el calendario, pero mantienen ciclos periódicos aquí.`,
+              type: 'warning',
+              timestamp: new Date().toISOString(),
+              taskId: firstPrompt.anchorTaskId,
+            },
+            ...prev,
+          ]);
+        }
+      }
+
       const summaryParts = [
         `${result.createdCount} creadas`,
         `${result.updatedCount} actualizadas`,
@@ -2074,7 +2264,20 @@ export default function App() {
     const now = Date.now();
     const windowStart = now - (cfg.syncDaysBehind || 1) * 24 * 60 * 60 * 1000;
     const windowEnd = now + (cfg.syncDaysAhead || 30) * 24 * 60 * 60 * 1000;
-    const detailed = parseIcsContentDetailed(content, cleanName, windowStart, windowEnd);
+    const knownIdsForFeed = new Set<string>();
+    for (const t of tasksRef.current) {
+      if (t.externalSource === 'ics' && t.externalEventId) {
+        const coreId = getCoreExternalEventId(t.externalEventId);
+        if (coreId) knownIdsForFeed.add(coreId);
+      }
+    }
+    const detailed = parseIcsContentDetailed(
+      content,
+      cleanName,
+      windowStart,
+      windowEnd,
+      knownIdsForFeed.size > 0 ? { alwaysIncludeEventIds: knownIdsForFeed } : undefined
+    );
     const events: ExternalCalendarEvent[] = detailed.events.map((ev) => ({
       source: 'ics' as const,
       externalEventId: `${feedId}::${ev.externalEventId}`,
@@ -2250,6 +2453,8 @@ export default function App() {
       return;
     }
 
+    const eventsToImport = choice.filteredEvents;
+
     // 2. Standard .ics URL or File with per_origin_board separation
     if (choice.targetMode === 'per_origin_board') {
       const workingBoards = [...boardsRef.current];
@@ -2257,7 +2462,7 @@ export default function App() {
       const palette = ['#2563eb', '#0d9488', '#6366f1', '#d97706', '#059669', '#e11d48'];
       let boardsAdded = false;
 
-      const mappedEvents = choice.pending.events.map((ev) => {
+      const mappedEvents = eventsToImport.map((ev) => {
         const originName = (ev.originBoardName || '').trim();
         if (!originName) {
           return { ...ev, targetBoardId: finalBoardId };
@@ -2300,7 +2505,10 @@ export default function App() {
         tasksRef.current,
         mappedEvents,
         finalBoardId,
-        calendarSyncSettingsRef.current.dismissedEventIds
+        calendarSyncSettingsRef.current.dismissedEventIds,
+        choice.autoPeriodicFollowUp
+          ? { autoPeriodicFollowUpFeedIds: new Set([choice.pending.feedId]) }
+          : undefined
       );
       if (upsert.createdCount > 0 || upsert.updatedCount > 0) {
         updateTasks(upsert.nextTasks);
@@ -2321,11 +2529,12 @@ export default function App() {
     // 3. Standard single-board .ics import
     const result = applyCalendarImportWithMode({
       existingTasks: tasksRef.current,
-      incomingEvents: choice.pending.events,
+      incomingEvents: eventsToImport,
       targetBoardId: finalBoardId,
       mode: choice.mode,
       scopeCalendarId: choice.pending.feedId,
       dismissedEventIds: calendarSyncSettingsRef.current.dismissedEventIds,
+      autoPeriodicFollowUp: choice.autoPeriodicFollowUp,
     });
 
     if (result.createdCount > 0 || result.updatedCount > 0 || result.removedCount > 0) {
@@ -2356,8 +2565,10 @@ export default function App() {
         boardId: finalBoardId,
         enabled: true,
         importMode: recurringMode,
+        onlyFlaggedFollowUps: choice.onlyFlaggedFollowUps,
+        autoPeriodicFollowUp: choice.autoPeriodicFollowUp,
         lastSyncedAt: nowIso,
-        eventCount: choice.pending.events.length,
+        eventCount: eventsToImport.length,
       };
       const nextFeeds =
         existingIdx >= 0
@@ -2399,13 +2610,21 @@ export default function App() {
 
   const handleImportLocalIcsFile = (content: string, fileName: string, targetBoardId: string) => {
     const feedId = `local-${fileName.toLowerCase().replace(/[^a-z0-9]/g, '-')}`;
+    const knownIdsForFeed = new Set<string>();
+    for (const t of tasksRef.current) {
+      if (t.externalSource === 'ics' && t.externalEventId) {
+        const coreId = getCoreExternalEventId(t.externalEventId);
+        if (coreId) knownIdsForFeed.add(coreId);
+      }
+    }
     const events = parseLocalIcsFileToEvents(
       content,
       fileName.replace(/\.ics$/i, ''),
       feedId,
       targetBoardId || resolveTeamsBoardId(boardsRef.current),
       calendarSyncSettingsRef.current.syncDaysBehind || 1,
-      calendarSyncSettingsRef.current.syncDaysAhead || 30
+      calendarSyncSettingsRef.current.syncDaysAhead || 30,
+      knownIdsForFeed.size > 0 ? knownIdsForFeed : undefined
     );
     const upsert = upsertCalendarEventsIntoTasks(
       tasksRef.current,
@@ -2439,9 +2658,9 @@ export default function App() {
     });
   };
 
-  // Daily 08:30 AM + Throttled Foreground Calendar Sync (every 15 min on open/resume to catch cancelled or rescheduled meetings)
+  // Daily 08:30 AM + Throttled Foreground Calendar Sync (every 3 min on open/resume to catch rescheduled tasks, cancellations, and To Do updates)
   useEffect(() => {
-    const FOREGROUND_SYNC_COOLDOWN_MS = 15 * 60 * 1000;
+    const FOREGROUND_SYNC_COOLDOWN_MS = 3 * 60 * 1000;
 
     const evaluateCalendarSync = (allowCooldownRefresh: boolean) => {
       if (
@@ -4288,11 +4507,21 @@ export default function App() {
           const isTeamsBoard =
             !isMasterBoard &&
             (currentBoard.id === 'board-teams' || currentBoard.name.trim().toLowerCase() === 'teams');
-          if (!isTeamsBoard) return null;
-
           const hasActiveCalendarConnector =
             calendarSyncSettings.masterEnabled &&
             (calendarSyncSettings.google.enabled || calendarSyncSettings.ics.enabled);
+          const boardHasConnectedCalendar =
+            hasActiveCalendarConnector &&
+            (isMasterBoard ||
+              (calendarSyncSettings.ics.enabled &&
+                calendarSyncSettings.ics.feeds.some(
+                  (f) => f.enabled && f.boardId === currentBoard.id
+                )) ||
+              (calendarSyncSettings.google.enabled &&
+                (calendarSyncSettings.google.boardId || resolveTeamsBoardId(boards)) ===
+                  currentBoard.id));
+
+          if (!isTeamsBoard && !boardHasConnectedCalendar) return null;
 
           if (!hasActiveCalendarConnector) {
             return (
@@ -5205,6 +5434,94 @@ export default function App() {
         onCancel={() => setPendingIcsImport(null)}
         onConfirm={handleConfirmIcsImport}
       />
+
+      {/* Confirmation Modal when a periodic follow-up disappears or is marked ✅ in external calendar */}
+      {pendingMissingPeriodicPrompts[0] && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden">
+            <div className="px-5 py-4 border-b border-amber-200 bg-amber-50/70 flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-xl bg-amber-100 text-amber-700 shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Tarea ya no activa en el calendario
+                  </h3>
+                  <p className="text-xs text-amber-800 mt-0.5">
+                    {pendingMissingPeriodicPrompts[0].calendarName}
+                    {pendingMissingPeriodicPrompts.length > 1
+                      ? ` · 1 de ${pendingMissingPeriodicPrompts.length} avisos`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setPendingMissingPeriodicPrompts((prev) =>
+                    prev.filter((p) => p.seriesKey !== pendingMissingPeriodicPrompts[0].seriesKey)
+                  )
+                }
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-amber-100/60 cursor-pointer"
+                title="Decidir luego"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                <p className="text-xs font-bold text-slate-900 break-words">
+                  {pendingMissingPeriodicPrompts[0].title}
+                </p>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  {pendingMissingPeriodicPrompts[0].reason === 'completed_in_calendar'
+                    ? 'Se detectó que esta tarea fue marcada como completada (✅) en tu calendario.'
+                    : 'Se detectó que esta tarea ya no aparece con bandera activa en tu calendario.'}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-800">
+                <Repeat className="w-4 h-4 shrink-0" />
+                <span className="text-xs font-semibold">
+                  Aquí en Taskings quedan{' '}
+                  {pendingMissingPeriodicPrompts[0].pendingCount}{' '}
+                  {pendingMissingPeriodicPrompts[0].pendingCount === 1
+                    ? 'tarea periódica pendiente'
+                    : 'tareas periódicas pendientes'}.
+                </span>
+              </div>
+
+              <p className="text-xs text-slate-600">
+                ¿Deseas finalizar el ciclo de seguimiento completo o mantener las tareas periódicas aquí?
+              </p>
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row gap-2 sm:justify-end">
+              <button
+                type="button"
+                onClick={() =>
+                  handleResolveMissingPeriodicPrompt(pendingMissingPeriodicPrompts[0], 'keep')
+                }
+                className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 text-xs font-semibold cursor-pointer transition-colors"
+              >
+                Mantener periódicas aquí
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  handleResolveMissingPeriodicPrompt(pendingMissingPeriodicPrompts[0], 'finish')
+                }
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-sm"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Finalizar ciclo de seguimiento
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

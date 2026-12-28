@@ -396,7 +396,7 @@ export const AccountSyncSettingsTab: React.FC<AccountSyncSettingsTabProps> = ({
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
               {settings.masterEnabled
-                ? 'Habilitada · Solo correrán los conectores que enciendas abajo, una vez al día a las 08:30 AM (hora local) y cuando sincronices manualmente desde el tablero Teams.'
+                ? 'Habilitada · Los conectores encendidos se actualizan diariamente a las 08:30 AM, al volver a abrir la app y cuando sincronices manualmente.'
                 : 'Apagada por defecto · Ni Google Calendar ni tus calendarios .ics ejecutarán consultas hasta que actives este interruptor y enciendas cada conector.'}
             </p>
           </div>
@@ -617,7 +617,61 @@ export const AccountSyncSettingsTab: React.FC<AccountSyncSettingsTabProps> = ({
                             <p className="text-[11px] text-slate-500 truncate">{feed.url}</p>
                           )}
                         </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onChange({
+                                ...settings,
+                                ics: {
+                                  ...settings.ics,
+                                  feeds: settings.ics.feeds.map((f) =>
+                                    f.id === feed.id
+                                      ? {
+                                          ...f,
+                                          onlyFlaggedFollowUps: !f.onlyFlaggedFollowUps,
+                                        }
+                                      : f
+                                  ),
+                                },
+                              })
+                            }
+                            className={`px-2 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition-colors ${
+                              feed.onlyFlaggedFollowUps
+                                ? 'bg-amber-50 border-amber-300 text-amber-800'
+                                : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                            }`}
+                            title="Leer solo tareas con bandera 🚩 (en seguimiento)"
+                          >
+                            {feed.onlyFlaggedFollowUps ? 'Solo 🚩' : 'Todo el .ics'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onChange({
+                                ...settings,
+                                ics: {
+                                  ...settings.ics,
+                                  feeds: settings.ics.feeds.map((f) =>
+                                    f.id === feed.id
+                                      ? {
+                                          ...f,
+                                          autoPeriodicFollowUp: !f.autoPeriodicFollowUp,
+                                        }
+                                      : f
+                                  ),
+                                },
+                              })
+                            }
+                            className={`px-2 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer transition-colors ${
+                              feed.autoPeriodicFollowUp
+                                ? 'bg-indigo-50 border-indigo-300 text-indigo-800'
+                                : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                            }`}
+                            title="Convertir nuevas tareas 🚩 en serie periódica cada 3 días hábiles (6 tareas)"
+                          >
+                            {feed.autoPeriodicFollowUp ? 'Periódica 3d×6' : 'Única'}
+                          </button>
                           <button
                             type="button"
                             onClick={() =>

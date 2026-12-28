@@ -482,9 +482,12 @@ async function fetchExternalIcsSafely(rawUrl: string): Promise<{ content: string
       const response = await fetch(currentUrl.toString(), {
         method: 'GET',
         redirect: 'manual',
+        cache: 'no-store',
         signal: controller.signal,
         headers: {
           Accept: 'text/calendar, text/plain, */*',
+          'Cache-Control': 'no-cache, no-store, max-age=0',
+          Pragma: 'no-cache',
           'User-Agent': 'Taskings-CalendarSync/1.0',
         },
       });
@@ -513,7 +516,11 @@ async function fetchExternalIcsSafely(rawUrl: string): Promise<{ content: string
       }
 
       const text = Buffer.from(arrayBuf).toString('utf8');
-      if (!text.includes('BEGIN:VCALENDAR') && !text.includes('BEGIN:VEVENT')) {
+      if (
+        !text.includes('BEGIN:VCALENDAR') &&
+        !text.includes('BEGIN:VEVENT') &&
+        !text.includes('BEGIN:VTODO')
+      ) {
         throw new Error('El enlace descargado no contiene un calendario .ics válido.');
       }
 
@@ -620,7 +627,7 @@ function formatSharedRRuleServer(rule: any): string | null {
 }
 
 const icsFeedCache = new Map<string, { icsBody: string; expiresAt: number }>();
-const ICS_CACHE_TTL_MS = 5 * 60 * 1000;
+const ICS_CACHE_TTL_MS = 15 * 1000;
 
 export function registerCalendarRoutes(app: Express): void {
   const registerBoth = (
@@ -758,11 +765,14 @@ export function registerCalendarRoutes(app: Express): void {
 
     const tokenDigest = crypto.createHash('sha256').update(token).digest('hex').slice(0, 16);
     const cacheKey = `${shareId}:${tokenDigest}`;
-    const cachedFeed = icsFeedCache.get(cacheKey);
+    const bypassCache =
+      String(req.headers['cache-control'] || '').toLowerCase().includes('no-cache') ||
+      String(req.headers.pragma || '').toLowerCase().includes('no-cache');
+    const cachedFeed = !bypassCache ? icsFeedCache.get(cacheKey) : undefined;
     if (cachedFeed && cachedFeed.expiresAt > Date.now()) {
       res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
       res.setHeader('Content-Disposition', `inline; filename="taskings-${shareId}.ics"`);
-      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.setHeader('Cache-Control', 'public, max-age=15, must-revalidate');
       res.status(200).send(cachedFeed.icsBody);
       return;
     }
@@ -932,7 +942,7 @@ export function registerCalendarRoutes(app: Express): void {
 
       res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
       res.setHeader('Content-Disposition', `inline; filename="taskings-${shareId}.ics"`);
-      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.setHeader('Cache-Control', 'public, max-age=15, must-revalidate');
       res.status(200).send(icsBody);
     } catch (err) {
       res

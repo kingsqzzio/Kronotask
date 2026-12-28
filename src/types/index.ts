@@ -335,6 +335,8 @@ export interface IcsFeedSource {
   boardId: string;
   enabled: boolean;
   importMode?: IcsImportMode;
+  onlyFlaggedFollowUps?: boolean;
+  autoPeriodicFollowUp?: boolean;
   lastSyncedAt?: string;
   eventCount?: number;
 }
