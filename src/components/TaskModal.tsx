@@ -55,6 +55,7 @@ import {
   Bell,
   BellOff,
   Volume2,
+  User,
   Users,
   CheckCircle2,
 } from 'lucide-react';
@@ -138,6 +139,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const [boardId, setBoardId] = useState(currentBoardId);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
+  const [assignee, setAssignee] = useState('');
   const [status, setStatus] = useState<TaskStatus>(initialStatus);
   const [priority, setPriority] = useState<string>('media');
   const [type, setType] = useState<string>('tarea');
@@ -235,6 +237,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setBoardId(getValidBoardId(task.boardId || currentBoardId));
       setTitle(task.title);
       setDescription(task.description || '');
+      setAssignee(task.assignee || '');
       setStatus(task.status);
       setPriority(task.priority);
       setType(task.type);
@@ -302,6 +305,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setBoardId(targetBoard);
       setTitle('');
       setDescription('');
+      setAssignee('');
       setStatus(initialStatus);
       setPriority(allPriorities[1]?.id || 'media');
       setType(allTypes.find(t => t.id === 'tarea' || t.name.toLowerCase() === 'tarea')?.id || 'tarea');
@@ -358,7 +362,16 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     return allTasks.filter(
       (t) => t.recurrenceSeriesId === task.recurrenceSeriesId && t.id !== task.id && t.status !== 'done'
     ).length;
-  }, [allTasks, task?.recurrenceSeriesId, task?.id]);
+  }, [allTasks, task?.id, task?.recurrenceSeriesId]);
+
+  const availableAssignees = useMemo(() => {
+    const unique = new Set<string>();
+    for (const t of allTasks) {
+      const name = t.assignee?.trim();
+      if (name) unique.add(name);
+    }
+    return Array.from(unique).sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }));
+  }, [allTasks]);
 
   const spanHours = useMemo(() => {
     if (!startDate || !endDate) return 0;
@@ -689,6 +702,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       boardId,
       title: title.trim(),
       description: description.trim(),
+      assignee: assignee.trim() || undefined,
       status,
       waitingSince: task?.waitingSince ?? null,
       waitingDays: task?.waitingDays,
@@ -1997,6 +2011,40 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                       </div>
                       <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
                     </button>
+                  </div>
+                </div>
+
+                {/* Assigned Person */}
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                    Asignado a
+                  </label>
+                  <div className="relative">
+                    <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      list="taskings-assignees-list"
+                      disabled={isSharedReadOnly}
+                      value={assignee}
+                      onChange={(e) => setAssignee(e.target.value)}
+                      placeholder="Nombre del responsable (o etiqueta Asignado: Nombre en .ics)"
+                      className="w-full pl-9 pr-8 py-2 text-sm bg-slate-50 disabled:opacity-75 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500 transition-all text-slate-900 font-medium"
+                    />
+                    {assignee && !isSharedReadOnly && (
+                      <button
+                        type="button"
+                        onClick={() => setAssignee('')}
+                        title="Quitar persona asignada"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <datalist id="taskings-assignees-list">
+                      {availableAssignees.map((person) => (
+                        <option key={person} value={person} />
+                      ))}
+                    </datalist>
                   </div>
                 </div>
 

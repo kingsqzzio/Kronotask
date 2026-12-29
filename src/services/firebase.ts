@@ -1605,6 +1605,7 @@ export async function syncSharedBoardActiveTasksDiff(
         prev.type !== taskRec.type ||
         prev.originBoardId !== taskRec.originBoardId ||
         prev.originBoardName !== taskRec.originBoardName ||
+        (prev.assignee || '') !== (taskRec.assignee || '') ||
         (prev.meetingUrl || '') !== (taskRec.meetingUrl || '') ||
         JSON.stringify(prev.tags || []) !== JSON.stringify(taskRec.tags || []) ||
         JSON.stringify(prev.recurrence || null) !== JSON.stringify(taskRec.recurrence || null);

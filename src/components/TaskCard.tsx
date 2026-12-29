@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   Paperclip,
   Repeat,
+  User,
   XCircle,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
@@ -349,6 +350,16 @@ export const TaskCard: React.FC<TaskCardProps> = ({
           </span>
         </div>
       </div>
+
+      {task.assignee?.trim() && (
+        <div
+          className="flex items-center gap-1 mt-0.5 min-w-0 text-[10px] font-semibold text-slate-600"
+          title={`Asignado a: ${task.assignee}`}
+        >
+          <User className="w-3 h-3 text-slate-400 shrink-0" />
+          <span className="truncate">{task.assignee}</span>
+        </div>
+      )}
     </div>
   );
 };

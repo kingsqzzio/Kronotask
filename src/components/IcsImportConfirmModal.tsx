@@ -9,7 +9,7 @@ import {
 } from '../types';
 import { ExternalCalendarEvent } from '../services/calendarSync';
 import { DetectedOriginBoard, detectTitleStatusPrefix } from '../utils/icsParser';
-import { AlertTriangle, Calendar, Check, FolderPlus, Layers, ShieldCheck, Users, X } from 'lucide-react';
+import { AlertTriangle, Calendar, Check, FolderPlus, Layers, ShieldCheck, User, Users, X } from 'lucide-react';
 
 export interface PendingIcsImport {
   sourceType: 'url' | 'file' | 'krono_share';
@@ -545,6 +545,15 @@ export const IcsImportConfirmModal: React.FC<IcsImportConfirmModalProps> = ({
                       )}
                       {ev.originBoardName && (
                         <span className="text-[11px] text-slate-500 ml-1">· {ev.originBoardName}</span>
+                      )}
+                      {ev.assignee && (
+                        <span
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 shrink-0 ml-1"
+                          title={`Asignado a: ${ev.assignee}`}
+                        >
+                          <User className="w-3 h-3 text-slate-400" />
+                          <span>{ev.assignee}</span>
+                        </span>
                       )}
                     </div>
                     <span className="text-[11px] text-slate-500 shrink-0 tabular-nums">

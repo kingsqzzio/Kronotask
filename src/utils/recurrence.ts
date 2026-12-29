@@ -338,6 +338,26 @@ export function expandTaskToFollowUpPeriodicSeries(
   return generateRecurringTaskSeries(enrichedTask, options);
 }
 
+export function isCalendarFollowUpSeries(allTasks: TaskItem[], task: TaskItem): boolean {
+  if (!task) return false;
+  const seriesTasks = task.recurrenceSeriesId
+    ? allTasks.filter((t) => t.recurrenceSeriesId === task.recurrenceSeriesId)
+    : [task];
+  const hasIcsAnchor = seriesTasks.some((t) => t.externalSource === 'ics');
+  if (!hasIcsAnchor) return false;
+  const hasFollowUpTag = seriesTasks.some(
+    (t) => Array.isArray(t.tags) && t.tags.some((tag) => tag.toLowerCase() === 'seguimiento')
+  );
+  const hasFollowUpTitle = seriesTasks.some((t) =>
+    /^🚩\uFE0F?/u.test((t.title || '').replace(/^[\s\u200B\uFEFF]+/, ''))
+  );
+  const isWorkdayFollowUpRule =
+    task.recurrence?.enabled === true &&
+    task.recurrence.unit === 'workdays' &&
+    task.recurrence.interval === 3;
+  return hasFollowUpTag || hasFollowUpTitle || isWorkdayFollowUpRule;
+}
+
 export type RecurrenceCompletionAction =
   | { type: 'continue' }
   | { type: 'extend'; extraCycles: number }
@@ -370,7 +390,8 @@ export function getFuturePendingSeriesTasks(allTasks: TaskItem[], currentTask: T
 export function extendRecurringSeries(
   allTasks: TaskItem[],
   referenceTask: TaskItem,
-  extraCycles: number
+  extraCycles: number,
+  options?: { skipPastBeforeMs?: number; durationHours?: number }
 ): {
   seriesId: string;
   updatedExistingTasks: TaskItem[];
@@ -415,11 +436,27 @@ export function extendRecurringSeries(
 
   let curStart = anchorLastTask.startDate;
   let curEnd = anchorLastTask.endDate;
+  if (options?.durationHours && options.durationHours > 0) {
+    const sMs = new Date(curStart).getTime();
+    if (!isNaN(sMs)) {
+      curEnd = new Date(sMs + options.durationHours * 60 * 60 * 1000).toISOString();
+    }
+  }
   const nowIso = new Date().toISOString();
 
   for (let i = 1; i <= safeExtra; i++) {
     const nextIndex = maxExistingIndex + i;
-    const { nextStart, nextEnd } = calculateNextOccurrence(curStart, curEnd, baseRule);
+    let { nextStart, nextEnd } = calculateNextOccurrence(curStart, curEnd, baseRule);
+
+    if (i === 1 && typeof options?.skipPastBeforeMs === 'number') {
+      let guard = 0;
+      while (new Date(nextStart).getTime() < options.skipPastBeforeMs && guard < 120) {
+        const stepped = calculateNextOccurrence(nextStart, nextEnd, baseRule);
+        nextStart = stepped.nextStart;
+        nextEnd = stepped.nextEnd;
+        guard++;
+      }
+    }
 
     let newId = `task-${seriesId}-${nextIndex}`;
     if (existingIds.has(newId)) {
@@ -427,7 +464,7 @@ export function extendRecurringSeries(
     }
     existingIds.add(newId);
 
-    newlyCreatedTasks.push({
+    const createdCycle: TaskItem = {
       ...referenceTask,
       id: newId,
       status: 'todo',
@@ -438,6 +475,7 @@ export function extendRecurringSeries(
       endDate: nextEnd,
       completedAt: null,
       completionOutcome: null,
+      sharedLocalCompleted: false,
       recurrence: { ...baseRule },
       recurrenceSeriesId: seriesId,
       recurrenceIndex: nextIndex,
@@ -445,7 +483,14 @@ export function extendRecurringSeries(
       comments: [],
       createdAt: nowIso,
       updatedAt: nowIso,
-    });
+    };
+    delete createdCycle.externalSource;
+    delete createdCycle.externalEventId;
+    delete createdCycle.externalCalendarId;
+    delete createdCycle.externalCalendarName;
+    delete createdCycle.lastSyncedAt;
+
+    newlyCreatedTasks.push(createdCycle);
 
     curStart = nextStart;
     curEnd = nextEnd;

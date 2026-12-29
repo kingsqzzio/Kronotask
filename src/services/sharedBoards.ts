@@ -117,6 +117,7 @@ export function toSharedTaskRecord(
     updatedAt: (task.updatedAt || new Date().toISOString()).slice(0, 64),
   };
 
+  if (task.assignee?.trim()) rec.assignee = task.assignee.trim().slice(0, 120);
   if (task.recurrence) rec.recurrence = task.recurrence;
   if (task.recurrenceSeriesId) rec.recurrenceSeriesId = task.recurrenceSeriesId;
   if (typeof task.recurrenceIndex === 'number') rec.recurrenceIndex = task.recurrenceIndex;
@@ -285,6 +286,7 @@ export function mergeIncomingSharedTasks(params: {
           priority: rt.priority,
           type: rt.type,
           tags: rt.tags || [],
+          assignee: rt.assignee,
           recurrence: rt.recurrence,
           recurrenceSeriesId: rt.recurrenceSeriesId,
           recurrenceIndex: rt.recurrenceIndex,
@@ -317,6 +319,7 @@ export function mergeIncomingSharedTasks(params: {
         priority: rt.priority || 'media',
         type: rt.type || 'tarea',
         tags: rt.tags || [],
+        assignee: rt.assignee,
         recurrence: rt.recurrence,
         recurrenceSeriesId: rt.recurrenceSeriesId,
         recurrenceIndex: rt.recurrenceIndex,

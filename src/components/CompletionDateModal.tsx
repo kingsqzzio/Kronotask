@@ -1,6 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { TaskItem } from '../types';
-import { RecurrenceCompletionAction, getFuturePendingSeriesTasks } from '../utils/recurrence';
+import {
+  RecurrenceCompletionAction,
+  getFuturePendingSeriesTasks,
+  isCalendarFollowUpSeries,
+} from '../utils/recurrence';
 import { CustomDateTimePicker } from './CustomDateTimePicker';
 import {
   CheckCircle2,
@@ -64,6 +68,7 @@ export const CompletionDateModal: React.FC<CompletionDateModalProps> = ({
   const totalCount = task.recurrenceTotal || seriesTasks.length || 1;
   const hasFuturePending = futurePendingTasks.length > 0;
   const isContinuous = task.recurrence?.endCondition === 'never';
+  const isCalendarFollowUp = isCalendarFollowUpSeries(allTasks, task);
 
   const scheduledEnd = new Date(task.endDate);
 
@@ -462,6 +467,8 @@ export const CompletionDateModal: React.FC<CompletionDateModalProps> = ({
                         ? 'Continuar con la serie programada'
                         : isContinuous
                         ? 'Generar siguiente ciclo automáticamente'
+                        : isCalendarFollowUp
+                        ? 'Generar siguiente bloque de 6 ciclos'
                         : 'Concluir serie aquí (último ciclo)'}
                     </span>
                     <span className="text-[11px] text-slate-500 block leading-tight mt-0.5">
@@ -471,6 +478,8 @@ export const CompletionDateModal: React.FC<CompletionDateModalProps> = ({
                           } programados después de este.`
                         : isContinuous
                         ? `Se programará el ciclo ${currentIndex + 1} al cerrar.`
+                        : isCalendarFollowUp
+                        ? 'Se programarán 6 ciclos nuevos (cada 3 días hábiles) mientras siga en seguimiento.'
                         : 'Cierra este último ciclo sin generar más repeticiones.'}
                     </span>
                   </div>
@@ -548,7 +557,7 @@ export const CompletionDateModal: React.FC<CompletionDateModalProps> = ({
                 )}
 
                 {/* Option: Resolved early / Stop future follow-up */}
-                {(hasFuturePending || isContinuous) && (
+                {(hasFuturePending || isContinuous || isCalendarFollowUp) && (
                   <button
                     type="button"
                     onClick={() => setSeriesAction('finish')}

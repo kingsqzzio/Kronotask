@@ -145,6 +145,7 @@ import {
   stopRecurringSeriesAfter,
   consolidateSeriesToSingleTask,
   replanSeriesFromTask,
+  isCalendarFollowUpSeries,
   RecurrenceCompletionAction,
 } from './utils/recurrence';
 import { calculateTimeLevel } from './utils/timeColor';
@@ -202,6 +203,7 @@ import {
   AlertTriangle,
   Repeat,
   CheckCircle2,
+  User,
 } from 'lucide-react';
 
 export default function App() {
@@ -328,6 +330,7 @@ export default function App() {
   const [filterPriority, setFilterPriority] = useState<string>('all');
   const [filterType, setFilterType] = useState<string>('all');
   const [filterTag, setFilterTag] = useState<string>('all');
+  const [filterAssignee, setFilterAssignee] = useState<string>('all');
 
   // Notifications
   const [inAppNotifications, setInAppNotifications] = useState<InAppNotification[]>([]);
@@ -2219,6 +2222,7 @@ export default function App() {
       priority: ev.priority,
       type: ev.type,
       tags: ev.tags,
+      assignee: ev.assignee,
       status: ev.kronoStatus,
       completedAt: ev.completedAt,
       completionOutcome: ev.completionOutcome,
@@ -2274,6 +2278,7 @@ export default function App() {
       priority: ev.priority,
       type: ev.type,
       tags: ev.tags,
+      assignee: ev.assignee,
       status: ev.kronoStatus,
       completedAt: ev.completedAt,
       completionOutcome: ev.completionOutcome,
@@ -2339,6 +2344,7 @@ export default function App() {
           priority: ev.priority || 'media',
           type: ev.type || 'tarea',
           tags: ev.tags || [],
+          assignee: ev.assignee,
           meetingUrl: ev.meetingUrl,
           updatedBy: shareMeta.ownerName,
           createdAt: nowIso,
@@ -3099,11 +3105,58 @@ export default function App() {
 
     const closedTask = updatedTasks.find((t) => t.id === taskId);
 
-    if (newStatus === 'done' && closedTask && recurrenceAction?.type === 'extend') {
+    const hasFutureInSeriesForFollowUp = task.recurrenceSeriesId
+      ? tasks.some((t) => t.recurrenceSeriesId === task.recurrenceSeriesId && t.id !== task.id && t.status !== 'done')
+      : false;
+    const shouldAutoRenewFollowUpBatch =
+      newStatus === 'done' &&
+      Boolean(closedTask) &&
+      recurrenceAction?.type !== 'extend' &&
+      recurrenceAction?.type !== 'finish' &&
+      !hasFutureInSeriesForFollowUp &&
+      isCalendarFollowUpSeries(tasks, task);
+
+    if (shouldAutoRenewFollowUpBatch && closedTask) {
+      const todayStart = new Date();
+      todayStart.setHours(0, 0, 0, 0);
       const { updatedExistingTasks, newlyCreatedTasks, newTotal } = extendRecurringSeries(
         updatedTasks,
         closedTask,
-        recurrenceAction.extraCycles
+        6,
+        { skipPastBeforeMs: todayStart.getTime(), durationHours: 2 }
+      );
+      const updatedMap = new Map(updatedExistingTasks.map((t) => [t.id, t]));
+      updatedTasks = [
+        ...newlyCreatedTasks,
+        ...updatedTasks.map((t) => updatedMap.get(t.id) || t),
+      ];
+      setInAppNotifications((prev) => [
+        ...prev,
+        {
+          id: `notif-followup-batch-${Date.now()}`,
+          title: 'Seguimiento Renovado (+6 ciclos)',
+          body: `Se generaron 6 ciclos nuevos cada 3 días hábiles para "${task.title}" (Total: ${newTotal} ciclos).`,
+          type: 'info',
+          timestamp: new Date().toISOString(),
+          taskId: newlyCreatedTasks[0]?.id,
+        },
+      ]);
+      updateTasks(updatedTasks);
+      if (currentUser && realtimeSyncEnabled) {
+        syncTaskMutationsBatch(currentUser, [...updatedExistingTasks, ...newlyCreatedTasks], []);
+      }
+      return;
+    }
+
+    if (newStatus === 'done' && closedTask && recurrenceAction?.type === 'extend') {
+      const todayStart = new Date();
+      todayStart.setHours(0, 0, 0, 0);
+      const isCalFollowUp = isCalendarFollowUpSeries(tasks, task);
+      const { updatedExistingTasks, newlyCreatedTasks, newTotal } = extendRecurringSeries(
+        updatedTasks,
+        closedTask,
+        recurrenceAction.extraCycles,
+        isCalFollowUp ? { skipPastBeforeMs: todayStart.getTime(), durationHours: 2 } : undefined
       );
       const updatedMap = new Map(updatedExistingTasks.map((t) => [t.id, t]));
       updatedTasks = [
@@ -3540,6 +3593,7 @@ export default function App() {
         originalTask.endDate !== taskToSave.endDate ||
         originalTask.priority !== taskToSave.priority ||
         originalTask.type !== taskToSave.type ||
+        (originalTask.assignee || '') !== (taskToSave.assignee || '') ||
         JSON.stringify(originalTask.tags || []) !== JSON.stringify(taskToSave.tags || []);
 
       if (contentChanged) {
@@ -4394,7 +4448,22 @@ export default function App() {
     .sort((a, b) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime());
   const completedTasks = boardTasks.filter((t) => t.status === 'done');
 
-  // Filtered Active Tasks by Semáforo & Search
+  const availableAssignees = Array.from(
+    new Set(
+      boardTasks
+        .map((t) => t.assignee?.trim() || '')
+        .filter((name) => Boolean(name))
+    )
+  ).sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }));
+
+  const effectiveFilterAssignee =
+    filterAssignee === 'all' ||
+    filterAssignee === '__unassigned__' ||
+    availableAssignees.includes(filterAssignee)
+      ? filterAssignee
+      : 'all';
+
+  // Filtered Active Tasks by Semáforo, Persona & Search
   const filteredActiveTasks = activeTasks.filter((t) => {
     if (filterColor !== 'all') {
       const calc = calculateTimeLevel(t.startDate, t.endDate, Date.now(), false);
@@ -4404,12 +4473,21 @@ export default function App() {
       const q = searchQuery.toLowerCase();
       const matchTitle = t.title.toLowerCase().includes(q);
       const matchDesc = t.description?.toLowerCase().includes(q);
+      const matchAssignee = t.assignee?.toLowerCase().includes(q);
       const matchTags = t.tags.some((tag) => tag.toLowerCase().includes(q));
-      if (!matchTitle && !matchDesc && !matchTags) return false;
+      if (!matchTitle && !matchDesc && !matchAssignee && !matchTags) return false;
     }
     if (filterPriority !== 'all' && t.priority !== filterPriority) return false;
     if (filterType !== 'all' && t.type !== filterType) return false;
     if (filterTag !== 'all' && !t.tags.includes(filterTag)) return false;
+    if (effectiveFilterAssignee !== 'all') {
+      const normalized = (t.assignee || '').trim();
+      if (effectiveFilterAssignee === '__unassigned__') {
+        if (normalized) return false;
+      } else if (normalized !== effectiveFilterAssignee) {
+        return false;
+      }
+    }
     return true;
   });
 
@@ -4754,13 +4832,13 @@ export default function App() {
           </div>
 
           {/* Action & Filter Controls */}
-          <div className="flex items-center justify-between gap-2 w-full md:w-auto">
+          <div className="flex items-center justify-between gap-2 w-full md:w-auto flex-wrap">
             {/* Search Input */}
-            <div className="relative flex-1 md:w-56">
+            <div className="relative flex-1 min-w-[150px] md:w-52">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
-                placeholder="Buscar tareas..."
+                placeholder="Buscar tareas o persona..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 className="w-full pl-8 pr-7 py-1.5 text-xs bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 text-slate-800 placeholder-slate-400"
@@ -4774,6 +4852,33 @@ export default function App() {
                   <X className="w-3 h-3" />
                 </button>
               )}
+            </div>
+
+            {/* Person / Assignee Filter */}
+            <div
+              className={`relative flex items-center rounded-xl border transition-colors shrink-0 ${
+                effectiveFilterAssignee !== 'all'
+                  ? 'bg-blue-50 border-blue-300 text-blue-700'
+                  : 'bg-white/90 border-slate-200 text-slate-600 hover:bg-slate-50'
+              }`}
+              title="Filtrar por persona asignada"
+            >
+              <User className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
+              <select
+                aria-label="Filtrar por persona asignada"
+                value={effectiveFilterAssignee}
+                onChange={(e) => setFilterAssignee(e.target.value)}
+                className="pl-7 pr-6 py-1.5 text-[11px] font-bold bg-transparent focus:outline-none cursor-pointer max-w-[155px] truncate appearance-none"
+              >
+                <option value="all">Todas las personas</option>
+                <option value="__unassigned__">Sin asignar</option>
+                {availableAssignees.map((person) => (
+                  <option key={person} value={person}>
+                    {person}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="w-3 h-3 text-slate-400 absolute right-2 pointer-events-none" />
             </div>
 
             {/* Multi-Select Mode Toggle (Matriz, Tabla, Historial) */}
@@ -4899,6 +5004,7 @@ export default function App() {
             filterPriority={filterPriority}
             filterType={filterType}
             filterTag={filterTag}
+            filterAssignee={effectiveFilterAssignee}
             selectionMode={isSelectionMode}
             selectedTaskIds={selectedTaskIdSet}
             onToggleSelectTask={handleToggleSelectTask}
@@ -5010,6 +5116,7 @@ export default function App() {
             allTags={tags}
             allBoards={boards}
             isMasterView={isMasterBoard}
+            filterAssignee={effectiveFilterAssignee}
             onSelectTask={(task) => {
               setSelectedTask(task);
               setIsTaskModalOpen(true);

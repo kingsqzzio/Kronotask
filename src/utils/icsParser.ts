@@ -29,6 +29,7 @@ export interface ParsedIcsEvent {
   priority?: string;
   type?: string;
   tags?: string[];
+  assignee?: string;
 }
 
 export interface DetectedOriginBoard {
@@ -227,18 +228,91 @@ function localYmd(d: Date): string {
   return `${y}-${m}-${day}`;
 }
 
+const ASSIGNEE_LINE_REGEX =
+  /^(?:[-*•]\s*)?(?:asignado(?:\s+a)?|responsable|encargado|assignee)\s*[:\-]\s*(.*)$/i;
+
+function normalizeDescriptionText(raw: string): string {
+  if (!raw) return '';
+  let text = raw.replace(/\u00A0/g, ' ');
+  if (/<[a-z!/][^>]*>/i.test(text)) {
+    text = text
+      .replace(/<\s*br\s*\/?>/gi, '\n')
+      .replace(/<\/\s*(?:p|div|li|tr|h[1-6]|blockquote)\s*>/gi, '\n')
+      .replace(/<\s*(?:p|div|li|tr|h[1-6]|blockquote)\b[^>]*>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'");
+  }
+  return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+}
+
+function isPlaceholderAssignee(value: string): boolean {
+  const lower = value.trim().toLowerCase();
+  return (
+    !lower ||
+    lower === '-' ||
+    lower === '--' ||
+    lower === 'n/a' ||
+    lower === 'na' ||
+    lower === 'ninguno' ||
+    lower === 'ninguna' ||
+    lower === 'sin asignar' ||
+    lower === 'unassigned'
+  );
+}
+
+function extractAssigneeFromDescription(rawDescText: string): {
+  assignee?: string;
+  cleanedText: string;
+} {
+  const normalized = normalizeDescriptionText(rawDescText);
+  if (!normalized) return { cleanedText: '' };
+
+  let extractedAssignee: string | undefined;
+  const keptLines: string[] = [];
+
+  for (const line of normalized.split('\n')) {
+    const trimmed = line.trim();
+    const match = trimmed.match(ASSIGNEE_LINE_REGEX);
+    if (match) {
+      const candidate = match[1].trim();
+      if (!extractedAssignee && !isPlaceholderAssignee(candidate)) {
+        extractedAssignee = candidate;
+      }
+      continue;
+    }
+    keptLines.push(line);
+  }
+
+  return {
+    assignee: extractedAssignee,
+    cleanedText: keptLines.join('\n').replace(/\n{3,}/g, '\n\n').trim(),
+  };
+}
+
 function extractCommonEventFields(current: Record<string, RawIcsProp>) {
   const title = unescapeIcsText(current.SUMMARY?.value || 'Evento sin título');
   const rawDesc = unescapeIcsText(current.DESCRIPTION?.value || '');
+  const rawAltDesc = unescapeIcsText(current['X-ALT-DESC']?.value || '');
   const location = unescapeIcsText(current.LOCATION?.value || '');
   const teamsUrlProp = current['X-MICROSOFT-SKYPETEAMSMEETINGURL']?.value?.trim();
   const googleConfProp = current['X-GOOGLE-CONFERENCE']?.value?.trim();
   const urlProp = current.URL?.value?.trim();
 
+  const { assignee: descAssignee, cleanedText: cleanedDesc } =
+    extractAssigneeFromDescription(rawDesc);
+  const altDescAssignee = !descAssignee && rawAltDesc
+    ? extractAssigneeFromDescription(rawAltDesc).assignee
+    : undefined;
+
   const meetingUrl =
     teamsUrlProp ||
     googleConfProp ||
-    extractMeetingLink(`${location}\n${rawDesc}`) ||
+    extractMeetingLink(`${location}\n${cleanedDesc || rawDesc}`) ||
     (urlProp && /^https?:\/\//i.test(urlProp) ? urlProp : undefined);
 
   let organizer = '';
@@ -252,12 +326,36 @@ function extractCommonEventFields(current: Record<string, RawIcsProp>) {
   const descParts: string[] = [];
   if (organizer) descParts.push(`Organizador: ${organizer}`);
   if (location) descParts.push(`Ubicación: ${location}`);
-  if (rawDesc) descParts.push(rawDesc);
+  if (cleanedDesc) descParts.push(cleanedDesc);
 
   const originBoardId = unescapeIcsText(current['X-KRONOTASK-BOARD-ID']?.value || '') || undefined;
-  const categoriesVal = unescapeIcsText(current.CATEGORIES?.value || '')
-    .split(',')[0]
-    ?.trim();
+  const rawCategories = current.CATEGORIES?.value || '';
+  const nonAssigneeCategories: string[] = [];
+  let categoryAssignee: string | undefined;
+  if (rawCategories) {
+    const rawParts = rawCategories.split(/(?<!\\),/);
+    for (const part of rawParts) {
+      const cleaned = unescapeIcsText(part).trim();
+      if (!cleaned) continue;
+      const assigneeMatch = cleaned.match(ASSIGNEE_LINE_REGEX);
+      if (assigneeMatch) {
+        const extracted = assigneeMatch[1].trim();
+        if (!categoryAssignee && !isPlaceholderAssignee(extracted)) {
+          categoryAssignee = extracted;
+        }
+      } else {
+        nonAssigneeCategories.push(cleaned);
+      }
+    }
+  }
+  const explicitAssignee = unescapeIcsText(current['X-KRONOTASK-ASSIGNEE']?.value || '').trim();
+  const assignee =
+    (!isPlaceholderAssignee(explicitAssignee) ? explicitAssignee : undefined) ||
+    descAssignee ||
+    altDescAssignee ||
+    categoryAssignee ||
+    undefined;
+  const categoriesVal = nonAssigneeCategories[0]?.trim();
   const originBoardName =
     unescapeIcsText(current['X-KRONOTASK-BOARD-NAME']?.value || '') ||
     categoriesVal ||
@@ -327,6 +425,7 @@ function extractCommonEventFields(current: Record<string, RawIcsProp>) {
     priority,
     type,
     tags,
+    assignee,
   };
 }
 
@@ -444,6 +543,11 @@ export function parseIcsContentDetailed(
 
     if (propName === 'EXDATE') {
       current.exdates.push({ value, params });
+    } else if (propName === 'CATEGORIES' && current.props.CATEGORIES) {
+      current.props.CATEGORIES = {
+        value: `${current.props.CATEGORIES.value},${value}`,
+        params: current.props.CATEGORIES.params || params,
+      };
     } else {
       current.props[propName] = { value, params };
     }
@@ -864,7 +968,15 @@ export function exportTasksToIcs(tasks: TaskItem[], options: ExportIcsOptions): 
       lines.push('STATUS:CONFIRMED');
     }
 
-    lines.push(`CATEGORIES:${escapeIcsText(originBoardName)}`);
+    const trimmedAssignee = task.assignee?.trim();
+    if (trimmedAssignee) {
+      lines.push(
+        `CATEGORIES:${escapeIcsText(originBoardName)},${escapeIcsText(`Asignado: ${trimmedAssignee}`)}`
+      );
+      lines.push(`X-KRONOTASK-ASSIGNEE:${escapeIcsText(trimmedAssignee)}`);
+    } else {
+      lines.push(`CATEGORIES:${escapeIcsText(originBoardName)}`);
+    }
     lines.push(`X-KRONOTASK-TASK-ID:${escapeIcsText(task.id)}`);
     lines.push(`X-KRONOTASK-BOARD-ID:${escapeIcsText(task.boardId || 'board-work')}`);
     lines.push(`X-KRONOTASK-BOARD-NAME:${escapeIcsText(originBoardName)}`);
@@ -1026,6 +1138,11 @@ export function parseIcsToFullBackupPackage(
 
     if (propName === 'EXDATE') {
       current.exdates.push({ value, params });
+    } else if (propName === 'CATEGORIES' && current.props.CATEGORIES) {
+      current.props.CATEGORIES = {
+        value: `${current.props.CATEGORIES.value},${value}`,
+        params: current.props.CATEGORIES.params || params,
+      };
     } else {
       current.props[propName] = { value, params };
     }
@@ -1114,6 +1231,7 @@ export function parseIcsToFullBackupPackage(
       priority: fields.priority || 'media',
       type: fields.type || 'tarea',
       tags: fields.tags || [],
+      assignee: fields.assignee,
       recurrence: extras?.recurrence,
       recurrenceSeriesId: extras?.recurrenceSeriesId,
       recurrenceIndex: extras?.recurrenceIndex,

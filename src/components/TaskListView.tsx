@@ -24,6 +24,7 @@ import {
   Zap,
   XCircle,
   Minus,
+  User,
 } from 'lucide-react';
 
 interface TaskListViewProps {
@@ -587,26 +588,37 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
 
                         {/* 1. Semáforo de Tiempo FIRST */}
                         <td className="py-3 px-4 whitespace-nowrap">
-                          <span
-                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold border text-[11px] tabular-nums ${timeCalc.badgeBg}`}
-                            title={`Semáforo: ${timeCalc.remainingText} | Fecha límite: ${new Date(task.endDate).toLocaleString('es-ES')}`}
-                          >
+                          <div className="flex flex-col items-start gap-1">
                             <span
-                              className={`w-2 h-2 rounded-full ${
-                                timeCalc.isOverdue && !isDone
-                                  ? 'bg-amber-400 animate-ping'
-                                  : timeCalc.level === 'red'
-                                  ? 'bg-rose-500'
-                                  : 'bg-current'
-                              }`}
-                            />
-                            <span>{timeCalc.remainingText}</span>
-                            {task.endDate && (
-                              <span className="opacity-75 font-semibold border-l border-current/30 pl-1.5">
-                                Fin: {formatShortDateWithDayInitial(task.endDate)}
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold border text-[11px] tabular-nums ${timeCalc.badgeBg}`}
+                              title={`Semáforo: ${timeCalc.remainingText} | Fecha límite: ${new Date(task.endDate).toLocaleString('es-ES')}`}
+                            >
+                              <span
+                                className={`w-2 h-2 rounded-full ${
+                                  timeCalc.isOverdue && !isDone
+                                    ? 'bg-amber-400 animate-ping'
+                                    : timeCalc.level === 'red'
+                                    ? 'bg-rose-500'
+                                    : 'bg-current'
+                                }`}
+                              />
+                              <span>{timeCalc.remainingText}</span>
+                              {task.endDate && (
+                                <span className="opacity-75 font-semibold border-l border-current/30 pl-1.5">
+                                  Fin: {formatShortDateWithDayInitial(task.endDate)}
+                                </span>
+                              )}
+                            </span>
+                            {task.assignee?.trim() && (
+                              <span
+                                className="inline-flex items-center gap-1 pl-1 text-[11px] font-semibold text-slate-600 max-w-[180px]"
+                                title={`Asignado a: ${task.assignee}`}
+                              >
+                                <User className="w-3 h-3 text-slate-400 shrink-0" />
+                                <span className="truncate">{task.assignee}</span>
                               </span>
                             )}
-                          </span>
+                          </div>
                         </td>
 
                         {/* 2. Full Task Name */}

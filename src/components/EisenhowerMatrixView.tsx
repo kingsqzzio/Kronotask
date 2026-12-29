@@ -39,6 +39,7 @@ interface EisenhowerMatrixViewProps {
   filterPriority?: string;
   filterType?: string;
   filterTag?: string;
+  filterAssignee?: string;
   selectionMode?: boolean;
   selectedTaskIds?: Set<string>;
   onToggleSelectTask?: (taskId: string) => void;
@@ -290,6 +291,7 @@ export const EisenhowerMatrixView: React.FC<EisenhowerMatrixViewProps> = ({
   filterPriority = 'all',
   filterType = 'all',
   filterTag = 'all',
+  filterAssignee = 'all',
   selectionMode = false,
   selectedTaskIds,
   onToggleSelectTask,
@@ -326,13 +328,22 @@ export const EisenhowerMatrixView: React.FC<EisenhowerMatrixViewProps> = ({
       const q = searchQuery.toLowerCase();
       const matchTitle = (t.title || '').toLowerCase().includes(q);
       const matchDesc = (t.description || '').toLowerCase().includes(q);
+      const matchAssignee = (t.assignee || '').toLowerCase().includes(q);
       const matchTags = Array.isArray(t.tags) && t.tags.some((tag) => (tag || '').toLowerCase().includes(q));
-      if (!matchTitle && !matchDesc && !matchTags) return false;
+      if (!matchTitle && !matchDesc && !matchAssignee && !matchTags) return false;
     }
 
     if (filterPriority !== 'all' && t.priority !== filterPriority) return false;
     if (filterType !== 'all' && t.type !== filterType) return false;
     if (filterTag !== 'all' && (!Array.isArray(t.tags) || !t.tags.includes(filterTag))) return false;
+    if (filterAssignee !== 'all') {
+      const normalized = (t.assignee || '').trim();
+      if (filterAssignee === '__unassigned__') {
+        if (normalized) return false;
+      } else if (normalized !== filterAssignee) {
+        return false;
+      }
+    }
 
     return true;
   });

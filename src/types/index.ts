@@ -115,6 +115,7 @@ export interface TaskItem {
   priority: string; // matches CustomPriorityDefinition.id or name
   type: string; // matches CustomTypeDefinition.id or name
   tags: string[];
+  assignee?: string;
   frictionPoints?: number; // Historial acumulativo de fricción (+5 cada vez que entra a 'waiting')
   recurrence?: RecurrenceRule;
   recurrenceSeriesId?: string; // Common series ID connecting all recurring occurrences
@@ -170,6 +171,7 @@ export interface SharedTaskRecord {
   priority: string;
   type: string;
   tags: string[];
+  assignee?: string;
   recurrence?: RecurrenceRule;
   recurrenceSeriesId?: string;
   recurrenceIndex?: number;

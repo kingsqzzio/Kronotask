@@ -27,7 +27,13 @@ import {
   getSemanticTaskFingerprint,
   normalizeTaskTitle,
 } from '../utils/taskDeduplication';
-import { expandTaskToFollowUpPeriodicSeries } from '../utils/recurrence';
+import {
+  calculateAllOccurrences,
+  createFollowUpPeriodicRule,
+  expandTaskToFollowUpPeriodicSeries,
+  extendRecurringSeries,
+  replanSeriesFromTask,
+} from '../utils/recurrence';
 
 function normalizeCalendarMatchTitle(title?: string): string {
   const stripped = (title || '')
@@ -52,6 +58,7 @@ export interface ExternalCalendarEvent {
   priority?: string;
   type?: string;
   tags?: string[];
+  assignee?: string;
   status?: TaskStatus;
   completedAt?: string | null;
   completionOutcome?: 'completed' | 'missed' | null;
@@ -386,6 +393,7 @@ export async function fetchIcsFeedDetailed(
       priority: ev.priority,
       type: ev.type,
       tags: ev.tags,
+      assignee: ev.assignee,
       status: ev.kronoStatus,
       completedAt: ev.completedAt,
       completionOutcome: ev.completionOutcome,
@@ -440,6 +448,7 @@ export function parseLocalIcsFileToEvents(
     priority: ev.priority,
     type: ev.type,
     tags: ev.tags,
+    assignee: ev.assignee,
     status: ev.kronoStatus,
     completedAt: ev.completedAt,
     completionOutcome: ev.completionOutcome,
@@ -601,6 +610,7 @@ export function upsertCalendarEventsIntoTasks(
   let updatedCount = 0;
   let unchangedCount = 0;
   const changedTasks: TaskItem[] = [];
+  const extraRemovedIds: string[] = [];
 
   const uniqueIncoming = deduplicateExternalEvents(incomingEvents);
 
@@ -775,6 +785,11 @@ export function upsertCalendarEventsIntoTasks(
       const tagsChanged =
         nextTags.length !== existingTags.length ||
         nextTags.some((tag, i) => tag !== existingTags[i]);
+      const nextAssignee =
+        ev.assignee !== undefined && ev.assignee.trim()
+          ? ev.assignee.trim()
+          : current.assignee;
+      const assigneeChanged = (current.assignee || '') !== (nextAssignee || '');
 
       const hasChanges =
         current.title !== ev.title ||
@@ -785,7 +800,8 @@ export function upsertCalendarEventsIntoTasks(
         (current.externalCalendarName || '') !== ev.externalCalendarName ||
         current.externalEventId !== ev.externalEventId ||
         statusChanged ||
-        tagsChanged;
+        tagsChanged ||
+        assigneeChanged;
 
       if (hasChanges) {
         const datesChanged = current.startDate !== ev.startDate || current.endDate !== effectiveEndDate;
@@ -799,6 +815,7 @@ export function upsertCalendarEventsIntoTasks(
           completedAt: nextCompletedAt,
           completionOutcome: nextCompletionOutcome,
           tags: nextTags,
+          assignee: nextAssignee,
           startDate: ev.startDate,
           endDate: effectiveEndDate,
           meetingUrl: ev.meetingUrl || current.meetingUrl,
@@ -818,14 +835,196 @@ export function upsertCalendarEventsIntoTasks(
               ? current.updatedAt
               : nowIso,
         };
-        nextTasks[existingIdx] = updatedTask;
-        if ((datesChanged && nextStatus !== 'done') || transitionedToDone) {
-          clearTaskNotificationCache(updatedTask.id);
+        if (datesChanged && isPeriodicFollowUpAnchor && nextStatus !== 'done' && current.recurrenceSeriesId) {
+          const replanSource: TaskItem = {
+            ...updatedTask,
+            recurrence: updatedTask.recurrence?.enabled
+              ? updatedTask.recurrence
+              : createFollowUpPeriodicRule(),
+          };
+          const {
+            detachedCompletedTasks,
+            regeneratedTasks,
+            removedTaskIds: replanRemovedIds,
+          } = replanSeriesFromTask(nextTasks, replanSource, current);
+
+          const replanRemoveSet = new Set(replanRemovedIds);
+          const oldSeriesId = current.recurrenceSeriesId;
+          for (let i = nextTasks.length - 1; i >= 0; i--) {
+            if (replanRemoveSet.has(nextTasks[i].id) || nextTasks[i].recurrenceSeriesId === oldSeriesId) {
+              nextTasks.splice(i, 1);
+            }
+          }
+          for (let i = detachedCompletedTasks.length - 1; i >= 0; i--) {
+            nextTasks.unshift(detachedCompletedTasks[i]);
+          }
+          for (let i = regeneratedTasks.length - 1; i >= 0; i--) {
+            nextTasks.unshift(regeneratedTasks[i]);
+          }
+          extraRemovedIds.push(...replanRemovedIds);
+          replanRemovedIds.forEach((id) => clearTaskNotificationCache(id));
+          [...detachedCompletedTasks, ...regeneratedTasks].forEach((rt) => {
+            clearTaskNotificationCache(rt.id);
+            const prevIdx = changedTasks.findIndex((c) => c.id === rt.id);
+            if (prevIdx >= 0) changedTasks[prevIdx] = rt;
+            else changedTasks.push(rt);
+          });
+          const reindexed = buildIndexes();
+          indexByExact = reindexed.exact;
+          indexByCore = reindexed.core;
+          indexBySemantic = reindexed.semantic;
+          updatedCount++;
+        } else {
+          nextTasks[existingIdx] = updatedTask;
+          if ((datesChanged && nextStatus !== 'done') || transitionedToDone) {
+            clearTaskNotificationCache(updatedTask.id);
+          }
+          changedTasks.push(updatedTask);
+          updatedCount++;
+
+          if (datesChanged && isPeriodicFollowUpAnchor && nextStatus === 'done' && current.recurrenceSeriesId) {
+            const rule = updatedTask.recurrence?.enabled
+              ? updatedTask.recurrence
+              : createFollowUpPeriodicRule();
+            const pendingSiblings = nextTasks
+              .map((t, idx) => ({ t, idx }))
+              .filter(
+                ({ t, idx }) =>
+                  idx !== existingIdx &&
+                  t.recurrenceSeriesId === current.recurrenceSeriesId &&
+                  t.status !== 'done'
+              )
+              .sort((a, b) => (a.t.recurrenceIndex || 0) - (b.t.recurrenceIndex || 0));
+
+            if (pendingSiblings.length > 0) {
+              const occs = calculateAllOccurrences(
+                ev.startDate,
+                effectiveEndDate,
+                { ...rule, endCondition: 'count', repeatCount: Math.max(6, pendingSiblings.length + 1) }
+              );
+              pendingSiblings.forEach(({ t, idx }, pos) => {
+                const occ = occs[pos + 1] || occs[pos];
+                if (!occ) return;
+                clearTaskNotificationCache(t.id);
+                const shifted: TaskItem = {
+                  ...t,
+                  title: ev.title,
+                  description: ev.description,
+                  assignee: nextAssignee,
+                  startDate: occ.startDate,
+                  endDate: occ.endDate,
+                  updatedAt: nowIso,
+                };
+                nextTasks[idx] = shifted;
+                changedTasks.push(shifted);
+              });
+            }
+          }
+
+          if (assigneeChanged && current.recurrenceSeriesId) {
+            nextTasks.forEach((sib, sibIdx) => {
+              if (
+                sibIdx !== existingIdx &&
+                sib.recurrenceSeriesId === current.recurrenceSeriesId &&
+                sib.status !== 'done' &&
+                (sib.assignee || '') !== (nextAssignee || '')
+              ) {
+                const updatedSib: TaskItem = {
+                  ...sib,
+                  assignee: nextAssignee,
+                  updatedAt: nowIso,
+                };
+                nextTasks[sibIdx] = updatedSib;
+                changedTasks.push(updatedSib);
+              }
+            });
+          }
         }
-        changedTasks.push(updatedTask);
-        updatedCount++;
       } else {
         unchangedCount++;
+      }
+
+      const activeTaskAfterUpdate =
+        nextTasks.find((t) => t.externalSource === ev.source && t.externalEventId === ev.externalEventId) ||
+        nextTasks[existingIdx];
+      const isActiveFollowUpInFeed =
+        ev.source === 'ics' &&
+        !externalSaysDone &&
+        Boolean(ev.externalCalendarId && options?.autoPeriodicFollowUpFeedIds?.has(ev.externalCalendarId)) &&
+        (externalSaysFollowUp || shouldHaveFollowUpTag);
+
+      if (isActiveFollowUpInFeed && activeTaskAfterUpdate) {
+        const seriesId = activeTaskAfterUpdate.recurrenceSeriesId;
+        const hasPendingInSeries = seriesId
+          ? nextTasks.some((t) => t.recurrenceSeriesId === seriesId && t.status !== 'done')
+          : activeTaskAfterUpdate.status !== 'done';
+
+        if (!seriesId && !activeTaskAfterUpdate.recurrence?.enabled && activeTaskAfterUpdate.status !== 'done') {
+          const expandedSeries = expandTaskToFollowUpPeriodicSeries(activeTaskAfterUpdate);
+          if (expandedSeries.length > 0) {
+            nextTasks[existingIdx] = expandedSeries[0];
+            const prevIdx = changedTasks.findIndex((c) => c.id === expandedSeries[0].id);
+            if (prevIdx >= 0) changedTasks[prevIdx] = expandedSeries[0];
+            else changedTasks.push(expandedSeries[0]);
+            for (let i = expandedSeries.length - 1; i >= 1; i--) {
+              nextTasks.unshift(expandedSeries[i]);
+              changedTasks.push(expandedSeries[i]);
+            }
+            createdCount += expandedSeries.length - 1;
+            const reindexed = buildIndexes();
+            indexByExact = reindexed.exact;
+            indexByCore = reindexed.core;
+            indexBySemantic = reindexed.semantic;
+          }
+        } else if (!hasPendingInSeries) {
+          const todayStart = new Date();
+          todayStart.setHours(0, 0, 0, 0);
+          const seriesTasks = seriesId
+            ? nextTasks.filter((t) => t.recurrenceSeriesId === seriesId)
+            : [activeTaskAfterUpdate];
+          const sortedSeries = [...seriesTasks].sort((a, b) => {
+            const idxDiff = (a.recurrenceIndex || 0) - (b.recurrenceIndex || 0);
+            if (idxDiff !== 0) return idxDiff;
+            return new Date(a.startDate).getTime() - new Date(b.startDate).getTime();
+          });
+          const lastInSeries = sortedSeries[sortedSeries.length - 1] || activeTaskAfterUpdate;
+          const baseRef: TaskItem = {
+            ...lastInSeries,
+            title: ev.title,
+            description: ev.description,
+            tags: shouldHaveFollowUpTag
+              ? Array.from(new Set([...(lastInSeries.tags || []), 'Seguimiento']))
+              : lastInSeries.tags,
+            assignee: nextAssignee,
+            meetingUrl: ev.meetingUrl || lastInSeries.meetingUrl,
+            recurrence: createFollowUpPeriodicRule(),
+          };
+          const { updatedExistingTasks, newlyCreatedTasks } = extendRecurringSeries(
+            nextTasks,
+            baseRef,
+            6,
+            { skipPastBeforeMs: todayStart.getTime(), durationHours: 2 }
+          );
+          const updatedMap = new Map(updatedExistingTasks.map((t) => [t.id, t]));
+          for (let idx = 0; idx < nextTasks.length; idx++) {
+            const replacement = updatedMap.get(nextTasks[idx].id);
+            if (replacement) nextTasks[idx] = replacement;
+          }
+          for (let i = newlyCreatedTasks.length - 1; i >= 0; i--) {
+            nextTasks.unshift(newlyCreatedTasks[i]);
+          }
+          updatedExistingTasks.forEach((ut) => {
+            const prevIdx = changedTasks.findIndex((c) => c.id === ut.id);
+            if (prevIdx >= 0) changedTasks[prevIdx] = ut;
+            else changedTasks.push(ut);
+          });
+          newlyCreatedTasks.forEach((nt) => changedTasks.push(nt));
+          createdCount += newlyCreatedTasks.length;
+          const reindexed = buildIndexes();
+          indexByExact = reindexed.exact;
+          indexByCore = reindexed.core;
+          indexBySemantic = reindexed.semantic;
+        }
       }
     } else {
       const safeSlug = getCoreExternalEventId(ev.externalEventId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'evt';
@@ -854,6 +1053,7 @@ export function upsertCalendarEventsIntoTasks(
         priority: ev.priority || 'media',
         type: ev.type || 'evento',
         tags: initialTags,
+        assignee: ev.assignee?.trim() || undefined,
         attachments: [],
         comments: [],
         reminders:
@@ -907,7 +1107,7 @@ export function upsertCalendarEventsIntoTasks(
 
   // Final deduplication pass to ensure absolute uniqueness
   const { cleanTasks: finalTasks, removedTaskIds: finalRemovedIds } = deduplicateTaskList(nextTasks);
-  const removedTaskIds = Array.from(new Set([...baseRemovedIds, ...finalRemovedIds]));
+  const removedTaskIds = Array.from(new Set([...baseRemovedIds, ...extraRemovedIds, ...finalRemovedIds]));
 
   return {
     nextTasks: finalTasks,

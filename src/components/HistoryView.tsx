@@ -13,6 +13,7 @@ import {
   Filter,
   XCircle,
   Check,
+  User,
 } from 'lucide-react';
 
 interface HistoryViewProps {
@@ -20,6 +21,7 @@ interface HistoryViewProps {
   allTags: CustomTag[];
   allBoards?: Board[];
   isMasterView?: boolean;
+  filterAssignee?: string;
   onSelectTask: (task: TaskItem) => void;
   onReopenTask: (taskId: string) => void;
   selectionMode?: boolean;
@@ -33,6 +35,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   allTags,
   allBoards,
   isMasterView,
+  filterAssignee = 'all',
   onSelectTask,
   onReopenTask,
   selectionMode = false,
@@ -47,11 +50,21 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     if (filterMode === 'recurring' && !t.recurrence?.enabled) return false;
     if (filterMode === 'single' && t.recurrence?.enabled) return false;
 
+    if (filterAssignee !== 'all') {
+      const normalized = (t.assignee || '').trim();
+      if (filterAssignee === '__unassigned__') {
+        if (normalized) return false;
+      } else if (normalized !== filterAssignee) {
+        return false;
+      }
+    }
+
     if (!searchTerm.trim()) return true;
     const q = searchTerm.toLowerCase();
     return (
       t.title.toLowerCase().includes(q) ||
       t.description?.toLowerCase().includes(q) ||
+      t.assignee?.toLowerCase().includes(q) ||
       t.tags.some((tag) => tag.toLowerCase().includes(q))
     );
   });
@@ -315,6 +328,16 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                           ? `${new Date(task.completedAt).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })} ${new Date(task.completedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
                           : 'Fecha no registrada'}
                       </span>
+
+                      {task.assignee?.trim() && (
+                        <span
+                          className="flex items-center gap-1 font-semibold text-slate-600"
+                          title={`Asignado a: ${task.assignee}`}
+                        >
+                          <User className="w-3 h-3 text-slate-400" />
+                          <span>{task.assignee}</span>
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
