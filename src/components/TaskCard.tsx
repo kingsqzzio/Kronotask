@@ -11,6 +11,7 @@ import {
   Paperclip,
   Repeat,
   User,
+  Users,
   XCircle,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
@@ -351,13 +352,26 @@ export const TaskCard: React.FC<TaskCardProps> = ({
         </div>
       </div>
 
-      {task.assignee?.trim() && (
-        <div
-          className="flex items-center gap-1 mt-0.5 min-w-0 text-[10px] font-semibold text-slate-600"
-          title={`Asignado a: ${task.assignee}`}
-        >
-          <User className="w-3 h-3 text-slate-400 shrink-0" />
-          <span className="truncate">{task.assignee}</span>
+      {(task.assignee?.trim() || task.dependsOnPerson?.trim()) && (
+        <div className="flex items-center flex-wrap gap-x-2.5 gap-y-0.5 mt-0.5 min-w-0 text-[10px] font-semibold">
+          {task.assignee?.trim() && (
+            <div
+              className="flex items-center gap-1 min-w-0 text-slate-600"
+              title={`Asignado a: ${task.assignee}`}
+            >
+              <User className="w-3 h-3 text-slate-400 shrink-0" />
+              <span className="truncate">{task.assignee}</span>
+            </div>
+          )}
+          {task.dependsOnPerson?.trim() && (
+            <div
+              className="flex items-center gap-1 min-w-0 text-amber-700"
+              title={`Depende de: ${task.dependsOnPerson}`}
+            >
+              <Users className="w-3 h-3 text-amber-500 shrink-0" />
+              <span className="truncate">Dep: {task.dependsOnPerson}</span>
+            </div>
+          )}
         </div>
       )}
     </div>

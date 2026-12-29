@@ -1588,6 +1588,7 @@ export async function syncSharedBoardActiveTasksDiffInSupabase(
       prev.originBoardId !== taskRec.originBoardId ||
       prev.originBoardName !== taskRec.originBoardName ||
       (prev.assignee || '') !== (taskRec.assignee || '') ||
+      (prev.dependsOnPerson || '') !== (taskRec.dependsOnPerson || '') ||
       (prev.meetingUrl || '') !== (taskRec.meetingUrl || '') ||
       JSON.stringify(prev.tags || []) !== JSON.stringify(taskRec.tags || []) ||
       JSON.stringify(prev.recurrence || null) !== JSON.stringify(taskRec.recurrence || null);

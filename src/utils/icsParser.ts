@@ -30,6 +30,7 @@ export interface ParsedIcsEvent {
   type?: string;
   tags?: string[];
   assignee?: string;
+  dependsOnPerson?: string;
 }
 
 export interface DetectedOriginBoard {
@@ -231,6 +232,9 @@ function localYmd(d: Date): string {
 const ASSIGNEE_LINE_REGEX =
   /^(?:[-*•]\s*)?(?:asignado(?:\s+a)?|responsable|encargado|assignee)\s*[:\-]\s*(.*)$/i;
 
+const EMAIL_ID_LINE_REGEX =
+  /^(?:[-*•]\s*)?(?:id\.?\s*(?:de\s*)?(?:correo|e-?mail|mensaje|conversaci[oó]n)|(?:correo|e-?mail|message|conversation|internet\s*message|outlook\s*item)\s*id|(?:idcorreo|emailid|messageid|conversationid))\s*[:=\-]\s*.*$/i;
+
 function normalizeDescriptionText(raw: string): string {
   if (!raw) return '';
   let text = raw.replace(/\u00A0/g, ' ');
@@ -277,6 +281,9 @@ function extractAssigneeFromDescription(rawDescText: string): {
 
   for (const line of normalized.split('\n')) {
     const trimmed = line.trim();
+    if (EMAIL_ID_LINE_REGEX.test(trimmed)) {
+      continue;
+    }
     const match = trimmed.match(ASSIGNEE_LINE_REGEX);
     if (match) {
       const candidate = match[1].trim();
@@ -337,6 +344,7 @@ function extractCommonEventFields(current: Record<string, RawIcsProp>) {
     for (const part of rawParts) {
       const cleaned = unescapeIcsText(part).trim();
       if (!cleaned) continue;
+      if (EMAIL_ID_LINE_REGEX.test(cleaned)) continue;
       const assigneeMatch = cleaned.match(ASSIGNEE_LINE_REGEX);
       if (assigneeMatch) {
         const extracted = assigneeMatch[1].trim();
@@ -355,6 +363,8 @@ function extractCommonEventFields(current: Record<string, RawIcsProp>) {
     altDescAssignee ||
     categoryAssignee ||
     undefined;
+  const explicitDependsOn = unescapeIcsText(current['X-KRONOTASK-DEPENDS-ON']?.value || '').trim();
+  const dependsOnPerson = !isPlaceholderAssignee(explicitDependsOn) ? explicitDependsOn : undefined;
   const categoriesVal = nonAssigneeCategories[0]?.trim();
   const originBoardName =
     unescapeIcsText(current['X-KRONOTASK-BOARD-NAME']?.value || '') ||
@@ -426,6 +436,7 @@ function extractCommonEventFields(current: Record<string, RawIcsProp>) {
     type,
     tags,
     assignee,
+    dependsOnPerson,
   };
 }
 
@@ -977,6 +988,10 @@ export function exportTasksToIcs(tasks: TaskItem[], options: ExportIcsOptions): 
     } else {
       lines.push(`CATEGORIES:${escapeIcsText(originBoardName)}`);
     }
+    const trimmedDependsOn = task.dependsOnPerson?.trim();
+    if (trimmedDependsOn) {
+      lines.push(`X-KRONOTASK-DEPENDS-ON:${escapeIcsText(trimmedDependsOn)}`);
+    }
     lines.push(`X-KRONOTASK-TASK-ID:${escapeIcsText(task.id)}`);
     lines.push(`X-KRONOTASK-BOARD-ID:${escapeIcsText(task.boardId || 'board-work')}`);
     lines.push(`X-KRONOTASK-BOARD-NAME:${escapeIcsText(originBoardName)}`);
@@ -1232,6 +1247,7 @@ export function parseIcsToFullBackupPackage(
       type: fields.type || 'tarea',
       tags: fields.tags || [],
       assignee: fields.assignee,
+      dependsOnPerson: fields.dependsOnPerson,
       recurrence: extras?.recurrence,
       recurrenceSeriesId: extras?.recurrenceSeriesId,
       recurrenceIndex: extras?.recurrenceIndex,

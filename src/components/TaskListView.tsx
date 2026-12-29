@@ -25,6 +25,10 @@ import {
   XCircle,
   Minus,
   User,
+  Users,
+  Share2,
+  Copy,
+  ExternalLink,
 } from 'lucide-react';
 
 interface TaskListViewProps {
@@ -63,6 +67,9 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
   const [semaforoFilter, setSemaforoFilter] = useState<string>('all');
   const [groupSeries, setGroupSeries] = useState<boolean>(true);
   const [expandedSeriesIds, setExpandedSeriesIds] = useState<Record<string, boolean>>({});
+  const [isWhatsAppModalOpen, setIsWhatsAppModalOpen] = useState(false);
+  const [whatsappDraftText, setWhatsappDraftText] = useState('');
+  const [whatsappCopied, setWhatsappCopied] = useState(false);
 
   // Filter ranges computation
   const { startOfThisWeek, endOfThisWeek, startOfNextWeek, endOfNextWeek, startOfThisMonth, endOfThisMonth } = useMemo(() => {
@@ -324,6 +331,94 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
     { id: 'black', label: '⚫ Negro (Vencidas)', description: 'Fecha de entrega superada' },
   ];
 
+  const buildWhatsAppShareText = () => {
+    const lines: string[] = [];
+
+    lines.push(`📊 *Cantidad de tareas:* ${sortedTasks.length}`);
+
+    const tasksByOwner = new Map<string, TaskItem[]>();
+    for (const task of sortedTasks) {
+      const owner = task.assignee?.trim() || 'Sin asignar';
+      const bucket = tasksByOwner.get(owner) || [];
+      bucket.push(task);
+      tasksByOwner.set(owner, bucket);
+    }
+
+    const sortedOwners = Array.from(tasksByOwner.entries()).sort((a, b) => {
+      if (a[0] === 'Sin asignar') return 1;
+      if (b[0] === 'Sin asignar') return -1;
+      return b[1].length - a[1].length || a[0].localeCompare(b[0], 'es', { sensitivity: 'base' });
+    });
+
+    if (sortedOwners.length > 1) {
+      lines.push('');
+      lines.push('*👥 Resumen por dueño:*');
+      sortedOwners.forEach(([owner, ownerTasks]) => {
+        lines.push(`• ${owner}: *${ownerTasks.length}*`);
+      });
+    }
+
+    sortedOwners.forEach(([owner, ownerTasks]) => {
+      lines.push('');
+      lines.push(`*👤 ${owner} (${ownerTasks.length})*`);
+
+      ownerTasks.forEach((task, ownerIdx) => {
+        const isDone = task.status === 'done';
+        const isMissed = isDone && task.completionOutcome === 'missed';
+        const timeCalc = calculateTimeLevel(task.startDate, task.endDate, Date.now(), isDone, task.completionOutcome);
+        const priorityObj = allPriorities?.find(
+          (p) => p.id === task.priority || p.name.toLowerCase() === task.priority.toLowerCase()
+        );
+        const priorityLabel = priorityObj?.name || task.priority;
+
+        const statusEmoji = isMissed
+          ? '❌'
+          : isDone
+          ? '✅'
+          : timeCalc.isOverdue
+          ? '🚨'
+          : timeCalc.level === 'red'
+          ? '🔴'
+          : timeCalc.level === 'orange'
+          ? '🟠'
+          : timeCalc.level === 'yellow'
+          ? '🟡'
+          : timeCalc.level === 'blue'
+          ? '🔵'
+          : '🟢';
+
+        const startStr = formatShortDateWithDayInitial(task.startDate, { includeTime: true });
+        const endStr = formatShortDateWithDayInitial(task.endDate, { includeTime: true });
+
+        lines.push('');
+        lines.push(`*${ownerIdx + 1}. ${task.title}*`);
+        lines.push(`   ${statusEmoji} ${timeCalc.remainingText} · Prioridad: ${priorityLabel} (${task.type})`);
+        lines.push(`   📅 Inicio: ${startStr} · Fin: ${endStr}`);
+        if (task.dependsOnPerson?.trim()) {
+          lines.push(`   🔗 Depende de: ${task.dependsOnPerson.trim()}`);
+        }
+      });
+    });
+
+    return lines.join('\n');
+  };
+
+  const handleOpenWhatsAppShare = () => {
+    setWhatsappDraftText(buildWhatsAppShareText());
+    setWhatsappCopied(false);
+    setIsWhatsAppModalOpen(true);
+  };
+
+  const handleCopyWhatsAppText = async () => {
+    try {
+      await navigator.clipboard.writeText(whatsappDraftText);
+      setWhatsappCopied(true);
+      setTimeout(() => setWhatsappCopied(false), 2500);
+    } catch {
+      // Fallback: ignore if clipboard API unavailable
+    }
+  };
+
   return (
     <div className="space-y-3">
       {/* Top Filter Bar with Touch/Mobile Modal Triggers */}
@@ -412,6 +507,26 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
           <span className="hidden sm:inline">{groupSeries ? 'Series agrupadas' : 'Todos los ciclos'}</span>
         </button>
 
+        {/* Visible count summary + Share filtered list for WhatsApp */}
+        <div className="shrink-0 flex items-center gap-1.5">
+          <span
+            className="hidden md:inline-flex items-center px-2 py-1 rounded-lg bg-slate-100 text-slate-700 text-[11px] font-bold tabular-nums"
+            title="Cantidad de tareas mostradas en la tabla actual"
+          >
+            {sortedTasks.length} {sortedTasks.length === 1 ? 'tarea' : 'tareas'}
+          </span>
+          <button
+            type="button"
+            disabled={sortedTasks.length === 0}
+            onClick={handleOpenWhatsAppShare}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-45 disabled:cursor-not-allowed text-emerald-800 text-[11px] sm:text-xs font-bold transition-all cursor-pointer"
+            title="Compartir lista filtrada organizada para WhatsApp"
+          >
+            <Share2 className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+            <span className="hidden sm:inline">WhatsApp</span>
+          </button>
+        </div>
+
         {/* Clear Filters Button (compact inline) */}
         {hasActiveFilters && (
           <button
@@ -467,6 +582,9 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                     </button>
                   )}
                 </th>
+                <th className="py-3 px-2.5 w-10 text-center tabular-nums" title="Numeración dinámica de las tareas filtradas">
+                  #
+                </th>
                 <th className="py-3 px-4 whitespace-nowrap">Semáforo de Tiempo</th>
                 <th className="py-3 px-4 min-w-[300px] sm:min-w-[360px]">Nombre Completo de la Tarea</th>
                 {isMasterView && <th className="py-3 px-4 whitespace-nowrap">Tablero</th>}
@@ -487,7 +605,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
             }`}>
               {sortedTasks.length === 0 ? (
                 <tr>
-                  <td colSpan={isMasterView ? 10 : 9} className="py-12 text-center text-slate-400">
+                  <td colSpan={isMasterView ? 11 : 10} className="py-12 text-center text-slate-400">
                     <Layers className="w-8 h-8 text-slate-300 mx-auto mb-2" />
                     <p className="font-semibold text-slate-600">No se encontraron tareas con los filtros seleccionados.</p>
                     <p className="text-[11px] text-slate-400 mt-1">Prueba cambiando el rango de entrega o el estado.</p>
@@ -586,6 +704,11 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                           )}
                         </td>
 
+                        {/* Dynamic Row Number */}
+                        <td className="py-3 px-2.5 text-center font-bold text-slate-400 tabular-nums select-none">
+                          {idx + 1}
+                        </td>
+
                         {/* 1. Semáforo de Tiempo FIRST */}
                         <td className="py-3 px-4 whitespace-nowrap">
                           <div className="flex flex-col items-start gap-1">
@@ -616,6 +739,15 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                               >
                                 <User className="w-3 h-3 text-slate-400 shrink-0" />
                                 <span className="truncate">{task.assignee}</span>
+                              </span>
+                            )}
+                            {task.dependsOnPerson?.trim() && (
+                              <span
+                                className="inline-flex items-center gap-1 pl-1 text-[11px] font-semibold text-amber-700 max-w-[180px]"
+                                title={`Depende de: ${task.dependsOnPerson}`}
+                              >
+                                <Users className="w-3 h-3 text-amber-500 shrink-0" />
+                                <span className="truncate">Dep: {task.dependsOnPerson}</span>
                               </span>
                             )}
                           </div>
@@ -782,7 +914,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
 
                       {/* Filas expandidas de cada ciclo de la serie */}
                       {isSeriesExpanded &&
-                        cycles.map((cycle) => {
+                        cycles.map((cycle, cycleIdx) => {
                           const cycleDone = cycle.status === 'done';
                           const cycleMissed = cycleDone && cycle.completionOutcome === 'missed';
                           const cycleTime = calculateTimeLevel(
@@ -837,6 +969,9 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                                     {cycleMissed ? <XCircle className="w-3.5 h-3.5" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
                                   </button>
                                 )}
+                              </td>
+                              <td className="py-2 px-2.5 text-center text-[10px] font-semibold text-indigo-400 tabular-nums">
+                                {idx + 1}.{cycleIdx + 1}
                               </td>
                               <td className="py-2 px-4 whitespace-nowrap">
                                 <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-semibold border text-[10px] tabular-nums ${cycleTime.badgeBg}`}>
@@ -920,6 +1055,95 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
         onSelect={(id: any) => setSemaforoFilter(String(id))}
         onClose={() => setActivePickerModal(null)}
       />
+
+      {/* WhatsApp Share Preview Modal */}
+      {isWhatsAppModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150"
+          onClick={() => setIsWhatsAppModalOpen(false)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[88vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="p-2 rounded-xl bg-emerald-50 text-emerald-600 shrink-0">
+                  <Share2 className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-slate-900 truncate">
+                    Compartir Lista en WhatsApp
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    {sortedTasks.length} {sortedTasks.length === 1 ? 'tarea filtrada' : 'tareas filtradas'} · Puedes editar el texto antes de enviar
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsWhatsAppModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
+                title="Cerrar"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 flex-1 overflow-y-auto">
+              <textarea
+                value={whatsappDraftText}
+                onChange={(e) => {
+                  setWhatsappDraftText(e.target.value);
+                  if (whatsappCopied) setWhatsappCopied(false);
+                }}
+                rows={13}
+                className="w-full p-3 text-xs leading-relaxed font-mono bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-emerald-500 text-slate-800 resize-y"
+              />
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setIsWhatsAppModalOpen(false)}
+                className="px-3.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-200/70 rounded-xl transition-colors cursor-pointer"
+              >
+                Cerrar
+              </button>
+              <button
+                type="button"
+                onClick={handleCopyWhatsAppText}
+                className={`px-3.5 py-2 text-xs font-bold rounded-xl border flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  whatsappCopied
+                    ? 'bg-emerald-100 border-emerald-300 text-emerald-800'
+                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                {whatsappCopied ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>¡Copiado!</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copiar texto</span>
+                  </>
+                )}
+              </button>
+              <a
+                href={`https://wa.me/?text=${encodeURIComponent(whatsappDraftText)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-xs flex items-center gap-1.5 transition-colors"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Abrir en WhatsApp</span>
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

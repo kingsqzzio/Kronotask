@@ -329,8 +329,9 @@ export const EisenhowerMatrixView: React.FC<EisenhowerMatrixViewProps> = ({
       const matchTitle = (t.title || '').toLowerCase().includes(q);
       const matchDesc = (t.description || '').toLowerCase().includes(q);
       const matchAssignee = (t.assignee || '').toLowerCase().includes(q);
+      const matchDep = (t.dependsOnPerson || '').toLowerCase().includes(q);
       const matchTags = Array.isArray(t.tags) && t.tags.some((tag) => (tag || '').toLowerCase().includes(q));
-      if (!matchTitle && !matchDesc && !matchAssignee && !matchTags) return false;
+      if (!matchTitle && !matchDesc && !matchAssignee && !matchDep && !matchTags) return false;
     }
 
     if (filterPriority !== 'all' && t.priority !== filterPriority) return false;
@@ -338,9 +339,10 @@ export const EisenhowerMatrixView: React.FC<EisenhowerMatrixViewProps> = ({
     if (filterTag !== 'all' && (!Array.isArray(t.tags) || !t.tags.includes(filterTag))) return false;
     if (filterAssignee !== 'all') {
       const normalized = (t.assignee || '').trim();
+      const dep = (t.dependsOnPerson || '').trim();
       if (filterAssignee === '__unassigned__') {
-        if (normalized) return false;
-      } else if (normalized !== filterAssignee) {
+        if (normalized || dep) return false;
+      } else if (normalized !== filterAssignee && dep !== filterAssignee) {
         return false;
       }
     }

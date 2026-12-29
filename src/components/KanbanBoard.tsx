@@ -138,8 +138,9 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
         const matchTitle = t.title.toLowerCase().includes(q);
         const matchDesc = t.description?.toLowerCase().includes(q);
         const matchAssignee = t.assignee?.toLowerCase().includes(q);
+        const matchDep = t.dependsOnPerson?.toLowerCase().includes(q);
         const matchTags = t.tags.some((tag) => tag.toLowerCase().includes(q));
-        if (!matchTitle && !matchDesc && !matchAssignee && !matchTags) return false;
+        if (!matchTitle && !matchDesc && !matchAssignee && !matchDep && !matchTags) return false;
       }
 
       // Priority filter
@@ -154,9 +155,10 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       // Assignee filter
       if (filterAssignee !== 'all') {
         const normalized = (t.assignee || '').trim();
+        const dep = (t.dependsOnPerson || '').trim();
         if (filterAssignee === '__unassigned__') {
-          if (normalized) return false;
-        } else if (normalized !== filterAssignee) {
+          if (normalized || dep) return false;
+        } else if (normalized !== filterAssignee && dep !== filterAssignee) {
           return false;
         }
       }

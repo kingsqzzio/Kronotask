@@ -140,6 +140,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [assignee, setAssignee] = useState('');
+  const [dependsOnPerson, setDependsOnPerson] = useState('');
   const [status, setStatus] = useState<TaskStatus>(initialStatus);
   const [priority, setPriority] = useState<string>('media');
   const [type, setType] = useState<string>('tarea');
@@ -238,6 +239,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setTitle(task.title);
       setDescription(task.description || '');
       setAssignee(task.assignee || '');
+      setDependsOnPerson(task.dependsOnPerson || '');
       setStatus(task.status);
       setPriority(task.priority);
       setType(task.type);
@@ -306,6 +308,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setTitle('');
       setDescription('');
       setAssignee('');
+      setDependsOnPerson('');
       setStatus(initialStatus);
       setPriority(allPriorities[1]?.id || 'media');
       setType(allTypes.find(t => t.id === 'tarea' || t.name.toLowerCase() === 'tarea')?.id || 'tarea');
@@ -369,6 +372,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     for (const t of allTasks) {
       const name = t.assignee?.trim();
       if (name) unique.add(name);
+      const dep = t.dependsOnPerson?.trim();
+      if (dep) unique.add(dep);
     }
     return Array.from(unique).sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }));
   }, [allTasks]);
@@ -703,6 +708,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       title: title.trim(),
       description: description.trim(),
       assignee: assignee.trim() || undefined,
+      dependsOnPerson: dependsOnPerson.trim() || undefined,
       status,
       waitingSince: task?.waitingSince ?? null,
       waitingDays: task?.waitingDays,
@@ -2014,38 +2020,68 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                   </div>
                 </div>
 
-                {/* Assigned Person */}
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                    Asignado a
-                  </label>
-                  <div className="relative">
-                    <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="text"
-                      list="taskings-assignees-list"
-                      disabled={isSharedReadOnly}
-                      value={assignee}
-                      onChange={(e) => setAssignee(e.target.value)}
-                      placeholder="Nombre del responsable (o etiqueta Asignado: Nombre en .ics)"
-                      className="w-full pl-9 pr-8 py-2 text-sm bg-slate-50 disabled:opacity-75 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500 transition-all text-slate-900 font-medium"
-                    />
-                    {assignee && !isSharedReadOnly && (
-                      <button
-                        type="button"
-                        onClick={() => setAssignee('')}
-                        title="Quitar persona asignada"
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                    <datalist id="taskings-assignees-list">
-                      {availableAssignees.map((person) => (
-                        <option key={person} value={person} />
-                      ))}
-                    </datalist>
+                {/* Assigned Person & Dependency Person */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      Asignado a
+                    </label>
+                    <div className="relative">
+                      <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        list="taskings-assignees-list"
+                        disabled={isSharedReadOnly}
+                        value={assignee}
+                        onChange={(e) => setAssignee(e.target.value)}
+                        placeholder="Responsable (opcional)"
+                        className="w-full pl-9 pr-8 py-2 text-sm bg-slate-50 disabled:opacity-75 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500 transition-all text-slate-900 font-medium"
+                      />
+                      {assignee && !isSharedReadOnly && (
+                        <button
+                          type="button"
+                          onClick={() => setAssignee('')}
+                          title="Quitar persona asignada"
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                      Depende de (persona)
+                    </label>
+                    <div className="relative">
+                      <Users className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        list="taskings-assignees-list"
+                        disabled={isSharedReadOnly}
+                        value={dependsOnPerson}
+                        onChange={(e) => setDependsOnPerson(e.target.value)}
+                        placeholder="Si depende de otra persona"
+                        className="w-full pl-9 pr-8 py-2 text-sm bg-slate-50 disabled:opacity-75 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500 transition-all text-slate-900 font-medium"
+                      />
+                      {dependsOnPerson && !isSharedReadOnly && (
+                        <button
+                          type="button"
+                          onClick={() => setDependsOnPerson('')}
+                          title="Quitar persona de dependencia"
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <datalist id="taskings-assignees-list">
+                    {availableAssignees.map((person) => (
+                      <option key={person} value={person} />
+                    ))}
+                  </datalist>
                 </div>
 
                 {/* Real-time Collision Inspector inside TaskModal */}

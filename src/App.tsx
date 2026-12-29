@@ -197,7 +197,6 @@ import {
   Grid2x2,
   CalendarRange,
   RefreshCw,
-  Upload,
   CheckSquare,
   Trash2,
   AlertTriangle,
@@ -3594,6 +3593,7 @@ export default function App() {
         originalTask.priority !== taskToSave.priority ||
         originalTask.type !== taskToSave.type ||
         (originalTask.assignee || '') !== (taskToSave.assignee || '') ||
+        (originalTask.dependsOnPerson || '') !== (taskToSave.dependsOnPerson || '') ||
         JSON.stringify(originalTask.tags || []) !== JSON.stringify(taskToSave.tags || []);
 
       if (contentChanged) {
@@ -4451,7 +4451,7 @@ export default function App() {
   const availableAssignees = Array.from(
     new Set(
       boardTasks
-        .map((t) => t.assignee?.trim() || '')
+        .flatMap((t) => [t.assignee?.trim() || '', t.dependsOnPerson?.trim() || ''])
         .filter((name) => Boolean(name))
     )
   ).sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }));
@@ -4474,17 +4474,19 @@ export default function App() {
       const matchTitle = t.title.toLowerCase().includes(q);
       const matchDesc = t.description?.toLowerCase().includes(q);
       const matchAssignee = t.assignee?.toLowerCase().includes(q);
+      const matchDep = t.dependsOnPerson?.toLowerCase().includes(q);
       const matchTags = t.tags.some((tag) => tag.toLowerCase().includes(q));
-      if (!matchTitle && !matchDesc && !matchAssignee && !matchTags) return false;
+      if (!matchTitle && !matchDesc && !matchAssignee && !matchDep && !matchTags) return false;
     }
     if (filterPriority !== 'all' && t.priority !== filterPriority) return false;
     if (filterType !== 'all' && t.type !== filterType) return false;
     if (filterTag !== 'all' && !t.tags.includes(filterTag)) return false;
     if (effectiveFilterAssignee !== 'all') {
       const normalized = (t.assignee || '').trim();
+      const dep = (t.dependsOnPerson || '').trim();
       if (effectiveFilterAssignee === '__unassigned__') {
-        if (normalized) return false;
-      } else if (normalized !== effectiveFilterAssignee) {
+        if (normalized || dep) return false;
+      } else if (normalized !== effectiveFilterAssignee && dep !== effectiveFilterAssignee) {
         return false;
       }
     }
@@ -4610,161 +4612,20 @@ export default function App() {
           </div>
         )}
 
-        {/* Teams Board Calendar Sync / Settings Shortcut Bar */}
-        {(() => {
-          const isTeamsBoard =
-            !isMasterBoard &&
-            (currentBoard.id === 'board-teams' || currentBoard.name.trim().toLowerCase() === 'teams');
-          const hasActiveCalendarConnector =
-            calendarSyncSettings.masterEnabled &&
-            (calendarSyncSettings.google.enabled || calendarSyncSettings.ics.enabled);
-          const boardHasConnectedCalendar =
-            hasActiveCalendarConnector &&
-            (isMasterBoard ||
-              (calendarSyncSettings.ics.enabled &&
-                calendarSyncSettings.ics.feeds.some(
-                  (f) => f.enabled && f.boardId === currentBoard.id
-                )) ||
-              (calendarSyncSettings.google.enabled &&
-                (calendarSyncSettings.google.boardId || resolveTeamsBoardId(boards)) ===
-                  currentBoard.id));
-
-          if (!isTeamsBoard && !boardHasConnectedCalendar) return null;
-
-          if (!hasActiveCalendarConnector) {
-            return (
-              <div className="bg-white/90 border border-slate-200 rounded-2xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <span className="p-2 bg-slate-100 text-slate-600 rounded-xl shrink-0">
-                    <RefreshCw className="w-4 h-4" />
-                  </span>
-                  <div className="min-w-0">
-                    <p className="font-bold text-slate-900">
-                      Sincronización con otras cuentas desactivada
-                    </p>
-                    <p className="text-[11px] text-slate-500">
-                      Activa Google Calendar o calendarios .ics (Outlook / Teams) desde tu perfil para importar eventos.
-                    </p>
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <label className="min-h-[40px] px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer">
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>Importar .ics</span>
-                    <input
-                      type="file"
-                      accept=".ics,text/calendar"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (!file) return;
-                        const reader = new FileReader();
-                        reader.onload = (ev) => {
-                          const content = String(ev.target?.result || '');
-                          if (content) handleRequestIcsFileImport(content, file.name);
-                        };
-                        reader.readAsText(file);
-                        e.target.value = '';
-                      }}
-                      className="hidden"
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSettingsInitialTab('accounts');
-                      setSettingsInitialMobileView('detail');
-                      setIsSettingsOpen(true);
-                    }}
-                    className="min-h-[40px] px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
-                  >
-                    <Settings className="w-3.5 h-3.5" />
-                    <span>Ir a Ajustes</span>
-                  </button>
-                </div>
-              </div>
-            );
-          }
-
-          const enabledNames = [
-            calendarSyncSettings.ics.enabled ? 'Calendarios .ics' : null,
-            calendarSyncSettings.google.enabled ? 'Google Calendar' : null,
-          ]
-            .filter(Boolean)
-            .join(' · ');
-
-          return (
-            <div className="bg-white/95 border border-indigo-200 rounded-2xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
-              <div className="min-w-0 space-y-0.5">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="font-bold text-slate-900">
-                    Calendarios conectados: {enabledNames}
-                  </span>
-                  <span className="text-[11px] text-slate-500 tabular-nums">
-                    · Auto 08:30 AM
-                    {calendarSyncSettings.lastManualSyncAt
-                      ? ` · Última: ${new Date(calendarSyncSettings.lastManualSyncAt).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}`
-                      : ''}
-                  </span>
-                </div>
-                {calendarSyncFeedback?.message && (
-                  <p
-                    className={`text-[11px] font-semibold ${
-                      calendarSyncFeedback.isError ? 'text-rose-700' : 'text-emerald-700'
-                    }`}
-                  >
-                    {calendarSyncFeedback.message}
-                  </p>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <label className="min-h-[40px] px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer">
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>Importar .ics</span>
-                  <input
-                    type="file"
-                    accept=".ics,text/calendar"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (!file) return;
-                      const reader = new FileReader();
-                      reader.onload = (ev) => {
-                        const content = String(ev.target?.result || '');
-                        if (content) handleRequestIcsFileImport(content, file.name);
-                      };
-                      reader.readAsText(file);
-                      e.target.value = '';
-                    }}
-                    className="hidden"
-                  />
-                </label>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSettingsInitialTab('accounts');
-                    setSettingsInitialMobileView('detail');
-                    setIsSettingsOpen(true);
-                  }}
-                  className="min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
-                >
-                  Configurar
-                </button>
-                <button
-                  type="button"
-                  disabled={isCalendarSyncing}
-                  onClick={() => handleRunCalendarSync('manual')}
-                  className="min-h-[40px] px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isCalendarSyncing ? 'animate-spin' : ''}`} />
-                  <span>{isCalendarSyncing ? 'Sincronizando...' : 'Sincronizar calendarios'}</span>
-                </button>
-              </div>
-            </div>
-          );
-        })()}
+        {/* Surface calendar sync errors only when an issue occurs */}
+        {calendarSyncFeedback?.isError && calendarSyncFeedback.message && (
+          <div className="bg-rose-50 border border-rose-200 rounded-2xl px-3.5 py-2 flex items-center justify-between gap-2 text-xs text-rose-700">
+            <span className="font-semibold truncate">{calendarSyncFeedback.message}</span>
+            <button
+              type="button"
+              onClick={() => setCalendarSyncFeedback(null)}
+              className="p-1 rounded-lg hover:bg-rose-100 text-rose-600 shrink-0 cursor-pointer"
+              title="Cerrar aviso"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Navigation & Controls Bar */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
@@ -4923,6 +4784,20 @@ export default function App() {
                 <span className="w-2 h-2 rounded-full bg-blue-600" />
               )}
             </button>
+
+            {/* Compact Manual Calendar Sync Trigger when enabled */}
+            {calendarSyncSettings.masterEnabled &&
+              (calendarSyncSettings.google.enabled || calendarSyncSettings.ics.enabled) && (
+                <button
+                  type="button"
+                  disabled={isCalendarSyncing}
+                  onClick={() => handleRunCalendarSync('manual')}
+                  className="p-2 rounded-xl border border-slate-200 bg-white/90 text-indigo-600 hover:bg-indigo-50 disabled:opacity-50 transition-colors cursor-pointer shrink-0 flex items-center justify-center shadow-2xs"
+                  title={isCalendarSyncing ? 'Sincronizando calendarios...' : 'Sincronizar calendarios'}
+                >
+                  <RefreshCw className={`w-4 h-4 ${isCalendarSyncing ? 'animate-spin' : ''}`} />
+                </button>
+              )}
 
             {/* Gear Button for Range Settings (Ajustar Rangos Q1 a Q9) */}
             <button

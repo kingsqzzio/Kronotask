@@ -118,6 +118,7 @@ export function toSharedTaskRecord(
   };
 
   if (task.assignee?.trim()) rec.assignee = task.assignee.trim().slice(0, 120);
+  if (task.dependsOnPerson?.trim()) rec.dependsOnPerson = task.dependsOnPerson.trim().slice(0, 120);
   if (task.recurrence) rec.recurrence = task.recurrence;
   if (task.recurrenceSeriesId) rec.recurrenceSeriesId = task.recurrenceSeriesId;
   if (typeof task.recurrenceIndex === 'number') rec.recurrenceIndex = task.recurrenceIndex;
@@ -269,6 +270,8 @@ export function mergeIncomingSharedTasks(params: {
         existing.type !== rt.type ||
         existing.boardId !== nextBoardId ||
         existing.sharedPermission !== permission ||
+        (existing.assignee || '') !== (rt.assignee || '') ||
+        (existing.dependsOnPerson || '') !== (rt.dependsOnPerson || '') ||
         (existing.meetingUrl || '') !== (rt.meetingUrl || '') ||
         JSON.stringify(existing.tags || []) !== JSON.stringify(rt.tags || []);
 
@@ -287,6 +290,7 @@ export function mergeIncomingSharedTasks(params: {
           type: rt.type,
           tags: rt.tags || [],
           assignee: rt.assignee,
+          dependsOnPerson: rt.dependsOnPerson,
           recurrence: rt.recurrence,
           recurrenceSeriesId: rt.recurrenceSeriesId,
           recurrenceIndex: rt.recurrenceIndex,
@@ -320,6 +324,7 @@ export function mergeIncomingSharedTasks(params: {
         type: rt.type || 'tarea',
         tags: rt.tags || [],
         assignee: rt.assignee,
+        dependsOnPerson: rt.dependsOnPerson,
         recurrence: rt.recurrence,
         recurrenceSeriesId: rt.recurrenceSeriesId,
         recurrenceIndex: rt.recurrenceIndex,

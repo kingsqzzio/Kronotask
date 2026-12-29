@@ -14,6 +14,7 @@ import {
   XCircle,
   Check,
   User,
+  Users,
 } from 'lucide-react';
 
 interface HistoryViewProps {
@@ -52,9 +53,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
 
     if (filterAssignee !== 'all') {
       const normalized = (t.assignee || '').trim();
+      const dep = (t.dependsOnPerson || '').trim();
       if (filterAssignee === '__unassigned__') {
-        if (normalized) return false;
-      } else if (normalized !== filterAssignee) {
+        if (normalized || dep) return false;
+      } else if (normalized !== filterAssignee && dep !== filterAssignee) {
         return false;
       }
     }
@@ -65,6 +67,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       t.title.toLowerCase().includes(q) ||
       t.description?.toLowerCase().includes(q) ||
       t.assignee?.toLowerCase().includes(q) ||
+      t.dependsOnPerson?.toLowerCase().includes(q) ||
       t.tags.some((tag) => tag.toLowerCase().includes(q))
     );
   });
@@ -336,6 +339,16 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                         >
                           <User className="w-3 h-3 text-slate-400" />
                           <span>{task.assignee}</span>
+                        </span>
+                      )}
+
+                      {task.dependsOnPerson?.trim() && (
+                        <span
+                          className="flex items-center gap-1 font-semibold text-amber-700"
+                          title={`Depende de: ${task.dependsOnPerson}`}
+                        >
+                          <Users className="w-3 h-3 text-amber-500" />
+                          <span>Depende de: {task.dependsOnPerson}</span>
                         </span>
                       )}
                     </div>
