@@ -65,9 +65,7 @@ export const GlobalDashboardView: React.FC<GlobalDashboardViewProps> = ({
 
   const activeTasks = allTasks.filter((t) => t.status !== 'done');
 
-  // Compute collisions using event-aware business rules:
-  // Non-events can run in parallel without collision.
-  // Collisions are detected if at least one item is an 'evento'.
+  // Compute collisions: > 3 tasks (4+) coinciding within a 2-hour window
   const allCollisions = detectCollisions(allTasks, allBoards, acceptedCollisions);
   const pendingCollisions = allCollisions.filter((c) => !c.isAccepted);
   const acceptedList = allCollisions.filter((c) => c.isAccepted);
@@ -81,9 +79,8 @@ export const GlobalDashboardView: React.FC<GlobalDashboardViewProps> = ({
 
     // Board filter
     if (boardFilter !== 'all') {
-      const matchA = col.taskA.boardId === boardFilter;
-      const matchB = col.taskB.boardId === boardFilter;
-      if (!matchA && !matchB) return false;
+      const matchAny = col.tasks.some((t) => t.boardId === boardFilter);
+      if (!matchAny) return false;
     }
 
     return true;
@@ -153,31 +150,31 @@ export const GlobalDashboardView: React.FC<GlobalDashboardViewProps> = ({
   const handleAutoResolve = (col: TaskCollision) => {
     if (!onResolveCollision) return;
 
-    // Shift Task B so it starts right after Task A ends
-    const endAMs = new Date(col.taskA.endDate).getTime();
-    const startBMs = new Date(col.taskB.startDate).getTime();
-    const endBMs = new Date(col.taskB.endDate).getTime();
-    const durationBMs = Math.max(1000 * 60 * 30, endBMs - startBMs);
+    // Move the last task in the cluster outside the 2-hour collision window
+    const targetTask = col.taskB;
+    const startMs = new Date(targetTask.startDate).getTime();
+    const endMs = new Date(targetTask.endDate).getTime();
+    const durationMs = Math.max(1000 * 60 * 30, endMs - startMs);
 
-    const newStartB = new Date(endAMs + 1000 * 60 * 15); // +15 min buffer
-    const newEndB = new Date(newStartB.getTime() + durationBMs);
+    const newStart = new Date(col.suggestedMoveAfterMs);
+    const newEnd = new Date(newStart.getTime() + durationMs);
 
-    onResolveCollision(col.taskB.id, newStartB.toISOString(), newEndB.toISOString());
+    onResolveCollision(targetTask.id, newStart.toISOString(), newEnd.toISOString());
 
     setResolvedMessage(
-      `✓ Conflicto reprogramado: "${col.taskB.title}" iniciará automáticamente tras finalizar "${col.taskA.title}".`
+      `✓ Conflicto reprogramado: "${targetTask.title}" se movió fuera de la franja de 2 horas.`
     );
     setTimeout(() => setResolvedMessage(null), 5000);
   };
 
-  const handleToggleAccept = (pairKey: string) => {
+  const handleToggleAccept = (clusterKey: string) => {
     if (onToggleAcceptCollision) {
-      onToggleAcceptCollision(pairKey);
-      const wasAccepted = acceptedCollisions.includes(pairKey);
+      onToggleAcceptCollision(clusterKey);
+      const wasAccepted = acceptedCollisions.includes(clusterKey);
       setResolvedMessage(
         wasAccepted
           ? 'ℹ️ Aceptación revertida: La colisión vuelve a estar activa.'
-          : '✓ Colisión de evento aceptada: Se ha registrado la superposición horaria.'
+          : '✓ Colisión aceptada: Se permitió este bloque de más de 3 tareas en 2 horas.'
       );
       setTimeout(() => setResolvedMessage(null), 4000);
     }
@@ -193,7 +190,7 @@ export const GlobalDashboardView: React.FC<GlobalDashboardViewProps> = ({
           </div>
           <div>
             <h2 className="text-sm font-black text-slate-900">Panel de Colisiones y Cruces Horarios</h2>
-            <p className="text-xs text-slate-500">Monitoreo de solapamientos entre eventos y tareas en todos tus tableros</p>
+            <p className="text-xs text-slate-500">Monitoreo cuando más de 3 tareas coinciden en un espacio de 2 horas</p>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -524,22 +521,19 @@ export const GlobalDashboardView: React.FC<GlobalDashboardViewProps> = ({
                   ? '¡Sin colisiones de agenda pendientes!'
                   : filterMode === 'accepted'
                   ? 'No hay colisiones aceptadas'
-                  : 'No se detectaron colisiones de eventos'}
+                  : 'No se detectaron colisiones'}
               </h3>
               <p className="text-xs text-slate-500 max-w-md mx-auto mt-1 leading-relaxed">
                 {filterMode === 'pending'
-                  ? 'Todos tus eventos tienen horarios libres o ya has aceptado las superposiciones programadas. Las tareas en paralelo continúan sin interferencias.'
-                  : 'Usa esta vista para monitorear solapamientos de horario entre eventos sincrónicos.'}
+                  ? 'Ninguna franja de 2 horas supera las 3 tareas simultáneas o ya aceptaste las excepciones.'
+                  : 'Usa esta vista para detectar franjas de 2 horas con más de 3 tareas coincidiendo.'}
               </p>
             </div>
           </div>
         ) : (
           filteredCollisions.map((col) => {
-            const isEventA = isEventType(col.taskA);
-            const isEventB = isEventType(col.taskB);
-            const isBothEvents = isEventA && isEventB;
-            const boardA = col.boardA || getBoard(col.taskA.boardId);
-            const boardB = col.boardB || getBoard(col.taskB.boardId);
+            const distinctBoardCount = new Set(col.tasks.map((t) => t.boardId)).size;
+            const hasEvents = col.tasks.some((t) => isEventType(t));
 
             return (
               <div
@@ -547,163 +541,124 @@ export const GlobalDashboardView: React.FC<GlobalDashboardViewProps> = ({
                 className={`p-4 rounded-2xl border transition-all shadow-2xs ${
                   col.isAccepted
                     ? 'bg-slate-50/70 border-slate-200 opacity-90'
-                    : isBothEvents
+                    : col.tasks.length >= 5 || hasEvents
                     ? 'bg-rose-50/60 border-rose-200 hover:border-rose-300'
                     : 'bg-amber-50/60 border-amber-200 hover:border-amber-300'
                 }`}
               >
-                {/* Header: Collision Nature & Overlap Badge */}
+                {/* Header: Collision Count & 2h Window Badge */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200/80">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     {col.isAccepted ? (
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-emerald-100 text-emerald-800 border border-emerald-300 flex items-center gap-1">
-                        <Check className="w-3 h-3" /> Colisión Aceptada / Permitida
-                      </span>
-                    ) : isBothEvents ? (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-rose-100 text-rose-800 border border-rose-300 flex items-center gap-1">
-                        <ShieldAlert className="w-3 h-3 text-rose-600" /> Choque de 2 Eventos Sincrónicos
+                        <Check className="w-3 h-3" /> Colisión Aceptada ({col.tasks.length} tareas)
                       </span>
                     ) : (
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-amber-100 text-amber-900 border border-amber-300 flex items-center gap-1">
-                        <CalendarClock className="w-3 h-3 text-amber-700" /> Evento vs Tarea/Actividad
+                        <ShieldAlert className="w-3 h-3 text-amber-700" /> {col.tasks.length} tareas en 2 horas
                       </span>
                     )}
 
                     {col.isInterBoard ? (
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-purple-800 border border-purple-200">
-                        ⚡ Entre 2 Tableros distintos
+                        ⚡ Entre {distinctBoardCount} Tableros distintos
                       </span>
                     ) : (
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-700 border border-slate-200">
-                        En el mismo tablero ({boardA.name})
+                        Tablero: {getBoard(col.taskA.boardId).name}
                       </span>
                     )}
                   </div>
 
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700 bg-white px-2.5 py-1 rounded-xl border border-slate-200 shadow-2xs">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700 bg-white px-2.5 py-1 rounded-xl border border-slate-200 shadow-2xs tabular-nums">
                     <Clock className="w-3.5 h-3.5 text-amber-600" />
-                    <span>Solapamiento:</span>
-                    <span className="text-rose-600 font-extrabold">{formatOverlapDuration(col.overlapMinutes)}</span>
+                    <span>Espacio 2h:</span>
+                    <span className="text-rose-600 font-extrabold">
+                      {col.windowStart.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} –{' '}
+                      {col.windowEnd.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    </span>
                   </div>
                 </div>
 
-                {/* Explicit Collision breakdown: Task A colliding with Task B */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 my-3">
-                  {/* Task / Event A */}
-                  <div
-                    onClick={() => onSelectTask(col.taskA)}
-                    className="p-3 bg-white rounded-xl border border-slate-200 hover:border-blue-300 transition-all cursor-pointer shadow-2xs group relative"
-                  >
-                    <div className="flex items-center justify-between gap-2 mb-1.5">
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className="w-2.5 h-2.5 rounded-full shrink-0"
-                          style={{ backgroundColor: boardA.color }}
-                        />
-                        <span className="text-[11px] font-extrabold text-slate-700 truncate">
-                          Tablero: {boardA.name}
-                        </span>
-                      </div>
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                          isEventA
-                            ? 'bg-purple-100 text-purple-800 border border-purple-300'
-                            : 'bg-slate-100 text-slate-700'
-                        }`}
+                {/* All Colliding Tasks in this 2-hour window */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 my-3">
+                  {col.tasks.map((t, idx) => {
+                    const tBoard = col.boards[idx] || getBoard(t.boardId);
+                    const tIsEvent = isEventType(t);
+                    return (
+                      <div
+                        key={t.id}
+                        onClick={() => onSelectTask(t)}
+                        className="p-3 bg-white rounded-xl border border-slate-200 hover:border-blue-300 transition-all cursor-pointer shadow-2xs group relative"
                       >
-                        {col.taskA.type || 'Tarea'}
-                      </span>
-                    </div>
+                        <div className="flex items-center justify-between gap-2 mb-1.5">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-[10px] font-black text-slate-400 tabular-nums">
+                              #{idx + 1}
+                            </span>
+                            <span
+                              className="w-2.5 h-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: tBoard.color }}
+                            />
+                            <span className="text-[11px] font-extrabold text-slate-700 truncate">
+                              {tBoard.name}
+                            </span>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase shrink-0 ${
+                              tIsEvent
+                                ? 'bg-purple-100 text-purple-800 border border-purple-300'
+                                : 'bg-slate-100 text-slate-700'
+                            }`}
+                          >
+                            {t.type || 'Tarea'}
+                          </span>
+                        </div>
 
-                    <h4 className="text-xs sm:text-sm font-black text-slate-900 group-hover:text-blue-600 transition-colors line-clamp-1">
-                      {col.taskA.title}
-                    </h4>
+                        <h4 className="text-xs sm:text-sm font-black text-slate-900 group-hover:text-blue-600 transition-colors line-clamp-1">
+                          {t.title}
+                        </h4>
 
-                    <div className="mt-2 text-[11px] text-slate-500 space-y-0.5">
-                      <div className="flex items-center gap-1">
-                        <Calendar className="w-3 h-3 text-slate-400" />
-                        <span>
-                          {new Date(col.taskA.startDate).toLocaleString([], {
-                            month: 'short',
-                            day: 'numeric',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}{' '}
-                          →{' '}
-                          {new Date(col.taskA.endDate).toLocaleString([], {
-                            month: 'short',
-                            day: 'numeric',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
-                        </span>
+                        <div className="mt-2 text-[11px] text-slate-500 flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-1 tabular-nums">
+                            <Calendar className="w-3 h-3 text-slate-400 shrink-0" />
+                            <span>
+                              {new Date(t.startDate).toLocaleString([], {
+                                month: 'short',
+                                day: 'numeric',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}{' '}
+                              →{' '}
+                              {new Date(t.endDate).toLocaleString([], {
+                                month: 'short',
+                                day: 'numeric',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                          </div>
+                          {t.assignee?.trim() && (
+                            <span className="text-[10px] font-semibold text-slate-600 truncate max-w-[130px]">
+                              {t.assignee}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  </div>
-
-                  {/* Task / Event B */}
-                  <div
-                    onClick={() => onSelectTask(col.taskB)}
-                    className="p-3 bg-white rounded-xl border border-slate-200 hover:border-blue-300 transition-all cursor-pointer shadow-2xs group relative"
-                  >
-                    <div className="flex items-center justify-between gap-2 mb-1.5">
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className="w-2.5 h-2.5 rounded-full shrink-0"
-                          style={{ backgroundColor: boardB.color }}
-                        />
-                        <span className="text-[11px] font-extrabold text-slate-700 truncate">
-                          Tablero: {boardB.name}
-                        </span>
-                      </div>
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                          isEventB
-                            ? 'bg-purple-100 text-purple-800 border border-purple-300'
-                            : 'bg-slate-100 text-slate-700'
-                        }`}
-                      >
-                        {col.taskB.type || 'Tarea'}
-                      </span>
-                    </div>
-
-                    <h4 className="text-xs sm:text-sm font-black text-slate-900 group-hover:text-blue-600 transition-colors line-clamp-1">
-                      {col.taskB.title}
-                    </h4>
-
-                    <div className="mt-2 text-[11px] text-slate-500 space-y-0.5">
-                      <div className="flex items-center gap-1">
-                        <Calendar className="w-3 h-3 text-slate-400" />
-                        <span>
-                          {new Date(col.taskB.startDate).toLocaleString([], {
-                            month: 'short',
-                            day: 'numeric',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}{' '}
-                          →{' '}
-                          {new Date(col.taskB.endDate).toLocaleString([], {
-                            month: 'short',
-                            day: 'numeric',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
+                    );
+                  })}
                 </div>
 
-                {/* Overlap Summary & Actions */}
+                {/* Window Summary & Actions */}
                 <div className="pt-2 flex flex-wrap items-center justify-between gap-2">
                   <div className="text-[11px] text-slate-600 font-medium">
                     <span>
-                      Franja en colisión:{' '}
+                      Franja:{' '}
                       <strong className="text-slate-800">
-                        {col.overlapStart.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} a{' '}
-                        {col.overlapEnd.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        {col.windowStart.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} a{' '}
+                        {col.windowEnd.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                       </strong>{' '}
-                      ({col.overlapStart.toLocaleDateString()})
+                      ({col.windowStart.toLocaleDateString()}) · Solapamiento base: {formatOverlapDuration(col.overlapMinutes)}
                     </span>
                   </div>
 
@@ -720,7 +675,7 @@ export const GlobalDashboardView: React.FC<GlobalDashboardViewProps> = ({
                       title={
                         col.isAccepted
                           ? 'Revertir aceptación de colisión'
-                          : 'Aceptar que este evento y tarea/evento se ejecuten simultáneamente'
+                          : 'Aceptar este bloque de más de 3 tareas en 2 horas'
                       }
                     >
                       {col.isAccepted ? (
@@ -741,7 +696,7 @@ export const GlobalDashboardView: React.FC<GlobalDashboardViewProps> = ({
                       type="button"
                       onClick={() => handleAutoResolve(col)}
                       className="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 shadow-2xs"
-                      title="Reprograma la segunda tarea para iniciar 15 minutos después de la primera"
+                      title={`Mover "${col.taskB.title}" fuera de esta franja de 2 horas`}
                     >
                       <Zap className="w-3.5 h-3.5 text-blue-600" />
                       <span className="hidden sm:inline">Reprogramar Auto</span>
@@ -754,14 +709,14 @@ export const GlobalDashboardView: React.FC<GlobalDashboardViewProps> = ({
         )}
       </div>
 
-      {/* Educational Notice about Parallel Tasks */}
+      {/* Educational Notice about 3-task / 2-hour rule */}
       <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 text-xs text-slate-600 space-y-1">
         <h4 className="font-bold text-slate-800 flex items-center gap-1.5">
           <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
-          Ejecución en Paralelo Permitida
+          Regla de Colisiones (Hasta 3 tareas en 2 horas)
         </h4>
         <p className="leading-relaxed">
-          Las actividades de tipo <strong>Tarea, Función, Mantenimiento, Investigación e Hito</strong> están diseñadas para poder desarrollarse simultáneamente sin provocar alertas intrusivas. Las alertas de conflicto se reservan exclusivamente para <strong>Eventos sincrónicos</strong> (o cuando un evento coincide con cualquier otra actividad).
+          Puedes programar hasta <strong>3 tareas coincidiendo en un mismo espacio de 2 horas</strong> sin generar alertas. Una colisión se detecta únicamente cuando <strong>más de 3 tareas (4 o más)</strong> coinciden dentro de una misma ventana de 2 horas.
         </p>
       </div>
 

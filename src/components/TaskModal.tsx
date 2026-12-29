@@ -540,7 +540,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
   const collisionCheck = useMemo(() => {
     if (!allTasks || allTasks.length === 0 || !startDate || !collisionEndDate) {
-      return { collides: false, collidingTasks: [] };
+      return { collides: false, totalTasksInWindow: 0, collidingTasks: [] };
     }
     return checkTaskCollisionWithExisting(
       task?.id,
@@ -631,22 +631,26 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
   if (!isOpen) return null;
 
-  const toggleLocalAccept = (pairKey: string) => {
+  const toggleLocalAccept = (clusterKey: string) => {
     setAcceptedLocally((prev) =>
-      prev.includes(pairKey) ? prev.filter((k) => k !== pairKey) : [...prev, pairKey]
+      prev.includes(clusterKey) ? prev.filter((k) => k !== clusterKey) : [...prev, clusterKey]
     );
-    if (onAcceptCollision) {
-      onAcceptCollision(pairKey);
+    if (onAcceptCollision && !clusterKey.includes('__draft__')) {
+      onAcceptCollision(clusterKey);
     }
   };
 
-  const handleAvoidCollision = (collidingEndIso: string) => {
+  const handleAvoidCollision = (collidingEndIso: string, suggestedMoveAfterMs?: number) => {
     const endMs = new Date(collidingEndIso).getTime();
     const curStartMs = new Date(startDate).getTime();
     const curEndMs = new Date(endDate).getTime();
     const durationMs = Math.max(1000 * 60 * 30, curEndMs - curStartMs);
 
-    const newStart = new Date(endMs + 1000 * 60 * 15); // +15 min buffer
+    const newStart = new Date(
+      suggestedMoveAfterMs && !isNaN(suggestedMoveAfterMs)
+        ? suggestedMoveAfterMs
+        : endMs + 1000 * 60 * 15
+    );
     const newEnd = new Date(newStart.getTime() + durationMs);
 
     setStartDate(toDateTimeLocal(newStart));
@@ -753,11 +757,18 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     });
 
     if (onAcceptCollision && acceptedLocally.length > 0) {
+      const processedKeys = new Set<string>();
       acceptedLocally.forEach((key) => {
-        const actualKey = key.startsWith('new___')
-          ? [updatedTask.id, key.replace('new___', '')].sort().join('___')
-          : key;
-        onAcceptCollision(actualKey);
+        if (!key.includes('__draft__')) return;
+        const actualKey = key
+          .split('___')
+          .map((part) => (part === '__draft__' ? updatedTask.id : part))
+          .sort()
+          .join('___');
+        if (!processedKeys.has(actualKey)) {
+          processedKeys.add(actualKey);
+          onAcceptCollision(actualKey);
+        }
       });
     }
 
@@ -2090,14 +2101,21 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 font-bold text-amber-950">
                         <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                        <span>Solapamiento con {collisionCheck.collidingTasks.length} actividades</span>
+                        <span>
+                          Colisión: {collisionCheck.totalTasksInWindow} tareas coinciden en 2 horas
+                        </span>
                       </div>
                       <button
                         type="button"
                         onClick={() => {
-                          collisionCheck.collidingTasks.forEach((item) => {
-                            if (!item.isAccepted) toggleLocalAccept(item.pairKey);
-                          });
+                          const uniqueKeys = Array.from(
+                            new Set(
+                              collisionCheck.collidingTasks
+                                .filter((item) => !item.isAccepted)
+                                .map((item) => item.pairKey)
+                            )
+                          );
+                          uniqueKeys.forEach((k) => toggleLocalAccept(k));
                         }}
                         className="text-[10px] font-bold px-2 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition-colors cursor-pointer shrink-0 shadow-2xs"
                       >
@@ -2111,7 +2129,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                         const eTime = new Date(item.task.endDate).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
                         return (
                           <div
-                            key={item.pairKey}
+                            key={`${item.pairKey}-${item.task.id}`}
                             className="p-2 bg-white rounded-xl border border-amber-200/80 shadow-2xs flex flex-col gap-1.5"
                           >
                             <div className="flex items-center justify-between gap-2">
@@ -2141,7 +2159,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                                   onClick={() => toggleLocalAccept(item.pairKey)}
                                   className="flex-1 py-0.5 px-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-300 rounded-lg font-bold text-[10px] text-center cursor-pointer transition-colors"
                                 >
-                                  Permitir Solapamiento
+                                  Permitir Bloque
                                 </button>
                               ) : (
                                 <button
@@ -2154,7 +2172,9 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                               )}
                               <button
                                 type="button"
-                                onClick={() => handleAvoidCollision(item.task.endDate)}
+                                onClick={() =>
+                                  handleAvoidCollision(item.task.endDate, collisionCheck.suggestedMoveAfterMs)
+                                }
                                 className="flex-1 py-0.5 px-2 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-300 rounded-lg font-bold text-[10px] text-center cursor-pointer transition-colors"
                               >
                                 Mover después
