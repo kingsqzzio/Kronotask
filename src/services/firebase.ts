@@ -24,6 +24,9 @@ import {
   onSnapshot,
   query,
   limit,
+  orderBy,
+  startAfter,
+  documentId,
   getDocs,
   writeBatch,
 } from 'firebase/firestore';
@@ -44,6 +47,7 @@ import {
   PlanningPeriodConfig,
   NotificationScheduleConfig,
   CalendarSyncSettings,
+  NationalHolidaysConfig,
   SharedBoardConfig,
   SharedTaskRecord,
   SharedBoardSubscription,
@@ -123,22 +127,10 @@ export function saveStoredUserProfile(profile: UserProfile | null) {
 
 export function getLastKnownEmail(): string {
   try {
-    return localStorage.getItem('kronotask_last_known_email') || 'lissandro545@gmail.com';
+    return localStorage.getItem('kronotask_last_known_email') || '';
   } catch {
-    return 'lissandro545@gmail.com';
+    return '';
   }
-}
-
-export function loginWithEmail(email: string): UserProfile {
-  const cleanEmail = email.trim().toLowerCase();
-  const profile: UserProfile = {
-    uid: getEmailDocKey(cleanEmail),
-    displayName: cleanEmail.split('@')[0],
-    email: cleanEmail,
-    authProvider: 'google',
-  };
-  saveStoredUserProfile(profile);
-  return profile;
 }
 
 export const initAuth = (
@@ -344,6 +336,7 @@ export interface CloudUserData {
   planningPeriod?: PlanningPeriodConfig;
   notificationSchedule?: NotificationScheduleConfig;
   calendarSyncSettings?: CalendarSyncSettings;
+  nationalHolidays?: NationalHolidaysConfig;
   sharedBoards?: SharedBoardConfig[];
   sharedSubscriptions?: SharedBoardSubscription[];
   currentBoardId?: string;
@@ -423,6 +416,7 @@ function extractBackupsOrLegacyFromDoc(
           planningPeriod: data.planningPeriod,
           notificationSchedule: data.notificationSchedule,
           calendarSyncSettings: data.calendarSyncSettings,
+          nationalHolidays: data.nationalHolidays,
           sharedBoards: data.sharedBoards || [],
           sharedSubscriptions: data.sharedSubscriptions || [],
           currentBoardId: data.currentBoardId,
@@ -485,9 +479,6 @@ export async function fetchCloudBackupsList(
     }
     if (uid && uid !== email) {
       candidateKeys.push(uid);
-    }
-    if (email.toLowerCase().includes('lissandro545')) {
-      candidateKeys.push('lissandro-google-uid-545');
     }
 
     const uniqueKeys = Array.from(new Set(candidateKeys.filter(Boolean)));
@@ -563,6 +554,7 @@ export async function saveUserDataToCloud(
     planningPeriod?: PlanningPeriodConfig;
     notificationSchedule?: NotificationScheduleConfig;
     calendarSyncSettings?: CalendarSyncSettings;
+    nationalHolidays?: NationalHolidaysConfig;
     sharedBoards?: SharedBoardConfig[];
     sharedSubscriptions?: SharedBoardSubscription[];
     currentBoardId?: string;
@@ -616,6 +608,7 @@ export async function saveUserDataToCloud(
       planningPeriod: data.planningPeriod,
       notificationSchedule: data.notificationSchedule,
       calendarSyncSettings: data.calendarSyncSettings,
+      nationalHolidays: data.nationalHolidays,
       sharedBoards: data.sharedBoards || [],
       sharedSubscriptions: data.sharedSubscriptions || [],
       currentBoardId: data.currentBoardId,
@@ -631,8 +624,9 @@ export async function saveUserDataToCloud(
   const buildCleanPayload = (backupsSlice: CloudBackupSnapshot[]) =>
     JSON.parse(
       JSON.stringify({
-        uid: uid || email,
-        email: email || '',
+        uid: auth.currentUser?.uid || uid || email,
+        ownerUid: auth.currentUser?.uid || undefined,
+        email: email || auth.currentUser?.email || '',
         updatedAt: new Date().toISOString(),
         backups: backupsSlice,
       })
@@ -691,8 +685,9 @@ export async function deleteCloudBackupSnapshot(
 
   const payload = JSON.parse(
     JSON.stringify({
-      uid: uid || email,
-      email: email || '',
+      uid: auth.currentUser?.uid || uid || email,
+      ownerUid: auth.currentUser?.uid || undefined,
+      email: email || auth.currentUser?.email || '',
       updatedAt: new Date().toISOString(),
       backups: updatedBackups,
     })
@@ -731,6 +726,7 @@ export async function fetchUserDataFromCloud(
       planningPeriod: latest.data.planningPeriod,
       notificationSchedule: latest.data.notificationSchedule,
       calendarSyncSettings: latest.data.calendarSyncSettings,
+      nationalHolidays: latest.data.nationalHolidays,
       sharedBoards: latest.data.sharedBoards,
       sharedSubscriptions: latest.data.sharedSubscriptions,
       currentBoardId: latest.data.currentBoardId,
@@ -749,13 +745,13 @@ export function getCanonicalUserKey(userKeyOrProfile: string | { uid?: string; e
     if (userKeyOrProfile.email) {
       return getEmailDocKey(userKeyOrProfile.email);
     }
-    return userKeyOrProfile.uid || 'lissandro-google-uid-545';
+    return userKeyOrProfile.uid || '';
   }
-  const s = String(userKeyOrProfile || '');
+  const s = String(userKeyOrProfile || '').trim();
   if (s.includes('@')) {
     return getEmailDocKey(s);
   }
-  return s || 'lissandro-google-uid-545';
+  return s;
 }
 
 const syncedTaskHashByKey = new Map<string, string>();
@@ -964,9 +960,6 @@ async function fetchLegacyCloudRecoveryData(
   }
   if (uid && uid !== email) {
     docKeys.push(uid);
-  }
-  if (email.toLowerCase().includes('lissandro545')) {
-    docKeys.push('lissandro-google-uid-545');
   }
 
   const uniqueKeys = Array.from(new Set(docKeys.filter(Boolean)));
@@ -1229,6 +1222,7 @@ type SyncableSettings = {
   planningPeriod?: PlanningPeriodConfig;
   notificationSchedule?: NotificationScheduleConfig;
   calendarSyncSettings?: CalendarSyncSettings;
+  nationalHolidays?: NationalHolidaysConfig;
   sharedBoards?: SharedBoardConfig[];
   sharedSubscriptions?: SharedBoardSubscription[];
 };
@@ -1422,6 +1416,9 @@ export async function seedInitialCloudSettingsIfMissing(
     if (existing.notificationSchedule === undefined && localSettings.notificationSchedule) {
       patch.notificationSchedule = localSettings.notificationSchedule;
     }
+    if (existing.nationalHolidays === undefined && localSettings.nationalHolidays) {
+      patch.nationalHolidays = localSettings.nationalHolidays;
+    }
     if (existing.sharedBoards === undefined && localSettings.sharedBoards?.length) {
       patch.sharedBoards = localSettings.sharedBoards;
     }
@@ -1457,7 +1454,22 @@ export async function replaceCloudRealtimeStateWithSnapshot(
     const restoredTaskIds = new Set(restoredTasks.map((t) => t.id));
 
     const tasksCol = collection(db, 'user_data', userDocKey, 'tasks');
-    const existingSnap = await getDocs(query(tasksCol));
+    const PAGE_SIZE = 500;
+    const MAX_PAGES = 20;
+    const existingIds: string[] = [];
+    let lastDocSnap: any = null;
+
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const q = lastDocSnap
+        ? query(tasksCol, orderBy(documentId()), startAfter(lastDocSnap), limit(PAGE_SIZE))
+        : query(tasksCol, orderBy(documentId()), limit(PAGE_SIZE));
+      const pageSnap = await getDocs(q);
+      pageSnap.docs.forEach((docSnap) => {
+        existingIds.push(docSnap.id);
+      });
+      if (pageSnap.docs.length < PAGE_SIZE) break;
+      lastDocSnap = pageSnap.docs[pageSnap.docs.length - 1];
+    }
 
     type BatchOp =
       | { kind: 'delete'; id: string }
@@ -1465,9 +1477,9 @@ export async function replaceCloudRealtimeStateWithSnapshot(
 
     const ops: BatchOp[] = [];
 
-    existingSnap.docs.forEach((docSnap) => {
-      if (!restoredTaskIds.has(docSnap.id)) {
-        ops.push({ kind: 'delete', id: docSnap.id });
+    existingIds.forEach((existingId) => {
+      if (!restoredTaskIds.has(existingId)) {
+        ops.push({ kind: 'delete', id: existingId });
       }
     });
 
@@ -1509,6 +1521,7 @@ export async function replaceCloudRealtimeStateWithSnapshot(
         planningPeriod: snapshotData.planningPeriod,
         notificationSchedule: snapshotData.notificationSchedule,
         calendarSyncSettings: snapshotData.calendarSyncSettings,
+        nationalHolidays: snapshotData.nationalHolidays,
         sharedBoards: snapshotData.sharedBoards,
         sharedSubscriptions: snapshotData.sharedSubscriptions,
         tasksMigratedToSubcollection: true,
@@ -1528,15 +1541,24 @@ export async function replaceCloudRealtimeStateWithSnapshot(
 export async function upsertSharedBoardConfig(config: SharedBoardConfig): Promise<void> {
   const path = `shared_boards/${config.shareId}`;
   try {
+    const allowedEditorEmails = Array.from(
+      new Set(
+        (Array.isArray(config.allowedEditorEmails) ? config.allowedEditorEmails : [])
+          .map((email) => String(email || '').trim().toLowerCase())
+          .filter((email) => email.length <= 200 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+      )
+    ).slice(0, 50);
     const clean = JSON.parse(
       JSON.stringify({
         shareId: config.shareId,
         ownerKey: config.ownerKey,
+        ownerUid: auth.currentUser?.uid || config.ownerUid || undefined,
         ownerName: (config.ownerName || 'Usuario Taskings').slice(0, 120),
         scope: config.scope,
         sourceBoardId: config.sourceBoardId,
         sourceBoardName: (config.sourceBoardName || 'Tablero').slice(0, 120),
         permission: config.permission,
+        allowedEditorEmails,
         feedToken: config.feedToken,
         active: Boolean(config.active),
         createdAt: config.createdAt,
@@ -1551,7 +1573,12 @@ export async function upsertSharedBoardConfig(config: SharedBoardConfig): Promis
 
 export async function updateSharedBoardMetadata(
   config: SharedBoardConfig,
-  patch: Partial<Pick<SharedBoardConfig, 'permission' | 'feedToken' | 'active' | 'sourceBoardName'>>
+  patch: Partial<
+    Pick<
+      SharedBoardConfig,
+      'permission' | 'allowedEditorEmails' | 'feedToken' | 'active' | 'sourceBoardName'
+    >
+  >
 ): Promise<SharedBoardConfig> {
   const next: SharedBoardConfig = {
     ...config,
@@ -1982,8 +2009,19 @@ export const setAccessToken = (token: string) => {
 // In-memory only Google Workspace Calendar OAuth token (never stored in localStorage)
 let inMemoryGoogleCalendarToken: string | null = null;
 let inMemoryGoogleCalendarEmail: string | null = null;
+let inMemoryGoogleCalendarExpiresAt = 0;
+const GOOGLE_CALENDAR_TOKEN_TTL_MS = 55 * 60 * 1000;
 
 export const getGoogleCalendarAccessToken = (): string | null => {
+  if (
+    inMemoryGoogleCalendarToken &&
+    inMemoryGoogleCalendarExpiresAt > 0 &&
+    Date.now() >= inMemoryGoogleCalendarExpiresAt
+  ) {
+    inMemoryGoogleCalendarToken = null;
+    inMemoryGoogleCalendarExpiresAt = 0;
+    return null;
+  }
   return inMemoryGoogleCalendarToken;
 };
 
@@ -1994,6 +2032,7 @@ export const getGoogleCalendarConnectedEmail = (): string | null => {
 export const clearGoogleCalendarAccessToken = (): void => {
   inMemoryGoogleCalendarToken = null;
   inMemoryGoogleCalendarEmail = null;
+  inMemoryGoogleCalendarExpiresAt = 0;
 };
 
 export const authorizeGoogleCalendarScope = async (): Promise<{
@@ -2018,6 +2057,7 @@ export const authorizeGoogleCalendarScope = async (): Promise<{
 
   inMemoryGoogleCalendarToken = accessToken;
   inMemoryGoogleCalendarEmail = email;
+  inMemoryGoogleCalendarExpiresAt = Date.now() + GOOGLE_CALENDAR_TOKEN_TTL_MS;
   return { accessToken, email };
 };
 

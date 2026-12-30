@@ -1,46 +1,84 @@
 import { RecurrenceRule, RecurrenceUnit, TaskItem } from '../types';
+import {
+  addCalendarMonthsLocal,
+  addCalendarYearsLocal,
+  computeDstSafeEndDate,
+  diffCalendarDaysLocal,
+  getLocalDayBoundsMs,
+  safeParseDate,
+  setLocalWallClockTime,
+  toLocalDateKey,
+} from './dateTime';
+import { getActiveHolidaysConfig, getNextBusinessDay, isBusinessDay, isHolidayDate } from './holidays';
 
 export function addWorkdays(d: Date, workdaysToAdd: number): Date {
   const result = new Date(d);
+  const holidaysCfg = getActiveHolidaysConfig();
   let added = 0;
-  while (added < workdaysToAdd) {
+  for (let guard = 0; guard < 1500 && added < workdaysToAdd; guard++) {
     result.setDate(result.getDate() + 1);
-    const dayOfWeek = result.getDay();
-    // 0 = Sunday, 6 = Saturday
-    if (dayOfWeek !== 0 && dayOfWeek !== 6) {
+    if (isBusinessDay(result, holidaysCfg)) {
       added++;
     }
   }
   return result;
 }
 
-function stepOnceByUnit(d: Date, interval: number, unit: RecurrenceUnit): Date {
+function stepOnceByUnit(
+  d: Date,
+  interval: number,
+  unit: RecurrenceUnit,
+  anchor?: { dayOfMonth: number; month: number; hour: number; minute: number; second: number; ms: number }
+): Date {
   const safeInterval = Math.max(1, interval || 1);
   const result = new Date(d);
   switch (unit) {
     case 'hours':
       result.setHours(result.getHours() + safeInterval);
       return result;
-    case 'days':
+    case 'days': {
       result.setDate(result.getDate() + safeInterval);
-      return result;
-    case 'workdays':
-      return addWorkdays(d, safeInterval);
-    case 'weeks':
-      result.setDate(result.getDate() + safeInterval * 7);
-      return result;
-    case 'months': {
-      const origDay = d.getDate();
-      result.setMonth(result.getMonth() + safeInterval);
-      // Evitar salto de mes en días como 31 de enero -> fin de febrero
-      if (result.getDate() !== origDay) {
-        result.setDate(0);
-      }
-      return result;
+      return anchor
+        ? setLocalWallClockTime(result, anchor.hour, anchor.minute, anchor.second, anchor.ms)
+        : result;
     }
-    case 'years':
-      result.setFullYear(result.getFullYear() + safeInterval);
-      return result;
+    case 'workdays': {
+      const next = addWorkdays(d, safeInterval);
+      return anchor
+        ? setLocalWallClockTime(next, anchor.hour, anchor.minute, anchor.second, anchor.ms)
+        : next;
+    }
+    case 'weeks': {
+      result.setDate(result.getDate() + safeInterval * 7);
+      return anchor
+        ? setLocalWallClockTime(result, anchor.hour, anchor.minute, anchor.second, anchor.ms)
+        : result;
+    }
+    case 'months': {
+      const next = addCalendarMonthsLocal(d, safeInterval, anchor?.dayOfMonth);
+      return anchor
+        ? setLocalWallClockTime(next, anchor.hour, anchor.minute, anchor.second, anchor.ms)
+        : next;
+    }
+    case 'years': {
+      const baseForYear = anchor
+        ? new Date(d.getFullYear(), anchor.month, 1, anchor.hour, anchor.minute, anchor.second, anchor.ms)
+        : d;
+      const next = addCalendarYearsLocal(baseForYear, safeInterval);
+      if (anchor) {
+        const lastDay = new Date(next.getFullYear(), anchor.month + 1, 0).getDate();
+        return new Date(
+          next.getFullYear(),
+          anchor.month,
+          Math.min(anchor.dayOfMonth, lastDay),
+          anchor.hour,
+          anchor.minute,
+          anchor.second,
+          anchor.ms
+        );
+      }
+      return next;
+    }
   }
 }
 
@@ -68,12 +106,38 @@ export function getEffectiveWeekDays(unit: RecurrenceUnit, weekDays?: number[]):
   return weekDays;
 }
 
-export function addRecurrenceInterval(d: Date, interval: number, unit: RecurrenceUnit, weekDays?: number[]): Date {
+export interface RecurrenceAnchor {
+  dayOfMonth: number;
+  month: number;
+  hour: number;
+  minute: number;
+  second: number;
+  ms: number;
+}
+
+export function buildRecurrenceAnchor(d: Date): RecurrenceAnchor {
+  return {
+    dayOfMonth: d.getDate(),
+    month: d.getMonth(),
+    hour: d.getHours(),
+    minute: d.getMinutes(),
+    second: d.getSeconds(),
+    ms: d.getMilliseconds(),
+  };
+}
+
+export function addRecurrenceInterval(
+  d: Date,
+  interval: number,
+  unit: RecurrenceUnit,
+  weekDays?: number[],
+  anchor?: RecurrenceAnchor
+): Date {
   const safeInterval = Math.max(1, interval || 1);
   const effectiveWeekDays = getEffectiveWeekDays(unit, weekDays);
 
   if (!effectiveWeekDays || effectiveWeekDays.length === 0) {
-    return stepOnceByUnit(d, safeInterval, unit);
+    return stepOnceByUnit(d, safeInterval, unit, anchor);
   }
 
   // En Días o Días Hábiles con días seleccionados:
@@ -81,21 +145,28 @@ export function addRecurrenceInterval(d: Date, interval: number, unit: Recurrenc
   // ej. cada 2 días hábiles en [Lun, Mié, Jue, Vie] desde Vie -> Lun (1), Mié (2).
   if (unit === 'days' || unit === 'workdays') {
     const allowed = new Set(effectiveWeekDays);
+    const holidaysCfg = getActiveHolidaysConfig();
+    const skipHolidays = unit === 'workdays' && holidaysCfg.enabled;
     const result = new Date(d);
     let counted = 0;
-    for (let step = 0; step < 400 && counted < safeInterval; step++) {
+    for (let step = 0; step < 800 && counted < safeInterval; step++) {
       result.setDate(result.getDate() + 1);
-      if (allowed.has(result.getDay())) {
+      if (allowed.has(result.getDay()) && (!skipHolidays || isBusinessDay(result, holidaysCfg))) {
         counted++;
       }
     }
-    return result;
+    return anchor
+      ? setLocalWallClockTime(result, anchor.hour, anchor.minute, anchor.second, anchor.ms)
+      : result;
   }
 
   // Caso semanal con días específicos (ej. cada 1 semana en Lun/Mié/Vie, o cada 2 semanas en Lun/Jue)
   if (unit === 'weeks') {
     if (safeInterval === 1) {
-      return snapToAllowedWeekDay(d, effectiveWeekDays, false);
+      const snapped = snapToAllowedWeekDay(d, effectiveWeekDays, false);
+      return anchor
+        ? setLocalWallClockTime(snapped, anchor.hour, anchor.minute, anchor.second, anchor.ms)
+        : snapped;
     }
     // Orden lunes-primero (Lun=0 .. Dom=6)
     const toMonOrder = (day: number) => (day + 6) % 7;
@@ -110,29 +181,49 @@ export function addRecurrenceInterval(d: Date, interval: number, unit: Recurrenc
       const daysToAdd = safeInterval * 7 - currentMonOrder + sortedMonOrders[0];
       result.setDate(result.getDate() + daysToAdd);
     }
-    return result;
+    return anchor
+      ? setLocalWallClockTime(result, anchor.hour, anchor.minute, anchor.second, anchor.ms)
+      : result;
   }
 
   // Para Horas, Meses o Años con filtro de días específicos:
   // avanza la unidad solicitada y ajusta al siguiente día permitido si cae fuera.
-  const stepped = stepOnceByUnit(d, safeInterval, unit);
+  const stepped = stepOnceByUnit(d, safeInterval, unit, anchor);
   if (effectiveWeekDays.includes(stepped.getDay())) {
     return stepped;
   }
-  return snapToAllowedWeekDay(stepped, effectiveWeekDays, true);
+  const snapped = snapToAllowedWeekDay(stepped, effectiveWeekDays, true);
+  return anchor && unit !== 'hours'
+    ? setLocalWallClockTime(snapped, anchor.hour, anchor.minute, anchor.second, anchor.ms)
+    : snapped;
 }
 
 export function calculateNextOccurrence(
   currentStart: string,
   currentEnd: string,
-  recurrence: RecurrenceRule
+  recurrence: RecurrenceRule,
+  anchor?: RecurrenceAnchor
 ): { nextStart: string; nextEnd: string } {
-  const start = new Date(currentStart);
-  const end = new Date(currentEnd);
-  const durationMs = Math.max(1000 * 60 * 30, end.getTime() - start.getTime());
+  const start = safeParseDate(currentStart) || new Date();
+  const end = safeParseDate(currentEnd) || new Date(start.getTime() + 60 * 60 * 1000);
+  const effAnchor = anchor || buildRecurrenceAnchor(start);
 
-  const nextStart = addRecurrenceInterval(start, recurrence.interval, recurrence.unit, recurrence.weekDays);
-  const nextEnd = new Date(nextStart.getTime() + durationMs);
+  const rawNextStart = addRecurrenceInterval(
+    start,
+    recurrence.interval,
+    recurrence.unit,
+    recurrence.weekDays,
+    effAnchor
+  );
+  const holidaysCfg = getActiveHolidaysConfig();
+  const shouldShift =
+    holidaysCfg.enabled &&
+    holidaysCfg.autoShiftEnabled &&
+    (recurrence.unit === 'workdays'
+      ? !isBusinessDay(rawNextStart, holidaysCfg)
+      : isHolidayDate(rawNextStart, holidaysCfg));
+  const nextStart = shouldShift ? getNextBusinessDay(rawNextStart, holidaysCfg, true) : rawNextStart;
+  const nextEnd = computeDstSafeEndDate(start, end, nextStart);
 
   return {
     nextStart: nextStart.toISOString(),
@@ -160,28 +251,37 @@ export function calculateAllOccurrences(
     return [{ startDate: startDateIso, endDate: endDateIso, index: 1 }];
   }
 
-  const start = new Date(startDateIso);
-  const end = new Date(endDateIso);
-  const durationMs = Math.max(1000 * 60 * 30, end.getTime() - start.getTime());
+  const start = safeParseDate(startDateIso);
+  const end = safeParseDate(endDateIso);
+  if (!start || !end) {
+    return [{ startDate: startDateIso, endDate: endDateIso, index: 1 }];
+  }
   const interval = Math.max(1, recurrence.interval || 1);
   const unit = recurrence.unit || 'days';
   const effectiveWeekDays = getEffectiveWeekDays(unit, recurrence.weekDays);
   const hasWeekDays = Boolean(effectiveWeekDays && effectiveWeekDays.length > 0);
+  const excludedSet = new Set(
+    Array.isArray(recurrence.excludedDates) ? recurrence.excludedDates : []
+  );
+
+  // Ancla lógica independiente de saltos por feriados, fin de mes (31 -> 28 -> 31) y DST
+  const baseAnchor = buildRecurrenceAnchor(start);
 
   // Determinar condición de fin
-  const endCondition = recurrence.endCondition || (recurrence.repeatCount ? 'count' : recurrence.repeatUntilDate ? 'until_date' : 'until_date');
+  const endCondition =
+    recurrence.endCondition ||
+    (recurrence.repeatCount ? 'count' : recurrence.repeatUntilDate ? 'until_date' : 'until_date');
 
   let untilTimeMs: number | null = null;
   if (endCondition === 'until_date') {
     if (recurrence.repeatUntilDate) {
-      untilTimeMs = new Date(recurrence.repeatUntilDate).getTime();
+      const parsedUntil = safeParseDate(recurrence.repeatUntilDate);
+      untilTimeMs = parsedUntil ? parsedUntil.getTime() : null;
     } else {
-      // Si la fecha de fin de la tarea es mayor que el primer intervalo, usar esa fecha como límite
-      const firstCycleNextMs = addRecurrenceInterval(start, interval, unit, effectiveWeekDays).getTime();
+      const firstCycleNextMs = addRecurrenceInterval(start, interval, unit, effectiveWeekDays, baseAnchor).getTime();
       if (end.getTime() > firstCycleNextMs) {
         untilTimeMs = end.getTime();
       } else {
-        // Por defecto hasta 3 meses en el futuro
         const defaultUntil = new Date(start);
         defaultUntil.setMonth(defaultUntil.getMonth() + 3);
         untilTimeMs = defaultUntil.getTime();
@@ -189,29 +289,35 @@ export function calculateAllOccurrences(
     }
   }
 
-  // Si hay filtro de días específicos y la fecha de inicio no coincide con ninguno,
-  // alinear la primera ocurrencia al primer día permitido dentro del límite (si cabe)
-  let firstStart = new Date(start);
-  if (hasWeekDays && !effectiveWeekDays!.includes(firstStart.getDay())) {
-    const snapped = snapToAllowedWeekDay(firstStart, effectiveWeekDays!, true);
+  const holidaysCfg = getActiveHolidaysConfig();
+  const shouldShiftHoliday = holidaysCfg.enabled && holidaysCfg.autoShiftEnabled;
+
+  // Cursor lógico (no contaminado por desplazamientos de feriados)
+  let ruleCursor = new Date(start);
+  if (hasWeekDays && !effectiveWeekDays!.includes(ruleCursor.getDay())) {
+    const snapped = snapToAllowedWeekDay(ruleCursor, effectiveWeekDays!, true);
     if (untilTimeMs === null || snapped.getTime() <= untilTimeMs) {
-      firstStart = snapped;
+      ruleCursor =
+        unit === 'hours'
+          ? snapped
+          : setLocalWallClockTime(snapped, baseAnchor.hour, baseAnchor.minute, baseAnchor.second, baseAnchor.ms);
     }
   }
-  const firstEnd = new Date(firstStart.getTime() + durationMs);
 
-  const occurrences: OccurrenceDateRange[] = [
-    {
-      startDate: firstStart.toISOString(),
-      endDate: firstEnd.toISOString(),
-      index: 1,
-    },
-  ];
+  const ruleAnchor: RecurrenceAnchor =
+    unit === 'months' || unit === 'years' ? baseAnchor : buildRecurrenceAnchor(ruleCursor);
 
-  let currentStart = new Date(firstStart);
-  let currentIndex = 1;
+  const mapToEmittedDate = (logicalDate: Date): Date => {
+    const shifted =
+      shouldShiftHoliday &&
+      (unit === 'workdays' ? !isBusinessDay(logicalDate, holidaysCfg) : isHolidayDate(logicalDate, holidaysCfg))
+        ? getNextBusinessDay(logicalDate, holidaysCfg, true)
+        : logicalDate;
+    return unit === 'hours'
+      ? shifted
+      : setLocalWallClockTime(shifted, ruleAnchor.hour, ruleAnchor.minute, ruleAnchor.second, ruleAnchor.ms);
+  };
 
-  // Determinar número máximo de ocurrencias según la condición activa
   let maxCount = maxCap;
   if (endCondition === 'count') {
     maxCount = Math.min(Math.max(1, recurrence.repeatCount || 1), maxCap);
@@ -219,24 +325,51 @@ export function calculateAllOccurrences(
     maxCount = Math.min(12, maxCap);
   }
 
-  while (currentIndex < maxCount) {
-    const nextStart = addRecurrenceInterval(currentStart, interval, unit, recurrence.weekDays);
-    const nextEnd = new Date(nextStart.getTime() + durationMs);
+  const occurrences: OccurrenceDateRange[] = [];
+  const emittedKeys = new Set<string>();
 
-    if (untilTimeMs !== null && nextStart.getTime() > untilTimeMs) {
+  const tryPushOccurrence = (logicalDate: Date): boolean => {
+    const emittedStart = mapToEmittedDate(logicalDate);
+    if (untilTimeMs !== null && emittedStart.getTime() > untilTimeMs) {
+      return false;
+    }
+    const dayKey = toLocalDateKey(emittedStart);
+    if (excludedSet.has(dayKey) || excludedSet.has(toLocalDateKey(logicalDate))) {
+      return true;
+    }
+    const dedupKey = unit === 'hours' ? emittedStart.toISOString() : dayKey;
+    if (emittedKeys.has(dedupKey)) {
+      return true;
+    }
+    emittedKeys.add(dedupKey);
+    const emittedEnd = computeDstSafeEndDate(start, end, emittedStart);
+    occurrences.push({
+      startDate: emittedStart.toISOString(),
+      endDate: emittedEnd.toISOString(),
+      index: occurrences.length + 1,
+    });
+    return true;
+  };
+
+  tryPushOccurrence(ruleCursor);
+
+  // Salvaguarda para evitar bucles si hay muchas fechas excluidas
+  const maxIterations = Math.max(maxCount * 4, 240);
+  for (let step = 0; step < maxIterations && occurrences.length < maxCount; step++) {
+    const nextLogical = addRecurrenceInterval(ruleCursor, interval, unit, recurrence.weekDays, ruleAnchor);
+    if (untilTimeMs !== null && nextLogical.getTime() > untilTimeMs) {
       break;
     }
-
-    currentIndex++;
-    occurrences.push({
-      startDate: nextStart.toISOString(),
-      endDate: nextEnd.toISOString(),
-      index: currentIndex,
-    });
-
-    currentStart = nextStart;
+    ruleCursor = nextLogical;
+    const withinLimit = tryPushOccurrence(nextLogical);
+    if (!withinLimit && unit !== 'workdays') {
+      break;
+    }
   }
 
+  if (occurrences.length === 0) {
+    return [{ startDate: startDateIso, endDate: endDateIso, index: 1 }];
+  }
   return occurrences;
 }
 
@@ -634,7 +767,7 @@ export function consolidateSeriesToSingleTask(
 }
 
 function getLocalDayKey(isoOrDate: string | Date): string {
-  const d = typeof isoOrDate === 'string' ? new Date(isoOrDate) : isoOrDate;
+  const d = safeParseDate(isoOrDate) || new Date();
   const yyyy = d.getFullYear();
   const mm = String(d.getMonth() + 1).padStart(2, '0');
   const dd = String(d.getDate()).padStart(2, '0');
@@ -871,6 +1004,169 @@ export function replanSeriesFromTask(
   };
 }
 
+/**
+ * Divide una serie periódica en RFC 5545 "Esta y las siguientes":
+ * conserva intactos los ciclos anteriores al ciclo editado (ajustando su total)
+ * y genera una nueva serie independiente a partir de la tarea editada.
+ */
+export function splitSeriesAtTask(
+  allTasks: TaskItem[],
+  editedTask: TaskItem,
+  originalTask: TaskItem
+): {
+  keptEarlierTasks: TaskItem[];
+  detachedCompletedTasks: TaskItem[];
+  newSeriesId: string;
+  newSeriesTasks: TaskItem[];
+  removedTaskIds: string[];
+} {
+  const oldSeriesId = originalTask.recurrenceSeriesId;
+  const oldSeriesTasks = oldSeriesId
+    ? allTasks.filter((t) => t.recurrenceSeriesId === oldSeriesId)
+    : [originalTask];
+
+  const sortedOld = [...oldSeriesTasks].sort((a, b) => {
+    const idxDiff = (a.recurrenceIndex || 0) - (b.recurrenceIndex || 0);
+    if (idxDiff !== 0) return idxDiff;
+    return new Date(a.startDate).getTime() - new Date(b.startDate).getTime();
+  });
+
+  const pivotIdx = originalTask.recurrenceIndex;
+  const pivotStartMs = new Date(originalTask.startDate).getTime();
+
+  const isBeforePivot = (t: TaskItem): boolean => {
+    if (t.id === originalTask.id) return false;
+    if (typeof pivotIdx === 'number' && typeof t.recurrenceIndex === 'number') {
+      return t.recurrenceIndex < pivotIdx;
+    }
+    return new Date(t.startDate).getTime() < pivotStartMs;
+  };
+
+  const nowIso = new Date().toISOString();
+  const earlierRaw = sortedOld.filter(isBeforePivot);
+  const tailRaw = sortedOld.filter((t) => !isBeforePivot(t) && t.id !== editedTask.id);
+
+  // Conservar intactas las tareas anteriores en la serie original
+  const clearEarlierSeriesMeta = earlierRaw.length <= 1;
+  const keptEarlierTasks: TaskItem[] = earlierRaw.map((t, idx) => {
+    const next: TaskItem = {
+      ...t,
+      recurrence: t.recurrence
+        ? {
+            ...t.recurrence,
+            endCondition: 'count',
+            repeatCount: earlierRaw.length,
+          }
+        : undefined,
+      updatedAt: nowIso,
+    };
+    if (clearEarlierSeriesMeta) {
+      delete next.recurrenceSeriesId;
+      delete next.recurrenceIndex;
+      delete next.recurrenceTotal;
+    } else {
+      next.recurrenceIndex = idx + 1;
+      next.recurrenceTotal = earlierRaw.length;
+    }
+    return next;
+  });
+
+  // Conservar completadas de la cola en el historial desvinculadas
+  const detachedCompletedTasks: TaskItem[] = tailRaw
+    .filter((t) => t.status === 'done')
+    .map((t) => {
+      const detached: TaskItem = {
+        ...t,
+        recurrence: t.recurrence ? { ...t.recurrence, enabled: false } : undefined,
+        updatedAt: nowIso,
+      };
+      delete detached.recurrenceSeriesId;
+      delete detached.recurrenceIndex;
+      delete detached.recurrenceTotal;
+      return detached;
+    });
+
+  const newSeriesId = `series-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+  const tailPending = tailRaw.filter((t) => t.status !== 'done');
+  const tailPendingByDayKey = new Map<string, TaskItem>();
+  tailPending.forEach((p) => {
+    const key = getLocalDayKey(p.startDate);
+    if (!tailPendingByDayKey.has(key)) tailPendingByDayKey.set(key, p);
+  });
+
+  let newSeriesTasks: TaskItem[];
+  if (editedTask.recurrence?.enabled && editedTask.recurrence.generateInstances !== false) {
+    const baseRule: RecurrenceRule = {
+      ...editedTask.recurrence,
+      repeatCount:
+        editedTask.recurrence.endCondition === 'count' && !editedTask.recurrence.repeatCount
+          ? Math.max(1, tailPending.length + 1)
+          : editedTask.recurrence.repeatCount,
+    };
+    const anchorTask: TaskItem = {
+      ...editedTask,
+      recurrence: baseRule,
+      recurrenceSeriesId: newSeriesId,
+      recurrenceIndex: 1,
+      recurrenceTotal: undefined,
+      updatedAt: nowIso,
+    };
+    const rawGenerated = generateRecurringTaskSeries(anchorTask, { seriesId: newSeriesId });
+    const usedIds = new Set<string>();
+    newSeriesTasks = rawGenerated.map((item, idx) => {
+      const cycleNum = idx + 1;
+      let finalId = idx === 0 ? editedTask.id : item.id;
+      let finalStatus = idx === 0 ? editedTask.status : item.status;
+      let finalCreatedAt = idx === 0 ? editedTask.createdAt : item.createdAt;
+      if (idx > 0 && baseRule.unit !== 'hours') {
+        const dayMatch = tailPendingByDayKey.get(getLocalDayKey(item.startDate));
+        if (dayMatch && !usedIds.has(dayMatch.id) && dayMatch.id !== editedTask.id) {
+          finalId = dayMatch.id;
+          finalStatus = dayMatch.status;
+          finalCreatedAt = dayMatch.createdAt;
+        }
+      }
+      if (usedIds.has(finalId)) {
+        finalId = `task-${newSeriesId}-${cycleNum}-${idx}`;
+      }
+      usedIds.add(finalId);
+      return {
+        ...item,
+        id: finalId,
+        status: finalStatus,
+        createdAt: finalCreatedAt,
+        recurrenceSeriesId: newSeriesId,
+        recurrenceIndex: cycleNum,
+        recurrenceTotal: rawGenerated.length,
+        updatedAt: nowIso,
+      };
+    });
+  } else {
+    const single: TaskItem = {
+      ...editedTask,
+      recurrence: editedTask.recurrence ? { ...editedTask.recurrence, enabled: false } : undefined,
+      updatedAt: nowIso,
+    };
+    delete single.recurrenceSeriesId;
+    delete single.recurrenceIndex;
+    delete single.recurrenceTotal;
+    newSeriesTasks = [single];
+  }
+
+  const reusedIds = new Set(newSeriesTasks.map((t) => t.id));
+  const removedTaskIds = tailPending
+    .filter((t) => !reusedIds.has(t.id))
+    .map((t) => t.id);
+
+  return {
+    keptEarlierTasks,
+    detachedCompletedTasks,
+    newSeriesId,
+    newSeriesTasks,
+    removedTaskIds,
+  };
+}
+
 export function formatRecurrenceLabel(rule?: RecurrenceRule): string {
   if (!rule || !rule.enabled) return 'Sin repetición';
   const { interval, unit, weekDays, endCondition, repeatUntilDate, repeatCount } = rule;
@@ -925,11 +1221,13 @@ export function formatRecurrenceLabel(rule?: RecurrenceRule): string {
 }
 
 export function isTaskOccurringOnDate(task: TaskItem, date: Date): boolean {
-  const startOfDay = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-  const endOfDay = startOfDay + 24 * 60 * 60 * 1000 - 1;
+  const { startMs: startOfDay, endMs: endOfDay } = getLocalDayBoundsMs(date);
 
-  const taskStart = new Date(task.startDate).getTime();
-  const taskEnd = new Date(task.endDate).getTime();
+  const startParsed = safeParseDate(task.startDate);
+  const endParsed = safeParseDate(task.endDate);
+  if (!startParsed || !endParsed) return false;
+  const taskStart = startParsed.getTime();
+  const taskEnd = endParsed.getTime();
 
   // Coincidencia directa con fecha de esta tarea
   if (
@@ -950,33 +1248,134 @@ export function isTaskOccurringOnDate(task: TaskItem, date: Date): boolean {
   const rule = task.recurrence;
   if (!rule || !rule.enabled) return false;
 
-  const initialStart = new Date(task.startDate);
+  const initialStart = startParsed;
   const initialStartDay = new Date(initialStart.getFullYear(), initialStart.getMonth(), initialStart.getDate()).getTime();
 
   if (startOfDay < initialStartDay) return false;
 
   if (rule.endCondition === 'until_date' && rule.repeatUntilDate) {
-    const untilTime = new Date(rule.repeatUntilDate).getTime();
-    if (startOfDay > untilTime) return false;
+    const untilDate = safeParseDate(rule.repeatUntilDate);
+    if (untilDate && startOfDay > untilDate.getTime()) return false;
+  }
+
+  if (Array.isArray(rule.excludedDates) && rule.excludedDates.includes(toLocalDateKey(date))) {
+    return false;
   }
 
   const interval = Math.max(1, rule.interval || 1);
   const unit = rule.unit;
+  const effectiveWeekDays = getEffectiveWeekDays(unit, rule.weekDays);
 
-  if (rule.weekDays && rule.weekDays.length > 0 && !rule.weekDays.includes(date.getDay())) {
+  if (effectiveWeekDays && effectiveWeekDays.length > 0 && unit !== 'hours' && !effectiveWeekDays.includes(date.getDay())) {
     return false;
   }
 
-  if (unit === 'days') {
-    const diffDays = Math.round((startOfDay - initialStartDay) / (24 * 60 * 60 * 1000));
-    if (diffDays >= 0 && diffDays % interval === 0) {
+  if (unit === 'hours') {
+    const startMs = initialStart.getTime();
+    const untilMs =
+      rule.endCondition === 'until_date' && rule.repeatUntilDate
+        ? safeParseDate(rule.repeatUntilDate)?.getTime() ?? Infinity
+        : Infinity;
+    const approxK = Math.max(0, Math.floor((startOfDay - startMs) / (interval * 3600_000)) - 2);
+    const maxK =
+      rule.endCondition === 'count' && rule.repeatCount
+        ? rule.repeatCount - 1
+        : approxK + 48;
+    for (let k = approxK; k <= maxK; k++) {
+      const occStart = new Date(initialStart.getTime());
+      occStart.setHours(occStart.getHours() + k * interval);
+      const occMs = occStart.getTime();
+      if (occMs > endOfDay || occMs > untilMs) break;
+      if (occMs >= startOfDay && occMs <= endOfDay) {
+        if (!effectiveWeekDays || effectiveWeekDays.includes(occStart.getDay())) {
+          return true;
+        }
+      }
+    }
+    return false;
+  } else if (unit === 'days' || unit === 'workdays') {
+    if (unit === 'workdays' && (date.getDay() === 0 || date.getDay() === 6)) {
+      return false;
+    }
+    if (unit === 'days' && (!effectiveWeekDays || effectiveWeekDays.length === 0)) {
+      const diffDays = diffCalendarDaysLocal(initialStart, date);
+      if (diffDays >= 0 && diffDays % interval === 0) {
+        if (rule.endCondition === 'count' && rule.repeatCount) {
+          if (diffDays / interval >= rule.repeatCount) return false;
+        }
+        return true;
+      }
+      return false;
+    }
+
+    // Count eligible days (Mon..Fri or custom effectiveWeekDays) in O(1) using full weeks + remainder
+    const allowedSet = new Set(
+      effectiveWeekDays && effectiveWeekDays.length > 0 ? effectiveWeekDays : [1, 2, 3, 4, 5]
+    );
+    const totalCalDays = diffCalendarDaysLocal(initialStart, date);
+    if (totalCalDays < 0) return false;
+    if (totalCalDays === 0) return allowedSet.has(date.getDay());
+
+    const fullWeeks = Math.floor(totalCalDays / 7);
+    const remDays = totalCalDays % 7;
+    let eligibleSteps = fullWeeks * allowedSet.size;
+    const cursor = new Date(initialStart.getFullYear(), initialStart.getMonth(), initialStart.getDate());
+    cursor.setDate(cursor.getDate() + fullWeeks * 7);
+    for (let i = 0; i < remDays; i++) {
+      cursor.setDate(cursor.getDate() + 1);
+      if (allowedSet.has(cursor.getDay())) {
+        eligibleSteps++;
+      }
+    }
+    // Check if total steps land on an eligible interval and `date` itself is eligible
+    if (!allowedSet.has(date.getDay())) return false;
+    if (eligibleSteps % interval === 0) {
       if (rule.endCondition === 'count' && rule.repeatCount) {
-        if (diffDays / interval >= rule.repeatCount) return false;
+        if (eligibleSteps / interval >= rule.repeatCount) return false;
       }
       return true;
     }
   } else if (unit === 'weeks') {
-    const diffDays = Math.round((startOfDay - initialStartDay) / (24 * 60 * 60 * 1000));
+    if (effectiveWeekDays && effectiveWeekDays.length > 0) {
+      const toMonOrder = (day: number) => (day + 6) % 7;
+      const startMon = new Date(
+        initialStart.getFullYear(),
+        initialStart.getMonth(),
+        initialStart.getDate() - toMonOrder(initialStart.getDay())
+      );
+      const targetMon = new Date(
+        date.getFullYear(),
+        date.getMonth(),
+        date.getDate() - toMonOrder(date.getDay())
+      );
+      const diffWeeks = Math.round(diffCalendarDaysLocal(startMon, targetMon) / 7);
+      if (diffWeeks >= 0 && diffWeeks % interval === 0 && effectiveWeekDays.includes(date.getDay())) {
+        if (diffWeeks === 0 && toMonOrder(date.getDay()) < toMonOrder(initialStart.getDay())) {
+          return false;
+        }
+        if (rule.endCondition === 'count' && rule.repeatCount) {
+          const sortedDays = Array.from(new Set(effectiveWeekDays)).sort(
+            (a, b) => toMonOrder(a) - toMonOrder(b)
+          );
+          const startOrder = toMonOrder(initialStart.getDay());
+          const targetOrder = toMonOrder(date.getDay());
+          let occIndex: number;
+          if (diffWeeks === 0) {
+            occIndex = sortedDays.filter((d) => toMonOrder(d) >= startOrder && toMonOrder(d) <= targetOrder).length;
+          } else {
+            const week0Count = sortedDays.filter((d) => toMonOrder(d) >= startOrder).length;
+            const fullActiveWeeksBetween = Math.max(0, Math.floor(diffWeeks / interval) - 1);
+            const targetWeekCount = sortedDays.filter((d) => toMonOrder(d) <= targetOrder).length;
+            occIndex = week0Count + fullActiveWeeksBetween * sortedDays.length + targetWeekCount;
+          }
+          if (occIndex > rule.repeatCount) return false;
+        }
+        return true;
+      }
+      return false;
+    }
+
+    const diffDays = diffCalendarDaysLocal(initialStart, date);
     if (diffDays >= 0 && diffDays % (interval * 7) === 0) {
       if (rule.endCondition === 'count' && rule.repeatCount) {
         if (diffDays / (interval * 7) >= rule.repeatCount) return false;
@@ -999,7 +1398,9 @@ export function isTaskOccurringOnDate(task: TaskItem, date: Date): boolean {
       }
     }
   } else if (unit === 'years') {
-    if (date.getDate() === initialStart.getDate() && date.getMonth() === initialStart.getMonth()) {
+    const targetLastDay = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+    const expectedDay = Math.min(initialStart.getDate(), targetLastDay);
+    if (date.getDate() === expectedDay && date.getMonth() === initialStart.getMonth()) {
       const yearDiff = date.getFullYear() - initialStart.getFullYear();
       if (yearDiff >= 0 && yearDiff % interval === 0) {
         if (rule.endCondition === 'count' && rule.repeatCount) {

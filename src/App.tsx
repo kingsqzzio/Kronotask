@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { Suspense, useState, useEffect, useRef, useMemo } from 'react';
 import {
   TaskItem,
   TaskStatus,
@@ -21,12 +21,15 @@ import {
   NotificationScheduleConfig,
   TaskNotificationConfig,
   CalendarSyncSettings,
+  NationalHolidaysConfig,
   SharedBoardConfig,
   SharedBoardPermission,
   SharedBoardSubscription,
   SharedTaskRecord,
 } from './types';
 import {
+  STORAGE_TASKS_KEY,
+  STORAGE_BOARDS_KEY,
   loadTasks,
   saveTasks,
   loadTags,
@@ -47,6 +50,8 @@ import {
   saveBackgroundTone,
   loadPlanningPeriod,
   savePlanningPeriod,
+  loadNationalHolidays,
+  saveNationalHolidays,
   loadNotificationSchedule,
   saveNotificationSchedule,
   loadCalendarSyncSettings,
@@ -56,6 +61,13 @@ import {
   loadSharedSubscriptions,
   saveSharedSubscriptions,
 } from './services/storage';
+import {
+  buildHolidayTaskSyncPlan,
+  isHolidayTask,
+  sanitizeHolidaysConfig,
+  setActiveHolidaysConfig,
+  shiftTaskDatesOutOfHoliday,
+} from './utils/holidays';
 import {
   applyCalendarImportWithMode,
   ExternalCalendarEvent,
@@ -87,7 +99,6 @@ import {
   logout,
   getStoredUserProfile,
   saveStoredUserProfile,
-  loginWithEmail,
   getCanonicalUserKey,
   subscribeToFirestoreQuotaErrors,
   clearFirestoreQuotaPause,
@@ -145,6 +156,7 @@ import {
   stopRecurringSeriesAfter,
   consolidateSeriesToSingleTask,
   replanSeriesFromTask,
+  splitSeriesAtTask,
   isCalendarFollowUpSeries,
   RecurrenceCompletionAction,
 } from './utils/recurrence';
@@ -153,30 +165,60 @@ import { detectCollisions } from './utils/collisionUtils';
 import { getNextSundayEnd } from './utils/prioritySort';
 import { Header } from './components/Header';
 import { KanbanBoard } from './components/KanbanBoard';
-import { GanttView } from './components/GanttView';
-import { CalendarView } from './components/CalendarView';
-import { HistoryView } from './components/HistoryView';
 import { TaskListView } from './components/TaskListView';
-import { GlobalDashboardView } from './components/GlobalDashboardView';
-import { EisenhowerMatrixView } from './components/EisenhowerMatrixView';
-import { QuadrantSettingsModal } from './components/QuadrantSettingsModal';
 import { BoardSelectModal } from './components/BoardSelectModal';
 import { TaskModal } from './components/TaskModal';
-import { ReportsModal } from './components/ReportsModal';
-import { SettingsModal } from './components/SettingsModal';
-import { ShareBoardModal } from './components/ShareBoardModal';
-import { NotificationsModal } from './components/NotificationsModal';
 import { SemaforoFilterModal } from './components/SemaforoFilterModal';
-import { AppUpdateModal } from './components/AppUpdateModal';
+import { OptionPickerModal, PickerOption } from './components/OptionPickerModal';
 import { ConfirmationModal } from './components/ConfirmationModal';
-import { WaitingDaysModal } from './components/WaitingDaysModal';
-import { CompletionDateModal } from './components/CompletionDateModal';
-import {
+import type {
   IcsImportConfirmationChoice,
-  IcsImportConfirmModal,
   PendingIcsImport,
 } from './components/IcsImportConfirmModal';
 import { checkAppUpdates, checkAndCleanupOldApkOnStartup } from './services/updateService';
+
+const GanttView = React.lazy(() =>
+  import('./components/GanttView').then((m) => ({ default: m.GanttView }))
+);
+const CalendarView = React.lazy(() =>
+  import('./components/CalendarView').then((m) => ({ default: m.CalendarView }))
+);
+const HistoryView = React.lazy(() =>
+  import('./components/HistoryView').then((m) => ({ default: m.HistoryView }))
+);
+const GlobalDashboardView = React.lazy(() =>
+  import('./components/GlobalDashboardView').then((m) => ({ default: m.GlobalDashboardView }))
+);
+const EisenhowerMatrixView = React.lazy(() =>
+  import('./components/EisenhowerMatrixView').then((m) => ({ default: m.EisenhowerMatrixView }))
+);
+const QuadrantSettingsModal = React.lazy(() =>
+  import('./components/QuadrantSettingsModal').then((m) => ({ default: m.QuadrantSettingsModal }))
+);
+const ReportsModal = React.lazy(() =>
+  import('./components/ReportsModal').then((m) => ({ default: m.ReportsModal }))
+);
+const SettingsModal = React.lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const ShareBoardModal = React.lazy(() =>
+  import('./components/ShareBoardModal').then((m) => ({ default: m.ShareBoardModal }))
+);
+const NotificationsModal = React.lazy(() =>
+  import('./components/NotificationsModal').then((m) => ({ default: m.NotificationsModal }))
+);
+const AppUpdateModal = React.lazy(() =>
+  import('./components/AppUpdateModal').then((m) => ({ default: m.AppUpdateModal }))
+);
+const WaitingDaysModal = React.lazy(() =>
+  import('./components/WaitingDaysModal').then((m) => ({ default: m.WaitingDaysModal }))
+);
+const CompletionDateModal = React.lazy(() =>
+  import('./components/CompletionDateModal').then((m) => ({ default: m.CompletionDateModal }))
+);
+const IcsImportConfirmModal = React.lazy(() =>
+  import('./components/IcsImportConfirmModal').then((m) => ({ default: m.IcsImportConfirmModal }))
+);
 import { ImportBoardAction } from './types';
 import {
   FolderKanban,
@@ -203,6 +245,7 @@ import {
   Repeat,
   CheckCircle2,
   User,
+  Users,
 } from 'lucide-react';
 
 export default function App() {
@@ -229,6 +272,17 @@ export default function App() {
   const [bgTone, setBgTone] = useState<BackgroundTone>(() => loadBackgroundTone());
   const [acceptedCollisions, setAcceptedCollisions] = useState<string[]>(() => loadAcceptedCollisions());
   const [planningPeriod, setPlanningPeriod] = useState<PlanningPeriodConfig>(() => loadPlanningPeriod());
+  const [nationalHolidays, setNationalHolidays] = useState<NationalHolidaysConfig>(() => {
+    const loaded = sanitizeHolidaysConfig(loadNationalHolidays());
+    setActiveHolidaysConfig(loaded);
+    return loaded;
+  });
+  const nationalHolidaysRef = useRef<NationalHolidaysConfig>(nationalHolidays);
+  const lastLocalHolidaysEditMsRef = useRef<number>(0);
+  useEffect(() => {
+    nationalHolidaysRef.current = nationalHolidays;
+    setActiveHolidaysConfig(nationalHolidays);
+  }, [nationalHolidays]);
 
   const handleBgToneChange = (tone: BackgroundTone) => {
     setBgTone(tone);
@@ -244,6 +298,91 @@ export default function App() {
     if (currentUserRef.current && realtimeSyncEnabledRef.current) {
       syncSettingsToCloud(currentUserRef.current, { planningPeriod: config });
     }
+  };
+
+  const syncHolidayTasksFromConfig = (cfg: NationalHolidaysConfig) => {
+    const availBoards = boardsRef.current || [];
+    const defaultBoardId =
+      availBoards.find((b) => b.id === currentBoardId)?.id ||
+      availBoards[0]?.id ||
+      'board-personal';
+    const availTypes = typesRef.current || [];
+    const defaultTypeId =
+      availTypes.find((t) => /event|evento|feriado|personal|otro/i.test(`${t.id} ${t.name}`))?.id ||
+      availTypes[0]?.id ||
+      'task';
+    const availPriorities = prioritiesRef.current || [];
+    const lowestPriority =
+      availPriorities.find((p) => /baja|low|info|normal/i.test(`${p.id} ${p.name}`)) ||
+      availPriorities[availPriorities.length - 1];
+    const defaultPriorityId = lowestPriority?.id || 'low';
+
+    const plan = buildHolidayTaskSyncPlan(cfg, tasksRef.current, {
+      defaultBoardId,
+      defaultTypeId,
+      defaultPriorityId,
+      validBoardIds: availBoards.map((b) => b.id),
+    });
+
+    if (plan.upsertedTasks.length > 0 || plan.deletedTaskIds.length > 0) {
+      updateTasks(plan.nextTasks);
+      if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+        syncTaskMutationsBatch(currentUserRef.current, plan.upsertedTasks, plan.deletedTaskIds);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (boards.length === 0) return;
+    if (!nationalHolidays.holidays.length && !tasksRef.current.some(isHolidayTask)) return;
+    syncHolidayTasksFromConfig(nationalHolidays);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nationalHolidays, boards.length]);
+
+  const handleNationalHolidaysChange = (config: NationalHolidaysConfig) => {
+    const sanitized = sanitizeHolidaysConfig(config);
+    lastLocalHolidaysEditMsRef.current = Date.now();
+    nationalHolidaysRef.current = sanitized;
+    setActiveHolidaysConfig(sanitized);
+    setNationalHolidays(sanitized);
+    saveNationalHolidays(sanitized);
+    syncHolidayTasksFromConfig(sanitized);
+    if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+      syncSettingsToCloud(currentUserRef.current, { nationalHolidays: sanitized });
+    }
+  };
+
+  const handleRescheduleHolidayTasks = (): number => {
+    const cfg = nationalHolidaysRef.current;
+    if (!cfg.enabled || cfg.holidays.length === 0) return 0;
+
+    const currentTasks = tasksRef.current;
+    const modifiedTasks: TaskItem[] = [];
+    const nextTasks = currentTasks.map((t) => {
+      if (t.status === 'done' || isHolidayTask(t)) return t;
+      const shiftRes = shiftTaskDatesOutOfHoliday(t.startDate, t.endDate, cfg, {
+        isAllDay: t.isAllDay,
+        timezone: t.timezone,
+        respectToggle: false,
+      });
+      if (!shiftRes.shifted) return t;
+      const updatedTask: TaskItem = {
+        ...t,
+        startDate: shiftRes.startDate,
+        endDate: shiftRes.endDate,
+      };
+      clearTaskNotificationCache(updatedTask.id);
+      modifiedTasks.push(updatedTask);
+      return updatedTask;
+    });
+
+    if (modifiedTasks.length > 0) {
+      updateTasks(nextTasks);
+      if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+        syncTaskMutationsBatch(currentUserRef.current, modifiedTasks, []);
+      }
+    }
+    return modifiedTasks.length;
   };
 
   // User Auth (Kings Hub delegated when opened from Kings Hub; Google Sign-In otherwise)
@@ -297,6 +436,7 @@ export default function App() {
   const [isQuadrantSettingsModalOpen, setIsQuadrantSettingsModalOpen] = useState(false);
   const [isNotificationsModalOpen, setIsNotificationsModalOpen] = useState(false);
   const [isSemaforoModalOpen, setIsSemaforoModalOpen] = useState(false);
+  const [isAssigneeModalOpen, setIsAssigneeModalOpen] = useState(false);
   const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
   const [waitingModalTask, setWaitingModalTask] = useState<TaskItem | null>(null);
   const [completionModalTask, setCompletionModalTask] = useState<TaskItem | null>(null);
@@ -345,6 +485,8 @@ export default function App() {
   tasksRef.current = tasks;
   const typesRef = useRef(types);
   typesRef.current = types;
+  const prioritiesRef = useRef(priorities);
+  prioritiesRef.current = priorities;
   const quadrantConfigRef = useRef(quadrantConfig);
   quadrantConfigRef.current = quadrantConfig;
   const notificationScheduleRef = useRef(notificationSchedule);
@@ -751,7 +893,12 @@ export default function App() {
     upsertSharedBoardConfigUnified(currentUserRef.current, effectiveCloudProviderRef.current, config);
   const updateSharedBoardMetadata = (
     config: SharedBoardConfig,
-    patch: Partial<Pick<SharedBoardConfig, 'permission' | 'feedToken' | 'active' | 'sourceBoardName'>>
+    patch: Partial<
+      Pick<
+        SharedBoardConfig,
+        'permission' | 'allowedEditorEmails' | 'feedToken' | 'active' | 'sourceBoardName'
+      >
+    >
   ) =>
     updateSharedBoardMetadataUnified(
       currentUserRef.current,
@@ -961,7 +1108,7 @@ export default function App() {
                 );
                 if (changedTasks.length > 0 || activeMode === 'supabase') {
                   tasksRef.current = clean;
-                  saveTasks(clean);
+                  saveTasks(clean, { skipDeduplicate: true });
                   setTasks(clean);
                 }
                 cloudHydrationSettledRef.current = true;
@@ -984,7 +1131,7 @@ export default function App() {
                 });
                 const clean = deduplicateTasks(next);
                 tasksRef.current = clean;
-                saveTasks(clean);
+                saveTasks(clean, { skipDeduplicate: true });
                 return clean;
               });
             },
@@ -1050,6 +1197,16 @@ export default function App() {
               setPlanningPeriod(cloudSettings.planningPeriod);
               savePlanningPeriod(cloudSettings.planningPeriod);
             }
+            if (
+              cloudSettings.nationalHolidays &&
+              Date.now() - lastLocalHolidaysEditMsRef.current > 2500
+            ) {
+              const sanitizedHolidays = sanitizeHolidaysConfig(cloudSettings.nationalHolidays);
+              nationalHolidaysRef.current = sanitizedHolidays;
+              setActiveHolidaysConfig(sanitizedHolidays);
+              setNationalHolidays(sanitizedHolidays);
+              saveNationalHolidays(sanitizedHolidays);
+            }
             if (cloudSettings.notificationSchedule) {
               notificationScheduleRef.current = cloudSettings.notificationSchedule;
               setNotificationSchedule(cloudSettings.notificationSchedule);
@@ -1104,6 +1261,7 @@ export default function App() {
           bgTone,
           acceptedCollisions,
           planningPeriod,
+          nationalHolidays: nationalHolidaysRef.current,
           notificationSchedule: notificationScheduleRef.current,
           calendarSyncSettings: calendarSyncSettingsRef.current,
           sharedBoards: sharedBoardsRef.current,
@@ -1142,7 +1300,7 @@ export default function App() {
           const nextSig = JSON.stringify(clean);
           if (prevSig !== nextSig) {
             tasksRef.current = clean;
-            saveTasks(clean);
+            saveTasks(clean, { skipDeduplicate: true });
             setTasks(clean);
           }
         })
@@ -1236,6 +1394,7 @@ export default function App() {
           bgTone,
           acceptedCollisions,
           planningPeriod,
+          nationalHolidays: nationalHolidaysRef.current,
           notificationSchedule: notificationScheduleRef.current,
           calendarSyncSettings: calendarSyncSettingsRef.current,
           sharedBoards: sharedBoardsRef.current,
@@ -1279,6 +1438,7 @@ export default function App() {
         acceptedCollisions,
         bgTone,
         planningPeriod,
+        nationalHolidays: nationalHolidaysRef.current,
         notificationSchedule: notificationScheduleRef.current,
         calendarSyncSettings: calendarSyncSettingsRef.current,
         sharedBoards: sharedBoardsRef.current,
@@ -1328,6 +1488,7 @@ export default function App() {
         acceptedCollisions,
         bgTone,
         planningPeriod,
+        nationalHolidays: nationalHolidaysRef.current,
         notificationSchedule: notificationScheduleRef.current,
         calendarSyncSettings: calendarSyncSettingsRef.current,
         sharedBoards: sharedBoardsRef.current,
@@ -1453,6 +1614,14 @@ export default function App() {
           savePlanningPeriod(data.planningPeriod);
         }
 
+        if (data.nationalHolidays) {
+          const sanitizedHolidays = sanitizeHolidaysConfig(data.nationalHolidays);
+          nationalHolidaysRef.current = sanitizedHolidays;
+          setActiveHolidaysConfig(sanitizedHolidays);
+          setNationalHolidays(sanitizedHolidays);
+          saveNationalHolidays(sanitizedHolidays);
+        }
+
         const restoredNotificationSchedule =
           data.notificationSchedule || notificationScheduleRef.current;
         if (data.notificationSchedule) {
@@ -1522,6 +1691,9 @@ export default function App() {
                 : acceptedCollisions,
               bgTone: data.bgTone || bgTone,
               planningPeriod: data.planningPeriod || planningPeriod,
+              nationalHolidays: data.nationalHolidays
+                ? sanitizeHolidaysConfig(data.nationalHolidays)
+                : nationalHolidaysRef.current,
               notificationSchedule: restoredNotificationSchedule,
               calendarSyncSettings: data.calendarSyncSettings || calendarSyncSettingsRef.current,
               sharedBoards: Array.isArray(data.sharedBoards) ? data.sharedBoards : sharedBoardsRef.current,
@@ -1609,7 +1781,7 @@ export default function App() {
       checkTaskRemindersAndSchedules(
         tasksRef.current,
         (notif) => {
-          setInAppNotifications((prev) => [...prev, notif]);
+          setInAppNotifications((prev) => [...prev, notif].slice(-60));
         },
         (autoTaskId) => {
           setTasks((prev) => {
@@ -1801,6 +1973,7 @@ export default function App() {
     sourceBoardId: string;
     sourceBoardName: string;
     permission: SharedBoardPermission;
+    allowedEditorEmails?: string[];
   }): Promise<SharedBoardConfig> => {
     const ownerKey = getOwnerIdentityKey();
     const ownerName =
@@ -1813,6 +1986,13 @@ export default function App() {
         : s.scope === 'board' && s.sourceBoardId === params.sourceBoardId
     );
     const nowIso = new Date().toISOString();
+    const allowedEditorEmails = Array.from(
+      new Set(
+        (params.allowedEditorEmails ?? existing?.allowedEditorEmails ?? [])
+          .map((email) => String(email || '').trim().toLowerCase())
+          .filter((email) => email.length <= 200 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+      )
+    ).slice(0, 50);
     const config: SharedBoardConfig = existing
       ? {
           ...existing,
@@ -1820,6 +2000,7 @@ export default function App() {
           ownerName,
           sourceBoardName: params.sourceBoardName,
           permission: params.permission,
+          allowedEditorEmails,
           active: true,
           updatedAt: nowIso,
         }
@@ -1831,6 +2012,7 @@ export default function App() {
           sourceBoardId: params.sourceBoardId,
           sourceBoardName: params.sourceBoardName,
           permission: params.permission,
+          allowedEditorEmails,
           feedToken: generateFeedToken(),
           active: true,
           createdAt: nowIso,
@@ -1856,11 +2038,24 @@ export default function App() {
 
   const handleUpdateSharePermission = async (
     shareId: string,
-    permission: SharedBoardPermission
+    permission: SharedBoardPermission,
+    allowedEditorEmails?: string[]
   ): Promise<void> => {
     const existing = sharedBoardsRef.current.find((s) => s.shareId === shareId);
     if (!existing) return;
-    const updated = await updateSharedBoardMetadata(existing, { permission });
+    const patch: Partial<Pick<SharedBoardConfig, 'permission' | 'allowedEditorEmails'>> = {
+      permission,
+    };
+    if (allowedEditorEmails !== undefined) {
+      patch.allowedEditorEmails = Array.from(
+        new Set(
+          allowedEditorEmails
+            .map((email) => String(email || '').trim().toLowerCase())
+            .filter((email) => email.length <= 200 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+        )
+      ).slice(0, 50);
+    }
+    const updated = await updateSharedBoardMetadata(existing, patch);
     updateSharedBoardsState(
       sharedBoardsRef.current.map((s) => (s.shareId === shareId ? updated : s))
     );
@@ -2875,11 +3070,48 @@ export default function App() {
     if (removedTaskIds.length > 0) {
       tasksRef.current = cleanTasks;
       setTasks(cleanTasks);
-      saveTasks(cleanTasks);
+      saveTasks(cleanTasks, { skipDeduplicate: true });
       if (currentUserRef.current && realtimeSyncEnabledRef.current) {
         syncTaskMutationsBatch(currentUserRef.current, [], removedTaskIds);
       }
     }
+  }, []);
+
+  // Cross-tab synchronization via localStorage storage events so edits in another tab don't overwrite silently
+  useEffect(() => {
+    const handleStorageSync = (event: StorageEvent) => {
+      if (!event.newValue) return;
+      if (event.key === STORAGE_TASKS_KEY) {
+        try {
+          const parsed = JSON.parse(event.newValue);
+          if (!Array.isArray(parsed)) return;
+          const clean = deduplicateTaskList(parsed).cleanTasks;
+          if (JSON.stringify(tasksRef.current) === JSON.stringify(clean)) return;
+          tasksRef.current = clean;
+          setTasks(clean);
+          scheduleTaskOSNotifications(
+            clean,
+            quadrantConfigRef.current,
+            notificationScheduleRef.current,
+            typesRef.current
+          );
+        } catch (err) {
+          console.warn('[Cross-tab sync] Failed to parse synced tasks:', err);
+        }
+      } else if (event.key === STORAGE_BOARDS_KEY) {
+        try {
+          const parsed = JSON.parse(event.newValue);
+          if (!Array.isArray(parsed) || parsed.length === 0) return;
+          if (JSON.stringify(boardsRef.current) === JSON.stringify(parsed)) return;
+          boardsRef.current = parsed;
+          setBoards(parsed);
+        } catch (err) {
+          console.warn('[Cross-tab sync] Failed to parse synced boards:', err);
+        }
+      }
+    };
+    window.addEventListener('storage', handleStorageSync);
+    return () => window.removeEventListener('storage', handleStorageSync);
   }, []);
 
   // Re-sync Android scheduled notifications whenever tasks, quadrant thresholds, schedule config, or task types change
@@ -2930,7 +3162,7 @@ export default function App() {
     const cleanTasks = deduplicateTasks(newTasks);
     tasksRef.current = cleanTasks;
     setTasks(cleanTasks);
-    saveTasks(cleanTasks);
+    saveTasks(cleanTasks, { skipDeduplicate: true });
     scheduleTaskOSNotifications(
       cleanTasks,
       quadrantConfigRef.current,
@@ -2959,12 +3191,6 @@ export default function App() {
     } finally {
       setIsLoggingIn(false);
     }
-  };
-
-  const handleConnectEmail = (email: string) => {
-    if (isKingsHubDelegated || !email.trim()) return;
-    const profile = loginWithEmail(email);
-    setCurrentUser(profile);
   };
 
   const handleLogout = async () => {
@@ -3227,6 +3453,9 @@ export default function App() {
       ]);
     }
 
+    if (newStatus === 'done' || task.status === 'done') {
+      clearTaskNotificationCache(taskId);
+    }
     updateTasks(updatedTasks);
 
     // Fine-grained Realtime Cloud Sync: sync only the modified task & any recurring cycle
@@ -3348,12 +3577,41 @@ export default function App() {
 
   const handleSaveTask = (
     taskToSave: TaskItem,
-    options?: { editScope?: 'single' | 'series'; applyNotificationToPendingSeries?: boolean }
+    options?: { editScope?: 'single' | 'following' | 'series'; applyNotificationToPendingSeries?: boolean }
   ) => {
     const editScope = options?.editScope || 'series';
     const applyNotifToSeries = options?.applyNotificationToPendingSeries !== false;
     const originalTask = tasks.find((t) => t.id === taskToSave.id);
     const exists = Boolean(originalTask);
+    const datesAreNewOrChanged =
+      !originalTask ||
+      originalTask.startDate !== taskToSave.startDate ||
+      Boolean(originalTask.isAllDay) !== Boolean(taskToSave.isAllDay);
+    if (
+      datesAreNewOrChanged &&
+      taskToSave.status !== 'done' &&
+      !isHolidayTask(taskToSave) &&
+      nationalHolidaysRef.current.enabled &&
+      nationalHolidaysRef.current.autoShiftEnabled
+    ) {
+      const shiftRes = shiftTaskDatesOutOfHoliday(
+        taskToSave.startDate,
+        taskToSave.endDate,
+        nationalHolidaysRef.current,
+        {
+          isAllDay: taskToSave.isAllDay,
+          timezone: taskToSave.timezone,
+          respectToggle: true,
+        }
+      );
+      if (shiftRes.shifted && shiftRes.holiday) {
+        taskToSave = {
+          ...taskToSave,
+          startDate: shiftRes.startDate,
+          endDate: shiftRes.endDate,
+        };
+      }
+    }
     const notifChanged = Boolean(
       originalTask && !areTaskNotifConfigsEqual(originalTask.notificationConfig, taskToSave.notificationConfig)
     );
@@ -3367,9 +3625,19 @@ export default function App() {
       const { consolidatedTask, removedTaskIds } = consolidateSeriesToSingleTask(tasks, taskToSave);
       const datesChangedManually =
         taskToSave.startDate !== originalTask.startDate || taskToSave.endDate !== originalTask.endDate;
-      const finalConsolidated: TaskItem = datesChangedManually
-        ? { ...consolidatedTask, startDate: taskToSave.startDate, endDate: taskToSave.endDate }
-        : consolidatedTask;
+      const preservedStatus = taskToSave.status;
+      const preservedCompletedAt =
+        preservedStatus === 'done'
+          ? taskToSave.completedAt || consolidatedTask.completedAt || new Date().toISOString()
+          : null;
+      const finalConsolidated: TaskItem = {
+        ...consolidatedTask,
+        status: preservedStatus,
+        completedAt: preservedCompletedAt,
+        ...(datesChangedManually
+          ? { startDate: taskToSave.startDate, endDate: taskToSave.endDate }
+          : {}),
+      };
 
       clearTaskNotificationCache(finalConsolidated.id);
       const removedSet = new Set(removedTaskIds);
@@ -3380,6 +3648,41 @@ export default function App() {
 
       if (currentUser && realtimeSyncEnabled) {
         syncTaskMutationsBatch(currentUser, [finalConsolidated], removedTaskIds);
+      }
+      return;
+    }
+
+    // RFC 5545 "Esta y las siguientes": mantiene intactos los ciclos previos y crea nueva serie desde esta tarea
+    if (originalTask?.recurrenceSeriesId && editScope === 'following') {
+      const oldSeriesId = originalTask.recurrenceSeriesId;
+      const {
+        keptEarlierTasks,
+        detachedCompletedTasks,
+        newSeriesTasks,
+        removedTaskIds,
+      } = splitSeriesAtTask(tasks, taskToSave, originalTask);
+
+      removedTaskIds.forEach((id) => clearTaskNotificationCache(id));
+      newSeriesTasks.forEach((gen) => clearTaskNotificationCache(gen.id));
+      clearTaskNotificationCache(taskToSave.id);
+
+      const otherTasks = tasks.filter(
+        (t) => t.recurrenceSeriesId !== oldSeriesId && t.id !== taskToSave.id
+      );
+      const updated = [
+        ...keptEarlierTasks,
+        ...detachedCompletedTasks,
+        ...newSeriesTasks,
+        ...otherTasks,
+      ];
+      updateTasks(updated);
+
+      if (currentUser && realtimeSyncEnabled) {
+        syncTaskMutationsBatch(
+          currentUser,
+          [...keptEarlierTasks, ...detachedCompletedTasks, ...newSeriesTasks],
+          removedTaskIds
+        );
       }
       return;
     }
@@ -3479,7 +3782,13 @@ export default function App() {
           );
           const pendingGenerated = generatedSeries
             .filter(
-              (gen) => !completedFromSeries.some((c) => c.recurrenceIndex === gen.recurrenceIndex)
+              (gen) =>
+                !completedFromSeries.some(
+                  (c) =>
+                    c.id === gen.id ||
+                    (typeof c.recurrenceIndex === 'number' && c.recurrenceIndex === gen.recurrenceIndex) ||
+                    (c.recurrenceIndex === undefined && gen.recurrenceIndex === 1 && c.startDate === gen.startDate)
+                )
             )
             .map((gen) => {
               const isEditedTarget = gen.recurrenceIndex === taskToSave.recurrenceIndex;
@@ -3628,6 +3937,7 @@ export default function App() {
         cancelText: 'Solo esta ocurrencia',
         isDestructive: true,
         onConfirm: () => {
+          seriesTasks.forEach((st) => clearTaskNotificationCache(st.id));
           const updated = tasksRef.current.filter((t) => t.recurrenceSeriesId !== seriesId);
           updateTasks(updated);
           if (currentUser && realtimeSyncEnabled) {
@@ -3640,6 +3950,7 @@ export default function App() {
           setConfirmModal((prev) => ({ ...prev, isOpen: false }));
         },
         onCancel: () => {
+          clearTaskNotificationCache(taskId);
           const remainingInSeries = tasksRef.current
             .filter((t) => t.id !== taskId && t.recurrenceSeriesId === seriesId)
             .sort((a, b) => {
@@ -3697,6 +4008,7 @@ export default function App() {
       cancelText: 'Cancelar',
       isDestructive: true,
       onConfirm: () => {
+        clearTaskNotificationCache(taskId);
         const updated = tasksRef.current.filter((t) => t.id !== taskId);
         updateTasks(updated);
         if (currentUser && realtimeSyncEnabled) {
@@ -3937,6 +4249,13 @@ export default function App() {
         setPlanningPeriod(action.extraConfig.planningPeriod);
         savePlanningPeriod(action.extraConfig.planningPeriod);
       }
+      if (action.extraConfig?.nationalHolidays) {
+        const sanitizedHolidays = sanitizeHolidaysConfig(action.extraConfig.nationalHolidays);
+        nationalHolidaysRef.current = sanitizedHolidays;
+        setActiveHolidaysConfig(sanitizedHolidays);
+        setNationalHolidays(sanitizedHolidays);
+        saveNationalHolidays(sanitizedHolidays);
+      }
       if (action.extraConfig?.calendarSyncSettings) {
         calendarSyncSettingsRef.current = action.extraConfig.calendarSyncSettings;
         setCalendarSyncSettings(action.extraConfig.calendarSyncSettings);
@@ -3960,6 +4279,9 @@ export default function App() {
             bgTone: action.extraConfig?.bgTone || bgTone,
             acceptedCollisions: action.extraConfig?.acceptedCollisions || acceptedCollisions,
             planningPeriod: action.extraConfig?.planningPeriod || planningPeriod,
+            nationalHolidays: action.extraConfig?.nationalHolidays
+              ? sanitizeHolidaysConfig(action.extraConfig.nationalHolidays)
+              : nationalHolidaysRef.current,
             notificationSchedule:
               action.extraConfig?.notificationSchedule || notificationScheduleRef.current,
             calendarSyncSettings:
@@ -4396,20 +4718,25 @@ export default function App() {
 
   // Master Board or Individual Board State
   const isMasterBoard = currentBoardId === 'master';
-  const currentBoard: Board = isMasterBoard
-    ? {
-        id: 'master',
-        name: '⭐ Tablero Master',
-        description: 'Suma y consolida las tareas de todos tus tableros',
-        color: '#6366f1',
-        createdAt: '',
-      }
-    : boards.find((b) => b.id === currentBoardId) || boards[0] || {
-        id: 'board-work',
-        name: 'Trabajo',
-        color: '#2563eb',
-        createdAt: '',
-      };
+  const currentBoard: Board = useMemo(
+    () =>
+      isMasterBoard
+        ? {
+            id: 'master',
+            name: '⭐ Tablero Master',
+            description: 'Suma y consolida las tareas de todos tus tableros',
+            color: '#6366f1',
+            createdAt: '',
+          }
+        : boards.find((b) => b.id === currentBoardId) ||
+          boards[0] || {
+            id: 'board-work',
+            name: 'Trabajo',
+            color: '#2563eb',
+            createdAt: '',
+          },
+    [isMasterBoard, boards, currentBoardId]
+  );
 
   const isTaskInPlanningPeriod = (t: TaskItem, plan: PlanningPeriodConfig): boolean => {
     if (!plan || !plan.enabled || !plan.startDate || !plan.endDate) return true;
@@ -4433,28 +4760,46 @@ export default function App() {
     return false;
   };
 
-  const rawBoardTasks = isMasterBoard
-    ? tasks.filter((t) => {
-        const b = boards.find((board) => board.id === t.boardId);
+  const rawBoardTasks = useMemo(() => {
+    if (isMasterBoard) {
+      const boardMap = new Map<string, Board>();
+      boards.forEach((b) => boardMap.set(b.id, b));
+      return tasks.filter((t) => {
+        const b = boardMap.get(t.boardId);
         return !b || b.includeInMaster !== false;
-      })
-    : tasks.filter((t) => t.boardId === currentBoard.id || (!t.boardId && currentBoard.id === 'board-work'));
+      });
+    }
+    return tasks.filter((t) => t.boardId === currentBoard.id || (!t.boardId && currentBoard.id === 'board-work'));
+  }, [isMasterBoard, boards, tasks, currentBoard.id]);
 
-  const boardTasks = rawBoardTasks.filter((t) => isTaskInPlanningPeriod(t, planningPeriod));
+  const boardTasks = useMemo(
+    () => rawBoardTasks.filter((t) => isTaskInPlanningPeriod(t, planningPeriod)),
+    [rawBoardTasks, planningPeriod]
+  );
 
   // Separate active vs completed (sorted strictly by closest deadline / fecha fin más cercana)
-  const activeTasks = boardTasks
-    .filter((t) => t.status !== 'done')
-    .sort((a, b) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime());
-  const completedTasks = boardTasks.filter((t) => t.status === 'done');
+  const { activeTasks, completedTasks } = useMemo(() => {
+    const active: TaskItem[] = [];
+    const completed: TaskItem[] = [];
+    for (const t of boardTasks) {
+      if (t.status === 'done') completed.push(t);
+      else active.push(t);
+    }
+    active.sort((a, b) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime());
+    return { activeTasks: active, completedTasks: completed };
+  }, [boardTasks]);
 
-  const availableAssignees = Array.from(
-    new Set(
-      boardTasks
-        .flatMap((t) => [t.assignee?.trim() || '', t.dependsOnPerson?.trim() || ''])
-        .filter((name) => Boolean(name))
-    )
-  ).sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }));
+  const availableAssignees = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          boardTasks
+            .flatMap((t) => [t.assignee?.trim() || '', t.dependsOnPerson?.trim() || ''])
+            .filter((name) => Boolean(name))
+        )
+      ).sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' })),
+    [boardTasks]
+  );
 
   const effectiveFilterAssignee =
     filterAssignee === 'all' ||
@@ -4463,35 +4808,110 @@ export default function App() {
       ? filterAssignee
       : 'all';
 
-  // Filtered Active Tasks by Semáforo, Persona & Search
-  const filteredActiveTasks = activeTasks.filter((t) => {
-    if (filterColor !== 'all') {
-      const calc = calculateTimeLevel(t.startDate, t.endDate, Date.now(), false);
-      if (calc.level !== filterColor) return false;
-    }
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      const matchTitle = t.title.toLowerCase().includes(q);
-      const matchDesc = t.description?.toLowerCase().includes(q);
-      const matchAssignee = t.assignee?.toLowerCase().includes(q);
-      const matchDep = t.dependsOnPerson?.toLowerCase().includes(q);
-      const matchTags = t.tags.some((tag) => tag.toLowerCase().includes(q));
-      if (!matchTitle && !matchDesc && !matchAssignee && !matchDep && !matchTags) return false;
-    }
-    if (filterPriority !== 'all' && t.priority !== filterPriority) return false;
-    if (filterType !== 'all' && t.type !== filterType) return false;
-    if (filterTag !== 'all' && !t.tags.includes(filterTag)) return false;
-    if (effectiveFilterAssignee !== 'all') {
-      const normalized = (t.assignee || '').trim();
-      const dep = (t.dependsOnPerson || '').trim();
-      if (effectiveFilterAssignee === '__unassigned__') {
-        if (normalized || dep) return false;
-      } else if (normalized !== effectiveFilterAssignee && dep !== effectiveFilterAssignee) {
-        return false;
+  const assigneePickerOptions: PickerOption[] = useMemo(() => {
+    const getPersonInitials = (fullName: string) => {
+      const parts = fullName.trim().split(/\s+/).filter(Boolean);
+      if (parts.length === 0) return '?';
+      if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+      return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+    };
+
+    const unassignedActiveCount = activeTasks.filter(
+      (t) => !(t.assignee || '').trim() && !(t.dependsOnPerson || '').trim()
+    ).length;
+
+    const opts: PickerOption[] = [
+      {
+        id: 'all',
+        label: 'Todas las personas',
+        description: 'Muestra tareas de cualquier responsable',
+        icon: Users,
+        badge: String(activeTasks.length),
+      },
+      {
+        id: '__unassigned__',
+        label: 'Sin asignar',
+        description: 'Tareas sin responsable ni dependencia',
+        icon: User,
+        badge: String(unassignedActiveCount),
+      },
+    ];
+
+    for (const person of availableAssignees) {
+      let assignedCount = 0;
+      let depCount = 0;
+      let totalPersonActive = 0;
+      for (const t of activeTasks) {
+        const a = (t.assignee || '').trim();
+        const d = (t.dependsOnPerson || '').trim();
+        if (a === person) assignedCount++;
+        if (d === person) depCount++;
+        if (a === person || d === person) totalPersonActive++;
       }
+
+      let desc = 'Solo en historial completado';
+      if (assignedCount > 0 && depCount > 0) {
+        desc = `${assignedCount} asignadas · ${depCount} en dependencia`;
+      } else if (assignedCount > 0) {
+        desc = `${assignedCount} ${assignedCount === 1 ? 'tarea asignada' : 'tareas asignadas'}`;
+      } else if (depCount > 0) {
+        desc = `${depCount} ${depCount === 1 ? 'tarea en dependencia' : 'tareas en dependencia'}`;
+      }
+
+      opts.push({
+        id: person,
+        label: person,
+        avatarText: getPersonInitials(person),
+        description: desc,
+        badge: String(totalPersonActive),
+      });
     }
-    return true;
-  });
+
+    return opts;
+  }, [activeTasks, availableAssignees]);
+
+  // Filtered Active Tasks by Semáforo, Persona & Search
+  const colorCheckMinute = filterColor === 'all' ? 0 : Math.floor(Date.now() / 60000);
+  const filteredActiveTasks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const checkNow = colorCheckMinute ? colorCheckMinute * 60000 : Date.now();
+    return activeTasks.filter((t) => {
+      if (filterColor !== 'all') {
+        const calc = calculateTimeLevel(t.startDate, t.endDate, checkNow, false);
+        if (calc.level !== filterColor) return false;
+      }
+      if (q) {
+        const matchTitle = t.title.toLowerCase().includes(q);
+        const matchDesc = t.description?.toLowerCase().includes(q);
+        const matchAssignee = t.assignee?.toLowerCase().includes(q);
+        const matchDep = t.dependsOnPerson?.toLowerCase().includes(q);
+        const matchTags = t.tags.some((tag) => tag.toLowerCase().includes(q));
+        if (!matchTitle && !matchDesc && !matchAssignee && !matchDep && !matchTags) return false;
+      }
+      if (filterPriority !== 'all' && t.priority !== filterPriority) return false;
+      if (filterType !== 'all' && t.type !== filterType) return false;
+      if (filterTag !== 'all' && !t.tags.includes(filterTag)) return false;
+      if (effectiveFilterAssignee !== 'all') {
+        const normalized = (t.assignee || '').trim();
+        const dep = (t.dependsOnPerson || '').trim();
+        if (effectiveFilterAssignee === '__unassigned__') {
+          if (normalized || dep) return false;
+        } else if (normalized !== effectiveFilterAssignee && dep !== effectiveFilterAssignee) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [
+    activeTasks,
+    filterColor,
+    colorCheckMinute,
+    searchQuery,
+    filterPriority,
+    filterType,
+    filterTag,
+    effectiveFilterAssignee,
+  ]);
 
   const appBgClass =
     bgTone === 'cream'
@@ -4507,7 +4927,6 @@ export default function App() {
         currentUser={currentUser}
         isKingsHubDelegated={isKingsHubDelegated}
         onGoogleSignIn={handleGoogleSignIn}
-        onConnectEmail={handleConnectEmail}
         onLogout={handleLogout}
         isLoggingIn={isLoggingIn}
         onOpenReports={() => setIsReportsOpen(true)}
@@ -4715,32 +5134,28 @@ export default function App() {
               )}
             </div>
 
-            {/* Person / Assignee Filter */}
-            <div
-              className={`relative flex items-center rounded-xl border transition-colors shrink-0 ${
+            {/* Person / Assignee Filter Modal Trigger */}
+            <button
+              type="button"
+              onClick={() => setIsAssigneeModalOpen(true)}
+              aria-label="Filtrar por persona asignada"
+              title="Filtrar por persona asignada"
+              className={`px-2.5 py-1.5 rounded-xl border transition-colors cursor-pointer shrink-0 flex items-center gap-1.5 text-[11px] font-bold ${
                 effectiveFilterAssignee !== 'all'
                   ? 'bg-blue-50 border-blue-300 text-blue-700'
                   : 'bg-white/90 border-slate-200 text-slate-600 hover:bg-slate-50'
               }`}
-              title="Filtrar por persona asignada"
             >
-              <User className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
-              <select
-                aria-label="Filtrar por persona asignada"
-                value={effectiveFilterAssignee}
-                onChange={(e) => setFilterAssignee(e.target.value)}
-                className="pl-7 pr-6 py-1.5 text-[11px] font-bold bg-transparent focus:outline-none cursor-pointer max-w-[155px] truncate appearance-none"
-              >
-                <option value="all">Todas las personas</option>
-                <option value="__unassigned__">Sin asignar</option>
-                {availableAssignees.map((person) => (
-                  <option key={person} value={person}>
-                    {person}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown className="w-3 h-3 text-slate-400 absolute right-2 pointer-events-none" />
-            </div>
+              <User className={`w-3.5 h-3.5 shrink-0 ${effectiveFilterAssignee !== 'all' ? 'text-blue-600' : 'text-slate-400'}`} />
+              <span className="max-w-[130px] sm:max-w-[160px] truncate">
+                {effectiveFilterAssignee === 'all'
+                  ? 'Todas las personas'
+                  : effectiveFilterAssignee === '__unassigned__'
+                  ? 'Sin asignar'
+                  : effectiveFilterAssignee}
+              </span>
+              <ChevronDown className="w-3 h-3 opacity-70 shrink-0" />
+            </button>
 
             {/* Multi-Select Mode Toggle (Matriz, Tabla, Historial) */}
             {(viewMode === 'eisenhower' || viewMode === 'table' || viewMode === 'history') && (
@@ -4833,11 +5248,19 @@ export default function App() {
           />
         )}
 
+        <Suspense
+          fallback={
+            <div className="flex items-center justify-center py-16 text-xs font-semibold text-slate-400">
+              Cargando vista...
+            </div>
+          }
+        >
         {viewMode === 'calendar' && (
           <CalendarView
             tasks={filteredActiveTasks}
             allBoards={boards}
             isMasterView={isMasterBoard}
+            nationalHolidays={nationalHolidays}
             onSelectTask={(task) => {
               setSelectedTask(task);
               setIsTaskModalOpen(true);
@@ -5018,6 +5441,7 @@ export default function App() {
             onToggleAcceptCollision={handleToggleAcceptCollision}
           />
         )}
+        </Suspense>
       </main>
 
       {/* Multi-Select Floating Action Bar */}
@@ -5227,135 +5651,148 @@ export default function App() {
         onConvertSeriesToSingle={handleConvertSeriesToSingleTask}
       />
 
-      {/* Reports Modal */}
-      <ReportsModal
-        isOpen={isReportsOpen}
-        tasks={boardTasks}
-        onClose={() => setIsReportsOpen(false)}
-        onSelectTask={(task) => {
-          setSelectedTask(task);
-          setIsTaskModalOpen(true);
-        }}
-      />
+      <Suspense fallback={null}>
+        {/* Reports Modal */}
+        {isReportsOpen && (
+          <ReportsModal
+            isOpen={isReportsOpen}
+            tasks={boardTasks}
+            onClose={() => setIsReportsOpen(false)}
+            onSelectTask={(task) => {
+              setSelectedTask(task);
+              setIsTaskModalOpen(true);
+            }}
+          />
+        )}
 
-      {/* Settings Modal (Planning, Backups, Accounts, Types, Priorities, Theme) */}
-      <SettingsModal
-        isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
-        boards={boards}
-        onAddBoard={handleAddBoard}
-        onUpdateBoard={handleUpdateBoard}
-        onDeleteBoard={handleDeleteBoard}
-        types={types}
-        onAddType={handleAddType}
-        onUpdateType={handleUpdateType}
-        onDeleteType={handleDeleteType}
-        notificationSchedule={notificationSchedule}
-        onUpdateNotificationSchedule={handleNotificationScheduleChange}
-        priorities={priorities}
-        onAddPriority={handleAddPriority}
-        onDeletePriority={handleDeletePriority}
-        tags={tags}
-        onAddTag={handleAddTag}
-        onDeleteTag={handleDeleteTag}
-        currentTheme={theme}
-        onThemeChange={(newTheme) => {
-          setTheme(newTheme);
-          saveTheme(newTheme);
-          if (currentUser && realtimeSyncEnabled) {
-            syncSettingsToCloud(currentUser, { theme: newTheme });
-          }
-        }}
-        currentUser={currentUser}
-        isKingsHubDelegated={isKingsHubDelegated}
-        allTasks={tasks}
-        onImportBoard={handleImportBoardAction}
-        onUploadCloudBackup={handleUploadCloudBackup}
-        onRestoreCloudBackup={handleRestoreCloudBackup}
-        cloudBackups={cloudBackups}
-        isLoadingBackups={isLoadingBackups}
-        onRefreshCloudBackups={() => loadBackupsList(true)}
-        onDeleteCloudBackup={handleDeleteCloudBackup}
-        cloudSyncStatus={cloudSyncStatus}
-        cloudProviderMode={effectiveCloudProvider}
-        supabaseConfigured={supabaseConfiguredState}
-        isDrpOwner={isOwnerAccount}
-        isMigratingToSupabase={isMigratingToSupabase}
-        isBackingUpDrp={isBackingUpDrp}
-        onSwitchCloudProvider={handleSwitchCloudMode}
-        onMigrateFirebaseToSupabase={handleMigrateToSupabase}
-        onBackupDrpToFirebase={handleBackupDrpToFirebase}
-        bgTone={bgTone}
-        onBgToneChange={handleBgToneChange}
-        planningPeriod={planningPeriod}
-        onPlanningPeriodChange={handlePlanningPeriodChange}
-        calendarSyncSettings={calendarSyncSettings}
-        onCalendarSyncSettingsChange={handleCalendarSyncSettingsChange}
-        onRunManualCalendarSync={(override) => handleRunCalendarSync('manual', override)}
-        isCalendarSyncing={isCalendarSyncing}
-        calendarSyncFeedback={calendarSyncFeedback}
-        onImportLocalIcsFile={handleImportLocalIcsFile}
-        onRequestIcsUrlImport={handleRequestIcsUrlImport}
-        onRequestIcsFileImport={handleRequestIcsFileImport}
-        sharedBoards={sharedBoards}
-        sharedSubscriptions={sharedSubscriptions}
-        onOpenShareBoardModal={(boardOrMaster) => {
-          setIsSettingsOpen(false);
-          setShareModalTarget(boardOrMaster);
-          setIsShareModalOpen(true);
-        }}
-        onJoinShareByInput={handleJoinShareByInput}
-        onToggleShareSubscription={handleToggleShareSubscription}
-        onRemoveShareSubscription={handleRemoveShareSubscription}
-        initialTab={settingsInitialTab}
-        initialMobileView={settingsInitialMobileView}
-      />
+        {/* Settings Modal (Planning, Backups, Accounts, Types, Priorities, Theme) */}
+        {isSettingsOpen && (
+          <SettingsModal
+            isOpen={isSettingsOpen}
+            onClose={() => setIsSettingsOpen(false)}
+            boards={boards}
+            onAddBoard={handleAddBoard}
+            onUpdateBoard={handleUpdateBoard}
+            onDeleteBoard={handleDeleteBoard}
+            types={types}
+            onAddType={handleAddType}
+            onUpdateType={handleUpdateType}
+            onDeleteType={handleDeleteType}
+            notificationSchedule={notificationSchedule}
+            onUpdateNotificationSchedule={handleNotificationScheduleChange}
+            priorities={priorities}
+            onAddPriority={handleAddPriority}
+            onDeletePriority={handleDeletePriority}
+            tags={tags}
+            onAddTag={handleAddTag}
+            onDeleteTag={handleDeleteTag}
+            currentTheme={theme}
+            onThemeChange={(newTheme) => {
+              setTheme(newTheme);
+              saveTheme(newTheme);
+              if (currentUser && realtimeSyncEnabled) {
+                syncSettingsToCloud(currentUser, { theme: newTheme });
+              }
+            }}
+            currentUser={currentUser}
+            isKingsHubDelegated={isKingsHubDelegated}
+            allTasks={tasks}
+            onImportBoard={handleImportBoardAction}
+            onUploadCloudBackup={handleUploadCloudBackup}
+            onRestoreCloudBackup={handleRestoreCloudBackup}
+            cloudBackups={cloudBackups}
+            isLoadingBackups={isLoadingBackups}
+            onRefreshCloudBackups={() => loadBackupsList(true)}
+            onDeleteCloudBackup={handleDeleteCloudBackup}
+            cloudSyncStatus={cloudSyncStatus}
+            cloudProviderMode={effectiveCloudProvider}
+            supabaseConfigured={supabaseConfiguredState}
+            isDrpOwner={isOwnerAccount}
+            isMigratingToSupabase={isMigratingToSupabase}
+            isBackingUpDrp={isBackingUpDrp}
+            onSwitchCloudProvider={handleSwitchCloudMode}
+            onMigrateFirebaseToSupabase={handleMigrateToSupabase}
+            onBackupDrpToFirebase={handleBackupDrpToFirebase}
+            bgTone={bgTone}
+            onBgToneChange={handleBgToneChange}
+            planningPeriod={planningPeriod}
+            onPlanningPeriodChange={handlePlanningPeriodChange}
+            nationalHolidays={nationalHolidays}
+            onNationalHolidaysChange={handleNationalHolidaysChange}
+            onRescheduleHolidayTasks={handleRescheduleHolidayTasks}
+            calendarSyncSettings={calendarSyncSettings}
+            onCalendarSyncSettingsChange={handleCalendarSyncSettingsChange}
+            onRunManualCalendarSync={(override) => handleRunCalendarSync('manual', override)}
+            isCalendarSyncing={isCalendarSyncing}
+            calendarSyncFeedback={calendarSyncFeedback}
+            onImportLocalIcsFile={handleImportLocalIcsFile}
+            onRequestIcsUrlImport={handleRequestIcsUrlImport}
+            onRequestIcsFileImport={handleRequestIcsFileImport}
+            sharedBoards={sharedBoards}
+            sharedSubscriptions={sharedSubscriptions}
+            onOpenShareBoardModal={(boardOrMaster) => {
+              setIsSettingsOpen(false);
+              setShareModalTarget(boardOrMaster);
+              setIsShareModalOpen(true);
+            }}
+            onJoinShareByInput={handleJoinShareByInput}
+            onToggleShareSubscription={handleToggleShareSubscription}
+            onRemoveShareSubscription={handleRemoveShareSubscription}
+            initialTab={settingsInitialTab}
+            initialMobileView={settingsInitialMobileView}
+          />
+        )}
 
-      {/* Live Share & ICS Feed Modal */}
-      <ShareBoardModal
-        isOpen={isShareModalOpen}
-        initialScopeOrBoardId={shareModalTarget}
-        boards={boards}
-        allTasks={tasks}
-        sharedBoards={sharedBoards}
-        currentUser={currentUser}
-        onClose={() => setIsShareModalOpen(false)}
-        onCreateOrActivateShare={handleCreateOrActivateShare}
-        onUpdateSharePermission={handleUpdateSharePermission}
-        onRegenerateFeedToken={handleRegenerateFeedToken}
-        onRevokeShare={handleRevokeShare}
-        onJoinShareByInput={handleJoinShareByInput}
-        onOpenFullBackupExport={() => {
-          setSettingsInitialTab('transfer');
-          setSettingsInitialMobileView('detail');
-          setIsSettingsOpen(true);
-        }}
-      />
+        {/* Live Share & ICS Feed Modal */}
+        {isShareModalOpen && (
+          <ShareBoardModal
+            isOpen={isShareModalOpen}
+            initialScopeOrBoardId={shareModalTarget}
+            boards={boards}
+            allTasks={tasks}
+            sharedBoards={sharedBoards}
+            currentUser={currentUser}
+            onClose={() => setIsShareModalOpen(false)}
+            onCreateOrActivateShare={handleCreateOrActivateShare}
+            onUpdateSharePermission={handleUpdateSharePermission}
+            onRegenerateFeedToken={handleRegenerateFeedToken}
+            onRevokeShare={handleRevokeShare}
+            onJoinShareByInput={handleJoinShareByInput}
+            onOpenFullBackupExport={() => {
+              setSettingsInitialTab('transfer');
+              setSettingsInitialMobileView('detail');
+              setIsSettingsOpen(true);
+            }}
+          />
+        )}
 
-      {/* Notifications Modal Center */}
-      <NotificationsModal
-        isOpen={isNotificationsModalOpen}
-        onClose={() => setIsNotificationsModalOpen(false)}
-        notifications={inAppNotifications}
-        onDismiss={(id) => setInAppNotifications((prev) => prev.filter((n) => n.id !== id))}
-        onClearAll={() => setInAppNotifications([])}
-        onSelectTask={(taskId) => {
-          const t = tasks.find((item) => item.id === taskId);
-          if (t) {
-            setSelectedTask(t);
-            setIsTaskModalOpen(true);
-          }
-        }}
-        onExtendTaskTime={(taskId, minutesToAdd) => handleExtendTaskTime(taskId, minutesToAdd)}
-        scheduleConfig={notificationSchedule}
-        onUpdateScheduleConfig={handleNotificationScheduleChange}
-        tasks={tasks}
-        quadrantConfig={quadrantConfig}
-        onAddInAppNotification={(notif) => setInAppNotifications((prev) => [notif, ...prev])}
-        onUnwrapSummaryNotification={(notifId, quadrant, taskIds) =>
-          unwrapQuadrantSummaryInApp(notifId, quadrant, taskIds)
-        }
-      />
+        {/* Notifications Modal Center */}
+        {isNotificationsModalOpen && (
+          <NotificationsModal
+            isOpen={isNotificationsModalOpen}
+            onClose={() => setIsNotificationsModalOpen(false)}
+            notifications={inAppNotifications}
+            onDismiss={(id) => setInAppNotifications((prev) => prev.filter((n) => n.id !== id))}
+            onClearAll={() => setInAppNotifications([])}
+            onSelectTask={(taskId) => {
+              const t = tasks.find((item) => item.id === taskId);
+              if (t) {
+                setSelectedTask(t);
+                setIsTaskModalOpen(true);
+              }
+            }}
+            onExtendTaskTime={(taskId, minutesToAdd) => handleExtendTaskTime(taskId, minutesToAdd)}
+            scheduleConfig={notificationSchedule}
+            onUpdateScheduleConfig={handleNotificationScheduleChange}
+            tasks={tasks}
+            quadrantConfig={quadrantConfig}
+            onAddInAppNotification={(notif) => setInAppNotifications((prev) => [notif, ...prev].slice(0, 60))}
+            onUnwrapSummaryNotification={(notifId, quadrant, taskIds) =>
+              unwrapQuadrantSummaryInApp(notifId, quadrant, taskIds)
+            }
+          />
+        )}
+      </Suspense>
 
       {/* Semáforo Filter Modal */}
       <SemaforoFilterModal
@@ -5369,13 +5806,38 @@ export default function App() {
         tasks={boardTasks}
       />
 
-      {/* App Update & APK CI/CD Modal (Android APK only) */}
-      {isNativeAndroid && (
-        <AppUpdateModal
-          isOpen={isUpdateModalOpen}
-          onClose={() => setIsUpdateModalOpen(false)}
-        />
-      )}
+      {/* Person / Assignee Filter Modal */}
+      <OptionPickerModal
+        isOpen={isAssigneeModalOpen}
+        title="Filtrar por Persona"
+        subtitle="Selecciona un responsable o dependencia del tablero"
+        icon={User}
+        searchable={availableAssignees.length > 0}
+        searchPlaceholder="Buscar persona por nombre..."
+        emptyMessage="No hay personas que coincidan con la búsqueda"
+        options={assigneePickerOptions}
+        selectedValue={effectiveFilterAssignee}
+        onSelect={(val) => setFilterAssignee(String(val))}
+        onClear={
+          effectiveFilterAssignee !== 'all'
+            ? () => {
+                setFilterAssignee('all');
+                setIsAssigneeModalOpen(false);
+              }
+            : undefined
+        }
+        onClose={() => setIsAssigneeModalOpen(false)}
+      />
+
+      <Suspense fallback={null}>
+        {/* App Update & APK CI/CD Modal (Android APK only) */}
+        {isNativeAndroid && isUpdateModalOpen && (
+          <AppUpdateModal
+            isOpen={isUpdateModalOpen}
+            onClose={() => setIsUpdateModalOpen(false)}
+          />
+        )}
+      </Suspense>
 
       {/* Global Confirmation Modal */}
       <ConfirmationModal
@@ -5395,57 +5857,68 @@ export default function App() {
         }}
       />
 
-      {/* Quadrant Settings Modal (Ajuste de días Q1-Q9) */}
-      <QuadrantSettingsModal
-        isOpen={isQuadrantSettingsModalOpen}
-        config={quadrantConfig}
-        onClose={() => setIsQuadrantSettingsModalOpen(false)}
-        onSave={(newCfg) => {
-          quadrantConfigRef.current = newCfg;
-          setQuadrantConfig(newCfg);
-          saveQuadrantConfig(newCfg);
-          if (currentUser && realtimeSyncEnabled) {
-            syncSettingsToCloud(currentUser, { quadrantConfig: newCfg });
-          }
-        }}
-      />
+      <Suspense fallback={null}>
+        {/* Quadrant Settings Modal (Ajuste de días Q1-Q9) */}
+        {isQuadrantSettingsModalOpen && (
+          <QuadrantSettingsModal
+            isOpen={isQuadrantSettingsModalOpen}
+            config={quadrantConfig}
+            onClose={() => setIsQuadrantSettingsModalOpen(false)}
+            onSave={(newCfg) => {
+              quadrantConfigRef.current = newCfg;
+              setQuadrantConfig(newCfg);
+              saveQuadrantConfig(newCfg);
+              if (currentUser && realtimeSyncEnabled) {
+                syncSettingsToCloud(currentUser, { quadrantConfig: newCfg });
+              }
+            }}
+          />
+        )}
 
-      {/* Waiting Days Modal (agrega días a fecha de fin y registra fricción) */}
-      <WaitingDaysModal
-        isOpen={Boolean(waitingModalTask)}
-        task={waitingModalTask}
-        onClose={() => setWaitingModalTask(null)}
-        onConfirm={(days) => {
-          if (waitingModalTask) {
-            const taskId = waitingModalTask.id;
-            setWaitingModalTask(null);
-            handleTaskStatusChange(taskId, 'waiting', days);
-          }
-        }}
-      />
+        {/* Waiting Days Modal (agrega días a fecha de fin y registra fricción) */}
+        {Boolean(waitingModalTask) && (
+          <WaitingDaysModal
+            isOpen={Boolean(waitingModalTask)}
+            task={waitingModalTask}
+            onClose={() => setWaitingModalTask(null)}
+            onConfirm={(days) => {
+              if (waitingModalTask) {
+                const taskId = waitingModalTask.id;
+                setWaitingModalTask(null);
+                handleTaskStatusChange(taskId, 'waiting', days);
+              }
+            }}
+          />
+        )}
 
-      {/* Completion Date Modal (indica fecha y hora de cierre real) */}
-      <CompletionDateModal
-        isOpen={Boolean(completionModalTask)}
-        task={completionModalTask}
-        allTasks={tasks}
-        onClose={() => setCompletionModalTask(null)}
-        onConfirm={(completedAtIso, outcome, recurrenceAction) => {
-          if (completionModalTask) {
-            const taskId = completionModalTask.id;
-            setCompletionModalTask(null);
-            handleTaskStatusChange(taskId, 'done', undefined, completedAtIso, outcome, recurrenceAction);
-          }
-        }}
-      />
-      {/* Guided ICS Import Confirmation Modal (Board + Merge vs Overwrite) */}
-      <IcsImportConfirmModal
-        pending={pendingIcsImport}
-        boards={boards}
-        allTasks={tasks}
-        onCancel={() => setPendingIcsImport(null)}
-        onConfirm={handleConfirmIcsImport}
-      />
+        {/* Completion Date Modal (indica fecha y hora de cierre real) */}
+        {Boolean(completionModalTask) && (
+          <CompletionDateModal
+            isOpen={Boolean(completionModalTask)}
+            task={completionModalTask}
+            allTasks={tasks}
+            onClose={() => setCompletionModalTask(null)}
+            onConfirm={(completedAtIso, outcome, recurrenceAction) => {
+              if (completionModalTask) {
+                const taskId = completionModalTask.id;
+                setCompletionModalTask(null);
+                handleTaskStatusChange(taskId, 'done', undefined, completedAtIso, outcome, recurrenceAction);
+              }
+            }}
+          />
+        )}
+
+        {/* Guided ICS Import Confirmation Modal (Board + Merge vs Overwrite) */}
+        {Boolean(pendingIcsImport) && (
+          <IcsImportConfirmModal
+            pending={pendingIcsImport}
+            boards={boards}
+            allTasks={tasks}
+            onCancel={() => setPendingIcsImport(null)}
+            onConfirm={handleConfirmIcsImport}
+          />
+        )}
+      </Suspense>
 
       {/* Confirmation Modal when a periodic follow-up disappears or is marked ✅ in external calendar */}
       {pendingMissingPeriodicPrompts[0] && (

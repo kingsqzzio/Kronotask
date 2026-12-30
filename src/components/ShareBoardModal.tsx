@@ -6,7 +6,12 @@ import {
   TaskItem,
   UserProfile,
 } from '../types';
-import { buildShareLinks, extractShareIdFromInput, filterTasksForSharedConfig } from '../services/sharedBoards';
+import {
+  buildShareLinks,
+  extractShareIdFromInput,
+  filterTasksForSharedConfig,
+  normalizeAllowedEditorEmails,
+} from '../services/sharedBoards';
 import { exportTasksToIcs, triggerIcsDownload } from '../utils/icsParser';
 import {
   Check,
@@ -36,8 +41,13 @@ interface ShareBoardModalProps {
     sourceBoardId: string;
     sourceBoardName: string;
     permission: SharedBoardPermission;
+    allowedEditorEmails?: string[];
   }) => Promise<SharedBoardConfig>;
-  onUpdateSharePermission: (shareId: string, permission: SharedBoardPermission) => Promise<void>;
+  onUpdateSharePermission: (
+    shareId: string,
+    permission: SharedBoardPermission,
+    allowedEditorEmails?: string[]
+  ) => Promise<void>;
   onRegenerateFeedToken: (shareId: string) => Promise<void>;
   onRevokeShare: (shareId: string) => Promise<void>;
   onJoinShareByInput: (shareId: string) => Promise<void>;
@@ -61,6 +71,8 @@ export const ShareBoardModal: React.FC<ShareBoardModalProps> = ({
 }) => {
   const [selectedSource, setSelectedSource] = useState<string>(initialScopeOrBoardId || 'master');
   const [permission, setPermission] = useState<SharedBoardPermission>('view');
+  const [allowedEditorEmails, setAllowedEditorEmails] = useState<string[]>([]);
+  const [editorEmailInput, setEditorEmailInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; isError?: boolean } | null>(null);
   const [copiedField, setCopiedField] = useState<'krono' | 'ics' | null>(null);
@@ -91,8 +103,12 @@ export const ShareBoardModal: React.FC<ShareBoardModalProps> = ({
   useEffect(() => {
     if (activeShare) {
       setPermission(activeShare.permission);
+      setAllowedEditorEmails(normalizeAllowedEditorEmails(activeShare.allowedEditorEmails));
+    } else {
+      setAllowedEditorEmails([]);
     }
-  }, [activeShare?.shareId, activeShare?.permission]);
+    setEditorEmailInput('');
+  }, [activeShare?.shareId, activeShare?.permission, activeShare?.allowedEditorEmails]);
 
   const pendingShareTasks = useMemo(() => {
     const tempCfg: SharedBoardConfig = activeShare || {
@@ -135,6 +151,7 @@ export const ShareBoardModal: React.FC<ShareBoardModalProps> = ({
         sourceBoardName:
           currentScope === 'master' ? 'Tablero Master' : targetBoard?.name || 'Tablero',
         permission,
+        allowedEditorEmails,
       });
       setFeedback({
         text: 'Enlace en vivo y feed .ics activados. Cualquier cambio futuro en tus tareas pendientes se reflejará automáticamente.',
@@ -155,15 +172,55 @@ export const ShareBoardModal: React.FC<ShareBoardModalProps> = ({
     setBusy(true);
     setFeedback(null);
     try {
-      await onUpdateSharePermission(activeShare.shareId, nextPerm);
+      await onUpdateSharePermission(activeShare.shareId, nextPerm, allowedEditorEmails);
       setFeedback({
         text:
           nextPerm === 'edit'
-            ? 'Permiso actualizado a Edición compartida (completar sigue siendo personal).'
+            ? allowedEditorEmails.length > 0
+              ? 'Permiso actualizado a Edición compartida para los correos autorizados.'
+              : 'Edición compartida activada. Agrega los correos autorizados para permitir cambios.'
             : 'Permiso actualizado a Solo ver.',
       });
     } catch (err: any) {
       setFeedback({ text: err?.message || 'Error al actualizar permisos.', isError: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddEditorEmail = async () => {
+    const parsed = normalizeAllowedEditorEmails(editorEmailInput);
+    if (parsed.length === 0) {
+      setFeedback({ text: 'Ingresa un correo válido para autorizar edición.', isError: true });
+      return;
+    }
+    const nextList = normalizeAllowedEditorEmails([...allowedEditorEmails, ...parsed]);
+    setAllowedEditorEmails(nextList);
+    setEditorEmailInput('');
+    if (!activeShare) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await onUpdateSharePermission(activeShare.shareId, permission, nextList);
+      setFeedback({ text: 'Lista de editores autorizados actualizada.' });
+    } catch (err: any) {
+      setFeedback({ text: err?.message || 'Error al guardar editores autorizados.', isError: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveEditorEmail = async (emailToRemove: string) => {
+    const nextList = allowedEditorEmails.filter((email) => email !== emailToRemove);
+    setAllowedEditorEmails(nextList);
+    if (!activeShare) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await onUpdateSharePermission(activeShare.shareId, permission, nextList);
+      setFeedback({ text: `Se quitó permiso de edición a ${emailToRemove}.` });
+    } catch (err: any) {
+      setFeedback({ text: err?.message || 'Error al actualizar editores autorizados.', isError: true });
     } finally {
       setBusy(false);
     }
@@ -349,6 +406,62 @@ export const ShareBoardModal: React.FC<ShareBoardModalProps> = ({
                 </p>
               </button>
             </div>
+
+            {permission === 'edit' && (
+              <div className="p-3 rounded-xl bg-teal-50/50 border border-teal-200 space-y-2.5">
+                <label className="text-[11px] font-bold text-slate-900 block">
+                  Correos autorizados para editar (obligatorio para escribir en el tablero)
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="email"
+                    value={editorEmailInput}
+                    onChange={(e) => setEditorEmailInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddEditorEmail();
+                      }
+                    }}
+                    placeholder="colaborador@empresa.com"
+                    className="flex-1 min-h-[38px] px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-teal-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || !editorEmailInput.trim()}
+                    onClick={handleAddEditorEmail}
+                    className="min-h-[38px] px-3 py-1.5 bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold cursor-pointer shrink-0"
+                  >
+                    Agregar
+                  </button>
+                </div>
+                {allowedEditorEmails.length === 0 ? (
+                  <p className="text-[11px] text-teal-900/80">
+                    Por seguridad, nadie excepto tú puede modificar tareas hasta que agregues su correo verificado.
+                  </p>
+                ) : (
+                  <div className="space-y-1">
+                    {allowedEditorEmails.map((email) => (
+                      <div
+                        key={email}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-white border border-teal-100 rounded-lg text-[11px] text-slate-800"
+                      >
+                        <span className="truncate font-mono">{email}</span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleRemoveEditorEmail(email)}
+                          className="text-rose-600 hover:text-rose-800 p-0.5 cursor-pointer shrink-0"
+                          aria-label={`Quitar ${email}`}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-700 flex items-start gap-2">
               <ShieldCheck className="w-4 h-4 text-teal-600 shrink-0 mt-0.5" />

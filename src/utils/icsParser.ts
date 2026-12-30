@@ -10,6 +10,7 @@ import {
   TaskStatus,
 } from '../types';
 import { exportTextFile, ExportDownloadResult } from './fileExport';
+import { getLocalIanaTimeZone, shiftDateKey, toDateKeyInTimeZone } from './dateTime';
 
 export interface ParsedIcsEvent {
   externalEventId: string;
@@ -17,6 +18,8 @@ export interface ParsedIcsEvent {
   description: string;
   startDate: string;
   endDate: string;
+  isAllDay?: boolean;
+  timezone?: string;
   meetingUrl?: string;
   location?: string;
   organizer?: string;
@@ -55,6 +58,7 @@ interface RawIcsProp {
 interface RawVEvent {
   props: Record<string, RawIcsProp>;
   exdates: RawIcsProp[];
+  rdates?: RawIcsProp[];
 }
 
 function unfoldIcsLines(raw: string): string[] {
@@ -105,45 +109,103 @@ export function detectTitleStatusPrefix(
 const WINDOWS_TO_IANA_TZ: Record<string, string> = {
   'UTC': 'UTC',
   'Coordinated Universal Time': 'UTC',
+  'Greenwich Standard Time': 'UTC',
   'GMT Standard Time': 'Europe/London',
   'W. Europe Standard Time': 'Europe/Berlin',
   'Romance Standard Time': 'Europe/Paris',
   'Central European Standard Time': 'Europe/Warsaw',
   'Central Europe Standard Time': 'Europe/Budapest',
+  'E. Europe Standard Time': 'Europe/Bucharest',
   'SA Western Standard Time': 'America/Caracas',
   'Venezuela Standard Time': 'America/Caracas',
   'SA Pacific Standard Time': 'America/Bogota',
   'SA Eastern Standard Time': 'America/Cayenne',
   'E. South America Standard Time': 'America/Sao_Paulo',
+  'Central Brazilian Standard Time': 'America/Cuiaba',
   'Argentina Standard Time': 'America/Buenos_Aires',
   'Pacific SA Standard Time': 'America/Santiago',
   'Eastern Standard Time': 'America/New_York',
+  'Eastern Standard Time (Mexico)': 'America/Cancun',
   'US Eastern Standard Time': 'America/Indiana/Indianapolis',
   'Central Standard Time': 'America/Chicago',
   'Central Standard Time (Mexico)': 'America/Mexico_City',
   'Central America Standard Time': 'America/Guatemala',
   'Mountain Standard Time': 'America/Denver',
+  'Mountain Standard Time (Mexico)': 'America/Mazatlan',
+  'US Mountain Standard Time': 'America/Phoenix',
   'Pacific Standard Time': 'America/Los_Angeles',
+  'Pacific Standard Time (Mexico)': 'America/Tijuana',
   'Atlantic Standard Time': 'America/Halifax',
+  'Tokyo Standard Time': 'Asia/Tokyo',
+  'India Standard Time': 'Asia/Kolkata',
 };
 
 function resolveIanaTimeZone(tzRaw: string): string {
-  const cleaned = tzRaw.replace(/^"|"$/g, '').trim();
+  let cleaned = tzRaw.replace(/^"|"$/g, '').trim();
   if (!cleaned) return '';
+  if (WINDOWS_TO_IANA_TZ[cleaned]) return WINDOWS_TO_IANA_TZ[cleaned];
+  cleaned = cleaned.replace(/^\/[^/]+\//, '');
   if (WINDOWS_TO_IANA_TZ[cleaned]) return WINDOWS_TO_IANA_TZ[cleaned];
   return cleaned;
 }
 
-function parseIcsDateValue(rawValue: string, paramsStr: string): { date: Date; isAllDay: boolean } | null {
+function parseFixedUtcOffsetMs(tzStr: string): number | null {
+  const m = tzStr.match(/^(?:UTC|GMT)\s*([+-])(\d{1,2})(?::?(\d{2}))?$/i);
+  if (!m) return null;
+  const sign = m[1] === '-' ? -1 : 1;
+  const hours = Number(m[2] || '0');
+  const mins = Number(m[3] || '0');
+  return sign * (hours * 60 + mins) * 60 * 1000;
+}
+
+function getTimeZoneOffsetMs(timeZone: string, utcTimestampMs: number): number | null {
+  const fixedOffset = parseFixedUtcOffsetMs(timeZone);
+  if (fixedOffset !== null) return fixedOffset;
+  try {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+    const parts = formatter.formatToParts(new Date(utcTimestampMs));
+    const map: Record<string, number> = {};
+    for (const p of parts) {
+      if (p.type !== 'literal') map[p.type] = Number(p.value);
+    }
+    const tzAsUtc = Date.UTC(
+      map.year,
+      (map.month || 1) - 1,
+      map.day || 1,
+      map.hour === 24 ? 0 : map.hour || 0,
+      map.minute || 0,
+      map.second || 0
+    );
+    return tzAsUtc - utcTimestampMs;
+  } catch {
+    return null;
+  }
+}
+
+function parseIcsDateValue(
+  rawValue: string,
+  paramsStr: string
+): { date: Date; isAllDay: boolean; timezone?: string } | null {
   const value = rawValue.trim();
-  const isAllDay = paramsStr.toUpperCase().includes('VALUE=DATE') && !paramsStr.toUpperCase().includes('VALUE=DATE-TIME');
+  const isAllDay =
+    (paramsStr.toUpperCase().includes('VALUE=DATE') && !paramsStr.toUpperCase().includes('VALUE=DATE-TIME')) ||
+    /^\d{8}$/.test(value);
 
   // Format: YYYYMMDD
   if (/^\d{8}$/.test(value)) {
     const year = Number(value.slice(0, 4));
     const month = Number(value.slice(4, 6)) - 1;
     const day = Number(value.slice(6, 8));
-    return { date: new Date(year, month, day, 9, 0, 0), isAllDay: true };
+    return { date: new Date(year, month, day, 9, 0, 0), isAllDay: true, timezone: getLocalIanaTimeZone() };
   }
 
   // Format: YYYYMMDDTHHmmss(Z)?
@@ -159,47 +221,25 @@ function parseIcsDateValue(rawValue: string, paramsStr: string): { date: Date; i
   const isUtc = Boolean(match[7]);
 
   if (isUtc) {
-    return { date: new Date(Date.UTC(year, month, day, hour, minute, second)), isAllDay: false };
+    return { date: new Date(Date.UTC(year, month, day, hour, minute, second)), isAllDay: false, timezone: 'UTC' };
   }
 
-  // Check TZID parameter if present
+  // Check TZID parameter if present (two-pass fixed-point offset resolution for DST transitions)
   const tzMatch = paramsStr.match(/TZID=([^;:]+)/i);
   const tzResolved = tzMatch ? resolveIanaTimeZone(tzMatch[1]) : '';
-  const localApprox = new Date(year, month, day, hour, minute, second);
 
   if (tzResolved) {
-    try {
-      const utcGuess = Date.UTC(year, month, day, hour, minute, second);
-      const formatter = new Intl.DateTimeFormat('en-US', {
-        timeZone: tzResolved,
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: false,
-      });
-      const parts = formatter.formatToParts(new Date(utcGuess));
-      const map: Record<string, number> = {};
-      for (const p of parts) {
-        if (p.type !== 'literal') map[p.type] = Number(p.value);
-      }
-      const tzAsUtc = Date.UTC(
-        map.year,
-        (map.month || 1) - 1,
-        map.day || 1,
-        map.hour === 24 ? 0 : map.hour || 0,
-        map.minute || 0,
-        map.second || 0
-      );
-      const offsetMs = tzAsUtc - utcGuess;
-      return { date: new Date(utcGuess - offsetMs), isAllDay: false };
-    } catch {
-      // Fallback to local time if TZ name isn't recognized
+    const utcGuess = Date.UTC(year, month, day, hour, minute, second);
+    const off1 = getTimeZoneOffsetMs(tzResolved, utcGuess);
+    if (off1 !== null) {
+      const pass1 = utcGuess - off1;
+      const off2 = getTimeZoneOffsetMs(tzResolved, pass1);
+      const finalMs = utcGuess - (off2 !== null ? off2 : off1);
+      return { date: new Date(finalMs), isAllDay: false, timezone: tzResolved };
     }
   }
 
+  const localApprox = new Date(year, month, day, hour, minute, second);
   return { date: localApprox, isAllDay };
 }
 
@@ -208,18 +248,107 @@ function extractMeetingLink(text: string): string | undefined {
   return match ? match[0] : undefined;
 }
 
-function parseRRule(rruleRaw: string): { freq: 'DAILY' | 'WEEKLY' | 'MONTHLY'; interval: number; count?: number; until?: Date } | null {
+interface ByDayRule {
+  day: number;
+  ordinal?: number;
+}
+
+interface ParsedRRule {
+  freq: 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'YEARLY';
+  interval: number;
+  count?: number;
+  until?: Date;
+  byDay?: number[];
+  byDayRules?: ByDayRule[];
+  byMonthDay?: number[];
+  byMonth?: number[];
+  bySetPos?: number[];
+  wkst?: number;
+}
+
+const ICS_WEEKDAY_MAP: Record<string, number> = {
+  SU: 0,
+  MO: 1,
+  TU: 2,
+  WE: 3,
+  TH: 4,
+  FR: 5,
+  SA: 6,
+};
+
+function parseIntList(raw: string | undefined, min: number, max: number, allowZero = false): number[] | undefined {
+  if (!raw) return undefined;
+  const nums = raw
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isInteger(n) && n >= min && n <= max && (allowZero || n !== 0));
+  return nums.length > 0 ? Array.from(new Set(nums)) : undefined;
+}
+
+function parseRRule(rruleRaw: string): ParsedRRule | null {
   const parts: Record<string, string> = {};
   for (const item of rruleRaw.split(';')) {
     const [k, v] = item.split('=');
     if (k && v) parts[k.trim().toUpperCase()] = v.trim();
   }
-  const freq = parts.FREQ as 'DAILY' | 'WEEKLY' | 'MONTHLY' | undefined;
-  if (!freq || !['DAILY', 'WEEKLY', 'MONTHLY'].includes(freq)) return null;
+  const freq = parts.FREQ as ParsedRRule['freq'] | undefined;
+  if (!freq || !['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY'].includes(freq)) return null;
   const interval = Math.max(1, Number(parts.INTERVAL || '1') || 1);
   const count = parts.COUNT ? Number(parts.COUNT) : undefined;
-  const untilParsed = parts.UNTIL ? parseIcsDateValue(parts.UNTIL, '') : null;
-  return { freq, interval, count, until: untilParsed?.date };
+  const untilRaw = parts.UNTIL?.trim() || '';
+  let untilDate: Date | undefined;
+  if (untilRaw) {
+    const untilParsed = parseIcsDateValue(untilRaw, '');
+    if (untilParsed) {
+      untilDate = untilParsed.isAllDay
+        ? new Date(
+            untilParsed.date.getFullYear(),
+            untilParsed.date.getMonth(),
+            untilParsed.date.getDate(),
+            23,
+            59,
+            59,
+            999
+          )
+        : untilParsed.date;
+    }
+  }
+
+  let byDay: number[] | undefined;
+  let byDayRules: ByDayRule[] | undefined;
+  if (parts.BYDAY) {
+    const rules: ByDayRule[] = [];
+    for (const token of parts.BYDAY.split(',')) {
+      const m = token.trim().toUpperCase().match(/^([+-]?\d{1,2})?(SU|MO|TU|WE|TH|FR|SA)$/);
+      if (!m) continue;
+      const day = ICS_WEEKDAY_MAP[m[2]];
+      const ordinal = m[1] ? Number(m[1]) : undefined;
+      if (ordinal !== undefined && (ordinal === 0 || ordinal < -53 || ordinal > 53)) continue;
+      rules.push({ day, ordinal });
+    }
+    if (rules.length > 0) {
+      byDayRules = rules;
+      byDay = Array.from(new Set(rules.map((r) => r.day)));
+    }
+  }
+
+  const byMonthDay = parseIntList(parts.BYMONTHDAY, -31, 31);
+  const byMonth = parseIntList(parts.BYMONTH, 1, 12);
+  const bySetPos = parseIntList(parts.BYSETPOS, -366, 366);
+  const wkst = parts.WKST ? ICS_WEEKDAY_MAP[parts.WKST.trim().toUpperCase()] : undefined;
+
+  return {
+    freq,
+    interval,
+    count,
+    until: untilDate,
+    byDay,
+    byDayRules,
+    byMonthDay,
+    byMonth,
+    bySetPos,
+    wkst,
+  };
 }
 
 function localYmd(d: Date): string {
@@ -440,7 +569,29 @@ function extractCommonEventFields(current: Record<string, RawIcsProp>) {
   };
 }
 
-function parseStartAndEnd(current: Record<string, RawIcsProp>): { startDate: Date; endDate: Date; isAllDay: boolean } | null {
+function parseIcsDurationMs(raw?: string): number | null {
+  if (!raw) return null;
+  const match = raw
+    .trim()
+    .toUpperCase()
+    .match(/^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/);
+  if (!match || match[1] === '-') return null;
+  const weeks = Number(match[2] || 0);
+  const days = Number(match[3] || 0);
+  const hours = Number(match[4] || 0);
+  const mins = Number(match[5] || 0);
+  const secs = Number(match[6] || 0);
+  const totalMs =
+    ((weeks * 7 + days) * 86400 + hours * 3600 + mins * 60 + secs) * 1000;
+  return totalMs > 0 ? totalMs : null;
+}
+
+function parseStartAndEnd(current: Record<string, RawIcsProp>): {
+  startDate: Date;
+  endDate: Date;
+  isAllDay: boolean;
+  timezone?: string;
+} | null {
   const dtStartRaw = current.DTSTART;
   const dueRaw = current.DUE;
 
@@ -450,14 +601,23 @@ function parseStartAndEnd(current: Record<string, RawIcsProp>): { startDate: Dat
     if (dueParsed.isAllDay) {
       return {
         startDate: dueParsed.date,
-        endDate: new Date(dueParsed.date.getTime() + 12 * 60 * 60 * 1000),
+        endDate: new Date(
+          dueParsed.date.getFullYear(),
+          dueParsed.date.getMonth(),
+          dueParsed.date.getDate(),
+          21,
+          0,
+          0
+        ),
         isAllDay: true,
+        timezone: dueParsed.timezone,
       };
     }
     return {
       startDate: new Date(dueParsed.date.getTime() - 60 * 60 * 1000),
       endDate: dueParsed.date,
       isAllDay: false,
+      timezone: dueParsed.timezone,
     };
   }
 
@@ -467,12 +627,20 @@ function parseStartAndEnd(current: Record<string, RawIcsProp>): { startDate: Dat
 
   let endDate: Date;
   const endProp = current.DTEND || current.DUE;
+  const durationMs = !endProp ? parseIcsDurationMs(current.DURATION?.value) : null;
   if (endProp) {
     const endParsed = parseIcsDateValue(endProp.value, endProp.params);
     if (endParsed) {
       if (startParsed.isAllDay && endParsed.isAllDay) {
-        // RFC 5545 DTEND for VALUE=DATE is exclusive (next day 09:00); map inclusive day end to 21:00
-        endDate = new Date(endParsed.date.getTime() - 12 * 60 * 60 * 1000);
+        // RFC 5545 DTEND for VALUE=DATE is exclusive (next day); map inclusive last day end to 21:00 DST-safe
+        endDate = new Date(
+          endParsed.date.getFullYear(),
+          endParsed.date.getMonth(),
+          endParsed.date.getDate() - 1,
+          21,
+          0,
+          0
+        );
       } else {
         endDate = startParsed.isAllDay
           ? new Date(endParsed.date.getTime() - 60 * 1000)
@@ -480,22 +648,36 @@ function parseStartAndEnd(current: Record<string, RawIcsProp>): { startDate: Dat
       }
     } else {
       endDate = startParsed.isAllDay
-        ? new Date(startParsed.date.getTime() + 12 * 60 * 60 * 1000)
+        ? new Date(startParsed.date.getFullYear(), startParsed.date.getMonth(), startParsed.date.getDate(), 21, 0, 0)
         : new Date(startParsed.date.getTime() + 60 * 60 * 1000);
+    }
+  } else if (durationMs !== null) {
+    if (startParsed.isAllDay) {
+      const spanDays = Math.max(1, Math.round(durationMs / 86_400_000));
+      endDate = new Date(
+        startParsed.date.getFullYear(),
+        startParsed.date.getMonth(),
+        startParsed.date.getDate() + spanDays - 1,
+        21,
+        0,
+        0
+      );
+    } else {
+      endDate = new Date(startParsed.date.getTime() + durationMs);
     }
   } else {
     endDate = startParsed.isAllDay
-      ? new Date(startParsed.date.getTime() + 12 * 60 * 60 * 1000)
+      ? new Date(startParsed.date.getFullYear(), startParsed.date.getMonth(), startParsed.date.getDate(), 21, 0, 0)
       : new Date(startParsed.date.getTime() + 60 * 60 * 1000);
   }
 
   if (endDate.getTime() <= startParsed.date.getTime()) {
     endDate = startParsed.isAllDay
-      ? new Date(startParsed.date.getTime() + 12 * 60 * 60 * 1000)
+      ? new Date(startParsed.date.getFullYear(), startParsed.date.getMonth(), startParsed.date.getDate(), 21, 0, 0)
       : new Date(startParsed.date.getTime() + 30 * 60 * 1000);
   }
 
-  return { startDate: startParsed.date, endDate, isAllDay: startParsed.isAllDay };
+  return { startDate: startParsed.date, endDate, isAllDay: startParsed.isAllDay, timezone: startParsed.timezone };
 }
 
 export interface ParseIcsOptions {
@@ -529,7 +711,7 @@ export function parseIcsContentDetailed(
     const upperTrimmed = trimmed.toUpperCase();
     if (upperTrimmed === 'BEGIN:VEVENT' || upperTrimmed === 'BEGIN:VTODO') {
       inBlock = upperTrimmed === 'BEGIN:VTODO' ? 'VTODO' : 'VEVENT';
-      current = { props: {}, exdates: [] };
+      current = { props: {}, exdates: [], rdates: [] };
       continue;
     }
 
@@ -554,6 +736,9 @@ export function parseIcsContentDetailed(
 
     if (propName === 'EXDATE') {
       current.exdates.push({ value, params });
+    } else if (propName === 'RDATE') {
+      current.rdates = current.rdates || [];
+      current.rdates.push({ value, params });
     } else if (propName === 'CATEGORIES' && current.props.CATEGORIES) {
       current.props.CATEGORIES = {
         value: `${current.props.CATEGORIES.value},${value}`,
@@ -572,6 +757,7 @@ export function parseIcsContentDetailed(
     rawRecId: string;
     recMs: number;
     recOccDateTag: string;
+    recLocalDate: string;
     isAllDay: boolean;
     cancelled: boolean;
     raw: RawVEvent;
@@ -590,12 +776,15 @@ export function parseIcsContentDetailed(
         const status = raw.props.STATUS?.value?.toUpperCase().trim() || '';
         const summaryTitle = unescapeIcsText(raw.props.SUMMARY?.value || '');
         const isCancelled = status === 'CANCELLED' || isCancelledEventTitle(summaryTitle);
-        const recOccDateTag = recParsed.date.toISOString().slice(0, 10);
+        const recOccDateTag = recParsed.isAllDay
+          ? localYmd(recParsed.date)
+          : recParsed.date.toISOString().slice(0, 10);
         const list = overridesByUid.get(uidRaw) || [];
         list.push({
           rawRecId: recProp.value.trim(),
           recMs: recParsed.date.getTime(),
           recOccDateTag,
+          recLocalDate: localYmd(recParsed.date),
           isAllDay: recParsed.isAllDay,
           cancelled: isCancelled,
           raw,
@@ -636,7 +825,7 @@ export function parseIcsContentDetailed(
 
     if (!dtInfo) continue;
 
-    const { startDate, endDate, isAllDay } = dtInfo;
+    const { startDate, endDate, isAllDay, timezone } = dtInfo;
     const durationMs = endDate.getTime() - startDate.getTime();
     const fields = extractCommonEventFields(props);
     const rrule = props.RRULE ? parseRRule(props.RRULE.value) : null;
@@ -649,7 +838,9 @@ export function parseIcsContentDetailed(
         for (const p of parts) {
           const parsedEx = parseIcsDateValue(p, ex.params);
           if (parsedEx) {
-            const dateTag = parsedEx.date.toISOString().slice(0, 10);
+            const dateTag = parsedEx.isAllDay
+              ? localYmd(parsedEx.date)
+              : parsedEx.date.toISOString().slice(0, 10);
             excludedEntries.push({
               ms: parsedEx.date.getTime(),
               dateTag,
@@ -662,16 +853,212 @@ export function parseIcsContentDetailed(
       }
 
       const uidOverrides = overridesByUid.get(baseUid) || [];
-      let cursorStart = new Date(startDate.getTime());
+      const masterDayOfMonth = startDate.getDate();
+      const masterMonth = startDate.getMonth();
+      const masterHour = isAllDay ? 9 : startDate.getHours();
+      const masterMinute = isAllDay ? 0 : startDate.getMinutes();
+      const masterSecond = isAllDay ? 0 : startDate.getSeconds();
+      const masterMs = isAllDay ? 0 : startDate.getMilliseconds();
       const hardMaxCount = rrule.count ? Math.min(rrule.count, 500) : 400;
+      const makeLocalWallDate = (y: number, m: number, d: number) =>
+        new Date(y, m, d, masterHour, masterMinute, masterSecond, masterMs);
 
-      for (let idx = 0; idx < hardMaxCount; idx++) {
-        const ms = cursorStart.getTime();
-        if (ms > windowEndMs) break;
-        if (rrule.until && ms > rrule.until.getTime()) break;
+      const applyBySetPos = (candidates: Date[], bySetPos?: number[]): Date[] => {
+        if (!bySetPos || bySetPos.length === 0 || candidates.length === 0) return candidates;
+        const selected: Date[] = [];
+        for (const pos of bySetPos) {
+          const idx = pos > 0 ? pos - 1 : candidates.length + pos;
+          if (idx >= 0 && idx < candidates.length) {
+            selected.push(candidates[idx]);
+          }
+        }
+        return selected.sort((a, b) => a.getTime() - b.getTime());
+      };
 
-        const occDateTag = cursorStart.toISOString().slice(0, 10);
-        const occLocalDate = localYmd(cursorStart);
+      const expandMonthDays = (targetYear: number, targetMonth: number): Date[] => {
+        const lastDay = new Date(targetYear, targetMonth + 1, 0).getDate();
+        const dayNumbers = new Set<number>();
+
+        if (rrule.byMonthDay && rrule.byMonthDay.length > 0) {
+          for (const md of rrule.byMonthDay) {
+            const resolved = md > 0 ? md : lastDay + md + 1;
+            if (resolved >= 1 && resolved <= lastDay) {
+              dayNumbers.add(resolved);
+            }
+          }
+        } else if (rrule.byDayRules && rrule.byDayRules.length > 0) {
+          for (const rule of rrule.byDayRules) {
+            const matching: number[] = [];
+            for (let dayNum = 1; dayNum <= lastDay; dayNum++) {
+              if (new Date(targetYear, targetMonth, dayNum).getDay() === rule.day) {
+                matching.push(dayNum);
+              }
+            }
+            if (rule.ordinal !== undefined) {
+              const idx = rule.ordinal > 0 ? rule.ordinal - 1 : matching.length + rule.ordinal;
+              if (idx >= 0 && idx < matching.length) {
+                dayNumbers.add(matching[idx]);
+              }
+            } else {
+              matching.forEach((d) => dayNumbers.add(d));
+            }
+          }
+        } else {
+          dayNumbers.add(Math.min(masterDayOfMonth, lastDay));
+        }
+
+        let sortedDates = Array.from(dayNumbers)
+          .sort((a, b) => a - b)
+          .map((d) => makeLocalWallDate(targetYear, targetMonth, d));
+        if (rrule.byDayRules && rrule.byDayRules.length > 0 && rrule.byMonthDay && rrule.byMonthDay.length > 0) {
+          const allowedDays = new Set(rrule.byDayRules.map((r) => r.day));
+          sortedDates = sortedDates.filter((d) => allowedDays.has(d.getDay()));
+        }
+        return applyBySetPos(sortedDates, rrule.bySetPos);
+      };
+
+      const occurrenceDates: Date[] = [];
+      if (rrule.freq === 'WEEKLY' && rrule.byDay && rrule.byDay.length > 0) {
+        const weekDaySet = new Set(rrule.byDay);
+        const wkst = rrule.wkst ?? 1; // RFC 5545 default WKST=MO
+        const startDayOffset = (startDate.getDay() - wkst + 7) % 7;
+        const weekStartAnchor = makeLocalWallDate(
+          startDate.getFullYear(),
+          startDate.getMonth(),
+          startDate.getDate() - startDayOffset
+        );
+        for (let w = 0; w < 200 && occurrenceDates.length < hardMaxCount; w++) {
+          for (let dOffset = 0; dOffset < 7 && occurrenceDates.length < hardMaxCount; dOffset++) {
+            const cand = makeLocalWallDate(
+              weekStartAnchor.getFullYear(),
+              weekStartAnchor.getMonth(),
+              weekStartAnchor.getDate() + w * rrule.interval * 7 + dOffset
+            );
+            if (cand.getTime() < startDate.getTime()) continue;
+            if (cand.getTime() > windowEndMs || (rrule.until && cand.getTime() > rrule.until.getTime())) {
+              w = 9999;
+              break;
+            }
+            if (weekDaySet.has(cand.getDay())) {
+              occurrenceDates.push(cand);
+            }
+          }
+        }
+      } else if (rrule.freq === 'DAILY' && rrule.byDay && rrule.byDay.length > 0) {
+        const daySet = new Set(rrule.byDay);
+        for (let step = 0; step < 1500 && occurrenceDates.length < hardMaxCount; step++) {
+          const cand = makeLocalWallDate(
+            startDate.getFullYear(),
+            startDate.getMonth(),
+            startDate.getDate() + step * rrule.interval
+          );
+          const ms = cand.getTime();
+          if (ms > windowEndMs) break;
+          if (rrule.until && ms > rrule.until.getTime()) break;
+          if (daySet.has(cand.getDay())) {
+            occurrenceDates.push(cand);
+          }
+        }
+      } else if (
+        rrule.freq === 'MONTHLY' &&
+        ((rrule.byDayRules && rrule.byDayRules.length > 0) ||
+          (rrule.byMonthDay && rrule.byMonthDay.length > 0) ||
+          (rrule.bySetPos && rrule.bySetPos.length > 0))
+      ) {
+        for (let mStep = 0; mStep < 240 && occurrenceDates.length < hardMaxCount; mStep++) {
+          const totalMonths = masterMonth + mStep * rrule.interval;
+          const targetYear = startDate.getFullYear() + Math.floor(totalMonths / 12);
+          const targetMonth = ((totalMonths % 12) + 12) % 12;
+          if (rrule.byMonth && !rrule.byMonth.includes(targetMonth + 1)) continue;
+          const candidates = expandMonthDays(targetYear, targetMonth);
+          for (const cand of candidates) {
+            if (cand.getTime() < startDate.getTime()) continue;
+            if (cand.getTime() > windowEndMs || (rrule.until && cand.getTime() > rrule.until.getTime())) {
+              mStep = 9999;
+              break;
+            }
+            occurrenceDates.push(cand);
+            if (occurrenceDates.length >= hardMaxCount) break;
+          }
+        }
+      } else if (
+        rrule.freq === 'YEARLY' &&
+        ((rrule.byMonth && rrule.byMonth.length > 0) ||
+          (rrule.byDayRules && rrule.byDayRules.length > 0) ||
+          (rrule.byMonthDay && rrule.byMonthDay.length > 0))
+      ) {
+        const months = rrule.byMonth ? [...rrule.byMonth].sort((a, b) => a - b) : [masterMonth + 1];
+        for (let yStep = 0; yStep < 60 && occurrenceDates.length < hardMaxCount; yStep++) {
+          const targetYear = startDate.getFullYear() + yStep * rrule.interval;
+          const yearCandidates: Date[] = [];
+          for (const month1Based of months) {
+            yearCandidates.push(...expandMonthDays(targetYear, month1Based - 1));
+          }
+          const finalCandidates = applyBySetPos(yearCandidates, rrule.bySetPos);
+          for (const cand of finalCandidates) {
+            if (cand.getTime() < startDate.getTime()) continue;
+            if (cand.getTime() > windowEndMs || (rrule.until && cand.getTime() > rrule.until.getTime())) {
+              yStep = 9999;
+              break;
+            }
+            occurrenceDates.push(cand);
+            if (occurrenceDates.length >= hardMaxCount) break;
+          }
+        }
+      } else {
+        for (let idx = 0; idx < hardMaxCount; idx++) {
+          let cand: Date;
+          if (rrule.freq === 'DAILY') {
+            cand = makeLocalWallDate(
+              startDate.getFullYear(),
+              startDate.getMonth(),
+              startDate.getDate() + idx * rrule.interval
+            );
+          } else if (rrule.freq === 'WEEKLY') {
+            cand = makeLocalWallDate(
+              startDate.getFullYear(),
+              startDate.getMonth(),
+              startDate.getDate() + idx * rrule.interval * 7
+            );
+          } else if (rrule.freq === 'MONTHLY') {
+            const totalMonths = masterMonth + idx * rrule.interval;
+            const targetYear = startDate.getFullYear() + Math.floor(totalMonths / 12);
+            const targetMonth = ((totalMonths % 12) + 12) % 12;
+            const lastDay = new Date(targetYear, targetMonth + 1, 0).getDate();
+            cand = makeLocalWallDate(targetYear, targetMonth, Math.min(masterDayOfMonth, lastDay));
+          } else {
+            const targetYear = startDate.getFullYear() + idx * rrule.interval;
+            const lastDay = new Date(targetYear, masterMonth + 1, 0).getDate();
+            cand = makeLocalWallDate(targetYear, masterMonth, Math.min(masterDayOfMonth, lastDay));
+          }
+          const ms = cand.getTime();
+          if (ms > windowEndMs) break;
+          if (rrule.until && ms > rrule.until.getTime()) break;
+          occurrenceDates.push(cand);
+        }
+      }
+
+      // Merge RFC 5545 RDATE extra occurrences (deduplicated)
+      if (raw.rdates && raw.rdates.length > 0) {
+        const seenMs = new Set(occurrenceDates.map((d) => d.getTime()));
+        for (const rd of raw.rdates) {
+          for (const part of rd.value.split(',').map((s) => s.trim()).filter(Boolean)) {
+            const parsedRd = parseIcsDateValue(part, rd.params);
+            if (!parsedRd) continue;
+            const rdMs = parsedRd.date.getTime();
+            if (rdMs <= windowEndMs && !seenMs.has(rdMs)) {
+              seenMs.add(rdMs);
+              occurrenceDates.push(parsedRd.date);
+            }
+          }
+        }
+        occurrenceDates.sort((a, b) => a.getTime() - b.getTime());
+      }
+
+      for (const occStart of occurrenceDates) {
+        const ms = occStart.getTime();
+        const occLocalDate = localYmd(occStart);
+        const occDateTag = isAllDay ? occLocalDate : occStart.toISOString().slice(0, 10);
 
         const isExcludedByExdate = excludedEntries.some(
           (ex) =>
@@ -682,7 +1069,8 @@ export function parseIcsContentDetailed(
         const hasOverride = uidOverrides.some(
           (ov) =>
             Math.abs(ov.recMs - ms) <= 120_000 ||
-            ov.recOccDateTag === occDateTag
+            ov.recOccDateTag === occDateTag ||
+            ((ov.isAllDay || isAllDay) && ov.recLocalDate === occLocalDate)
         );
 
         const occEndMs = ms + durationMs;
@@ -698,18 +1086,10 @@ export function parseIcsContentDetailed(
               fields.kronoStatus === 'done' ? fields.completedAt || occEndIso : null,
             startDate: new Date(ms).toISOString(),
             endDate: occEndIso,
+            isAllDay: isAllDay || undefined,
+            timezone,
             calendarName: calTitle,
           });
-        }
-
-        if (rrule.freq === 'DAILY') {
-          cursorStart = new Date(cursorStart.getTime() + rrule.interval * 24 * 60 * 60 * 1000);
-        } else if (rrule.freq === 'WEEKLY') {
-          cursorStart = new Date(cursorStart.getTime() + rrule.interval * 7 * 24 * 60 * 60 * 1000);
-        } else {
-          const nextM = new Date(cursorStart.getTime());
-          nextM.setMonth(nextM.getMonth() + rrule.interval);
-          cursorStart = nextM;
         }
       }
     } else {
@@ -726,6 +1106,8 @@ export function parseIcsContentDetailed(
             fields.kronoStatus === 'done' ? fields.completedAt || endIso : null,
           startDate: startDate.toISOString(),
           endDate: endIso,
+          isAllDay: isAllDay || undefined,
+          timezone,
           calendarName: calTitle,
         });
       }
@@ -754,6 +1136,8 @@ export function parseIcsContentDetailed(
             fields.kronoStatus === 'done' ? fields.completedAt || endIso : null,
           startDate: dtInfo.startDate.toISOString(),
           endDate: endIso,
+          isAllDay: dtInfo.isAllDay || undefined,
+          timezone: dtInfo.timezone,
           calendarName: calTitle,
         });
       }
@@ -861,7 +1245,7 @@ function decodeUtf8Base64<T = unknown>(b64: string): T | null {
 function formatStandardRRule(rule?: RecurrenceRule): string | null {
   if (!rule?.enabled) return null;
   let freq: string | null = null;
-  let interval = Math.max(1, Math.round(rule.interval || 1));
+  const interval = Math.max(1, Math.round(rule.interval || 1));
 
   if (rule.unit === 'days' || rule.unit === 'workdays') freq = 'DAILY';
   else if (rule.unit === 'weeks') freq = 'WEEKLY';
@@ -872,12 +1256,26 @@ function formatStandardRRule(rule?: RecurrenceRule): string | null {
   }
   if (!freq) return null;
 
+  const dayMap = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
   const parts = [`FREQ=${freq}`];
   if (interval > 1) parts.push(`INTERVAL=${interval}`);
-  if (rule.weekDays && rule.weekDays.length > 0 && (freq === 'WEEKLY' || freq === 'DAILY')) {
-    const dayMap = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+  if (rule.wkst !== undefined && dayMap[rule.wkst]) {
+    parts.push(`WKST=${dayMap[rule.wkst]}`);
+  }
+  if (rule.byMonth && rule.byMonth.length > 0 && freq === 'YEARLY') {
+    parts.push(`BYMONTH=${rule.byMonth.join(',')}`);
+  }
+  if (rule.byMonthDay && rule.byMonthDay.length > 0 && (freq === 'MONTHLY' || freq === 'YEARLY')) {
+    parts.push(`BYMONTHDAY=${rule.byMonthDay.join(',')}`);
+  }
+  if (rule.weekDays && rule.weekDays.length > 0 && (freq === 'WEEKLY' || freq === 'DAILY' || freq === 'MONTHLY')) {
     const byDay = rule.weekDays.map((d) => dayMap[d]).filter(Boolean);
     if (byDay.length > 0) parts.push(`BYDAY=${byDay.join(',')}`);
+  } else if (rule.unit === 'workdays') {
+    parts.push('BYDAY=MO,TU,WE,TH,FR');
+  }
+  if (rule.bySetPos && rule.bySetPos.length > 0) {
+    parts.push(`BYSETPOS=${rule.bySetPos.join(',')}`);
   }
   if (rule.endCondition === 'count' && rule.repeatCount && rule.repeatCount > 0) {
     parts.push(`COUNT=${Math.round(rule.repeatCount)}`);
@@ -961,14 +1359,29 @@ export function exportTasksToIcs(tasks: TaskItem[], options: ExportIcsOptions): 
     lines.push('BEGIN:VEVENT');
     lines.push(`UID:${escapeIcsText(task.id)}@kronotask.app`);
     lines.push(`DTSTAMP:${nowStamp}`);
-    lines.push(`DTSTART:${toIcsUtc(safeStart)}`);
-    lines.push(`DTEND:${toIcsUtc(safeEnd)}`);
+    if (task.isAllDay) {
+      const startKey = toDateKeyInTimeZone(safeStart, task.timezone);
+      const rawEndKey = toDateKeyInTimeZone(safeEnd, task.timezone);
+      const inclusiveEndKey = rawEndKey >= startKey ? rawEndKey : startKey;
+      lines.push(`DTSTART;VALUE=DATE:${startKey.replace(/-/g, '')}`);
+      lines.push(`DTEND;VALUE=DATE:${shiftDateKey(inclusiveEndKey, 1).replace(/-/g, '')}`);
+      lines.push('X-KRONOTASK-ALLDAY:true');
+    } else {
+      lines.push(`DTSTART:${toIcsUtc(safeStart)}`);
+      lines.push(`DTEND:${toIcsUtc(safeEnd)}`);
+    }
+    if (task.timezone) {
+      lines.push(`X-KRONOTASK-TZ:${escapeIcsText(task.timezone)}`);
+    }
     lines.push(`SUMMARY:${escapeIcsText(task.title)}`);
     if (task.description) {
       lines.push(`DESCRIPTION:${escapeIcsText(task.description)}`);
     }
     if (task.meetingUrl) {
-      lines.push(`URL:${task.meetingUrl}`);
+      const cleanedMeetingUrl = task.meetingUrl.replace(/[\r\n]+/g, '').trim();
+      if (/^https?:\/\//i.test(cleanedMeetingUrl)) {
+        lines.push(`URL:${cleanedMeetingUrl}`);
+      }
     }
     if (task.status === 'done') {
       lines.push('STATUS:COMPLETED');
@@ -1025,6 +1438,8 @@ export function exportTasksToIcs(tasks: TaskItem[], options: ExportIcsOptions): 
         frictionPoints?: number;
         reminders?: TaskReminder[];
         notificationConfig?: TaskNotificationConfig;
+        isAllDay?: boolean;
+        timezone?: string;
         createdAt?: string;
         updatedAt?: string;
       } = {};
@@ -1039,6 +1454,8 @@ export function exportTasksToIcs(tasks: TaskItem[], options: ExportIcsOptions): 
       }
       if (task.reminders && task.reminders.length > 0) extrasPayload.reminders = task.reminders;
       if (task.notificationConfig) extrasPayload.notificationConfig = task.notificationConfig;
+      if (task.isAllDay) extrasPayload.isAllDay = true;
+      if (task.timezone) extrasPayload.timezone = task.timezone;
       if (task.createdAt) extrasPayload.createdAt = task.createdAt;
       if (task.updatedAt) extrasPayload.updatedAt = task.updatedAt;
 
@@ -1094,14 +1511,14 @@ export function parseIcsToFullBackupPackage(
   } | null = null;
 
   const rawEvents: RawVEvent[] = [];
-  let inEvent = false;
+  let inBlock: 'VEVENT' | 'VTODO' | null = null;
   let current: RawVEvent = { props: {}, exdates: [] };
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
 
-    if (!inEvent) {
+    if (!inBlock) {
       const upper = trimmed.toUpperCase();
       if (upper.startsWith('X-WR-CALNAME:')) {
         const val = unescapeIcsText(trimmed.slice('X-WR-CALNAME:'.length));
@@ -1129,19 +1546,23 @@ export function parseIcsToFullBackupPackage(
       }
     }
 
-    if (trimmed.toUpperCase() === 'BEGIN:VEVENT') {
-      inEvent = true;
+    const upperBlock = trimmed.toUpperCase();
+    if (upperBlock === 'BEGIN:VEVENT' || upperBlock === 'BEGIN:VTODO') {
+      inBlock = upperBlock === 'BEGIN:VTODO' ? 'VTODO' : 'VEVENT';
       current = { props: {}, exdates: [] };
       continue;
     }
 
-    if (trimmed.toUpperCase() === 'END:VEVENT') {
-      inEvent = false;
+    if (
+      (inBlock === 'VEVENT' && upperBlock === 'END:VEVENT') ||
+      (inBlock === 'VTODO' && upperBlock === 'END:VTODO')
+    ) {
+      inBlock = null;
       rawEvents.push(current);
       continue;
     }
 
-    if (!inEvent) continue;
+    if (!inBlock) continue;
 
     const colonIdx = line.indexOf(':');
     if (colonIdx <= 0) continue;
@@ -1199,10 +1620,17 @@ export function parseIcsToFullBackupPackage(
           frictionPoints?: number;
           reminders?: TaskReminder[];
           notificationConfig?: TaskNotificationConfig;
+          isAllDay?: boolean;
+          timezone?: string;
           createdAt?: string;
           updatedAt?: string;
         }>(extrasRaw)
       : null;
+
+    const rawAllDay = (raw.props['X-KRONOTASK-ALLDAY']?.value || '').trim().toLowerCase() === 'true';
+    const rawTz = unescapeIcsText(raw.props['X-KRONOTASK-TZ']?.value || '').trim() || undefined;
+    const isAllDay = extras?.isAllDay ?? (rawAllDay || dtInfo.isAllDay || undefined);
+    const timezone = extras?.timezone || rawTz || dtInfo.timezone;
 
     const rawTaskId = unescapeIcsText(raw.props['X-KRONOTASK-TASK-ID']?.value || '');
     const uidRaw = (raw.props.UID?.value || '').replace(/@kronotask\.app$/i, '').trim();
@@ -1240,6 +1668,8 @@ export function parseIcsToFullBackupPackage(
       frictionPoints: extras?.frictionPoints,
       startDate: dtInfo.startDate.toISOString(),
       endDate: dtInfo.endDate.toISOString(),
+      isAllDay,
+      timezone,
       completedAt: status === 'done' ? fields.completedAt || dtInfo.endDate.toISOString() : null,
       completionOutcome:
         status === 'done' ? fields.completionOutcome || 'completed' : null,

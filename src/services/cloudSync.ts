@@ -440,7 +440,12 @@ export async function updateSharedBoardMetadataUnified(
   user: UserProfile | null,
   mode: CloudProviderMode,
   config: SharedBoardConfig,
-  patch: Partial<Pick<SharedBoardConfig, 'permission' | 'feedToken' | 'active' | 'sourceBoardName'>>
+  patch: Partial<
+    Pick<
+      SharedBoardConfig,
+      'permission' | 'allowedEditorEmails' | 'feedToken' | 'active' | 'sourceBoardName'
+    >
+  >
 ): Promise<SharedBoardConfig> {
   if (mode === 'local') {
     throw new Error('Los tableros compartidos requieren Supabase activo.');
@@ -674,6 +679,7 @@ export async function migrateAllFirebaseDataToSupabase(
     planningPeriod: fbMeta.planningPeriod ?? localFallback?.settings?.planningPeriod,
     notificationSchedule: fbMeta.notificationSchedule ?? localFallback?.settings?.notificationSchedule,
     calendarSyncSettings: fbMeta.calendarSyncSettings ?? localFallback?.settings?.calendarSyncSettings,
+    nationalHolidays: fbMeta.nationalHolidays ?? localFallback?.settings?.nationalHolidays,
     sharedBoards: Array.isArray(fbMeta.sharedBoards)
       ? fbMeta.sharedBoards
       : localFallback?.settings?.sharedBoards,

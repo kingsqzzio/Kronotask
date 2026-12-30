@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Board, TaskItem, CustomTag } from '../types';
 import { calculateTimeLevel } from '../utils/timeColor';
+import { toLocalDateKey, safeParseDate } from '../utils/dateTime';
 import {
   detectCollisions,
   isEventType,
@@ -52,9 +53,15 @@ export const GlobalDashboardView: React.FC<GlobalDashboardViewProps> = ({
   const [isBoardPickerOpen, setIsBoardPickerOpen] = useState(false);
   const [resolvedMessage, setResolvedMessage] = useState<string | null>(null);
 
+  const boardById = useMemo(() => {
+    const map = new Map<string, Board>();
+    allBoards.forEach((b) => map.set(b.id, b));
+    return map;
+  }, [allBoards]);
+
   const getBoard = (boardId: string): Board => {
     return (
-      allBoards.find((b) => b.id === boardId) || {
+      boardById.get(boardId) || {
         id: boardId || 'default',
         name: 'General',
         color: '#64748b',
@@ -63,74 +70,112 @@ export const GlobalDashboardView: React.FC<GlobalDashboardViewProps> = ({
     );
   };
 
-  const activeTasks = allTasks.filter((t) => t.status !== 'done');
+  const activeTasks = useMemo(
+    () => allTasks.filter((t) => t.status !== 'done'),
+    [allTasks]
+  );
 
   // Compute collisions: > 3 tasks (4+) coinciding within a 2-hour window
-  const allCollisions = detectCollisions(allTasks, allBoards, acceptedCollisions);
-  const pendingCollisions = allCollisions.filter((c) => !c.isAccepted);
-  const acceptedList = allCollisions.filter((c) => c.isAccepted);
+  const allCollisions = useMemo(
+    () => detectCollisions(allTasks, allBoards, acceptedCollisions),
+    [allTasks, allBoards, acceptedCollisions]
+  );
+  const pendingCollisions = useMemo(
+    () => allCollisions.filter((c) => !c.isAccepted),
+    [allCollisions]
+  );
+  const acceptedList = useMemo(
+    () => allCollisions.filter((c) => c.isAccepted),
+    [allCollisions]
+  );
 
   // Filtered collisions
-  const filteredCollisions = allCollisions.filter((col) => {
-    // Status filter
-    if (filterMode === 'pending' && col.isAccepted) return false;
-    if (filterMode === 'accepted' && !col.isAccepted) return false;
-    if (filterMode === 'inter_only' && !col.isInterBoard) return false;
+  const filteredCollisions = useMemo(
+    () =>
+      allCollisions.filter((col) => {
+        if (filterMode === 'pending' && col.isAccepted) return false;
+        if (filterMode === 'accepted' && !col.isAccepted) return false;
+        if (filterMode === 'inter_only' && !col.isInterBoard) return false;
+        if (boardFilter !== 'all') {
+          const matchAny = col.tasks.some((t) => t.boardId === boardFilter);
+          if (!matchAny) return false;
+        }
+        return true;
+      }),
+    [allCollisions, filterMode, boardFilter]
+  );
 
-    // Board filter
-    if (boardFilter !== 'all') {
-      const matchAny = col.tasks.some((t) => t.boardId === boardFilter);
-      if (!matchAny) return false;
+  // Cross-board KPIs and Weekly / Monthly Ranges (keyed on local day for midnight & DST safety)
+  const localTodayKey = toLocalDateKey(new Date());
+  const nowMinuteBucket = Math.floor(Date.now() / 60000);
+  const nowMs = nowMinuteBucket * 60000;
+
+  const dateRanges = useMemo(() => {
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
+    const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
+
+    const dayOfWeek = (now.getDay() + 6) % 7;
+    const thisWeekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOfWeek, 0, 0, 0, 0).getTime();
+    const thisWeekEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOfWeek + 6, 23, 59, 59, 999).getTime();
+
+    const nextWeekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOfWeek + 7, 0, 0, 0, 0).getTime();
+    const nextWeekEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOfWeek + 13, 23, 59, 59, 999).getTime();
+
+    const thisMonthStart = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0).getTime();
+    const thisMonthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999).getTime();
+
+    return {
+      todayStart,
+      todayEnd,
+      thisWeekStart,
+      thisWeekEnd,
+      nextWeekStart,
+      nextWeekEnd,
+      thisMonthStart,
+      thisMonthEnd,
+    };
+  }, [localTodayKey]);
+
+  const { dueTodayTasks, tasksThisWeek, tasksNextWeek, tasksThisMonth, totalEvents } = useMemo(() => {
+    const dueToday: TaskItem[] = [];
+    const thisWeek: TaskItem[] = [];
+    const nextWeek: TaskItem[] = [];
+    const thisMonth: TaskItem[] = [];
+    let events = 0;
+
+    for (const t of activeTasks) {
+      if (isEventType(t)) events++;
+      const end = (safeParseDate(t.endDate) || new Date(t.endDate)).getTime();
+      if (Number.isNaN(end)) continue;
+      if (end >= dateRanges.todayStart && end <= dateRanges.todayEnd) dueToday.push(t);
+      if (end >= dateRanges.thisWeekStart && end <= dateRanges.thisWeekEnd) thisWeek.push(t);
+      if (end >= dateRanges.nextWeekStart && end <= dateRanges.nextWeekEnd) nextWeek.push(t);
+      if (end >= dateRanges.thisMonthStart && end <= dateRanges.thisMonthEnd) thisMonth.push(t);
     }
 
-    return true;
-  });
+    const byEndAsc = (a: TaskItem, b: TaskItem) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime();
+    thisWeek.sort(byEndAsc);
+    nextWeek.sort(byEndAsc);
+    thisMonth.sort(byEndAsc);
 
-  // Cross-board KPIs and Weekly / Monthly Ranges
-  const now = new Date();
-  const nowMs = now.getTime();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-  const endOfToday = new Date(today);
-  endOfToday.setHours(23, 59, 59, 999);
+    return {
+      dueTodayTasks: dueToday,
+      tasksThisWeek: thisWeek,
+      tasksNextWeek: nextWeek,
+      tasksThisMonth: thisMonth,
+      totalEvents: events,
+    };
+  }, [activeTasks, dateRanges]);
 
-  // Monday to Sunday for This Week
-  const dayOfWeek = (now.getDay() + 6) % 7;
-  const startOfThisWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOfWeek, 0, 0, 0, 0);
-  const endOfThisWeek = new Date(startOfThisWeek.getTime() + 7 * 24 * 60 * 60 * 1000 - 1);
-
-  // Monday to Sunday for Next Week
-  const startOfNextWeek = new Date(endOfThisWeek.getTime() + 1);
-  const endOfNextWeek = new Date(startOfNextWeek.getTime() + 7 * 24 * 60 * 60 * 1000 - 1);
-
-  // This Month
-  const startOfThisMonth = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-  const endOfThisMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
-
-  const dueTodayTasks = activeTasks.filter((t) => {
-    const end = new Date(t.endDate).getTime();
-    return end >= today.getTime() && end <= endOfToday.getTime();
-  });
-
-  const overdueTasks = activeTasks.filter((t) => {
-    return new Date(t.endDate).getTime() < nowMs;
-  });
-
-  const tasksThisWeek = activeTasks.filter((t) => {
-    const end = new Date(t.endDate).getTime();
-    return end >= startOfThisWeek.getTime() && end <= endOfThisWeek.getTime();
-  }).sort((a, b) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime());
-
-  const tasksNextWeek = activeTasks.filter((t) => {
-    const end = new Date(t.endDate).getTime();
-    return end >= startOfNextWeek.getTime() && end <= endOfNextWeek.getTime();
-  }).sort((a, b) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime());
-
-  const tasksThisMonth = activeTasks.filter((t) => {
-    const end = new Date(t.endDate).getTime();
-    return end >= startOfThisMonth.getTime() && end <= endOfThisMonth.getTime();
-  }).sort((a, b) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime());
-
-  const totalEvents = activeTasks.filter((t) => isEventType(t)).length;
+  const overdueTasks = useMemo(
+    () =>
+      activeTasks.filter((t) => {
+        const end = (safeParseDate(t.endDate) || new Date(t.endDate)).getTime();
+        return !Number.isNaN(end) && end < nowMs;
+      }),
+    [activeTasks, nowMs]
+  );
 
   const formatOverlapDuration = (minutes: number) => {
     const hours = Math.floor(minutes / 60);

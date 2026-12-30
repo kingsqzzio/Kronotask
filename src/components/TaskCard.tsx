@@ -5,6 +5,7 @@ import { calculateTaskUrgencyInfo, getQuadrantStyle } from '../utils/prioritySor
 import { formatRecurrenceLabel } from '../utils/recurrence';
 import { PriorityIcon } from './PriorityIcon';
 import { formatShortDateWithDayInitial } from '../utils/dateFormat';
+import { isHolidayTask } from '../utils/holidays';
 import {
   Check,
   CheckCircle2,
@@ -14,7 +15,6 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
-import confetti from 'canvas-confetti';
 import { soundService } from '../services/notifications';
 
 const formatCardDate = (dateStr?: string | null): string => {
@@ -66,7 +66,7 @@ interface TaskCardProps {
   onToggleSelection?: (taskId: string) => void;
 }
 
-export const TaskCard: React.FC<TaskCardProps> = ({
+const TaskCardInner: React.FC<TaskCardProps> = ({
   task,
   allTags,
   allPriorities,
@@ -104,11 +104,17 @@ export const TaskCard: React.FC<TaskCardProps> = ({
     e.stopPropagation();
     if (!isDone) {
       soundService.playChime('complete');
-      confetti({
-        particleCount: 40,
-        spread: 50,
-        origin: { y: 0.7 },
-      });
+      void import('canvas-confetti')
+        .then(({ default: fireConfetti }) => {
+          fireConfetti({
+            particleCount: 40,
+            spread: 50,
+            origin: { y: 0.7 },
+          });
+        })
+        .catch(() => {
+          // ignore confetti load errors
+        });
       onStatusChange(task.id, 'done');
     } else {
       onStatusChange(task.id, 'todo');
@@ -267,6 +273,15 @@ export const TaskCard: React.FC<TaskCardProps> = ({
           </span>
         ) : null}
 
+        {isHolidayTask(task) && (
+          <span
+            className="text-[9px] font-bold px-1 py-0.2 rounded bg-rose-50 text-rose-700 border border-rose-200/80 shrink-0"
+            title="Feriado nacional (puedes marcarlo como listo)"
+          >
+            Feriado
+          </span>
+        )}
+
         {task.sharedSourceId && (
           <span
             className="text-[9px] font-bold px-1 py-0.2 rounded bg-blue-50 text-blue-700 border border-blue-200/80 shrink-0"
@@ -377,3 +392,5 @@ export const TaskCard: React.FC<TaskCardProps> = ({
     </div>
   );
 };
+
+export const TaskCard = React.memo(TaskCardInner);

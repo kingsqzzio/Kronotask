@@ -28,6 +28,27 @@ export function generateFeedToken(): string {
   return `tk${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}`;
 }
 
+const BASIC_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export function normalizeAllowedEditorEmails(input?: string[] | string | null): string[] {
+  const rawItems = Array.isArray(input)
+    ? input
+    : typeof input === 'string'
+    ? input.split(/[\s,;]+/)
+    : [];
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const item of rawItems) {
+    const email = String(item || '').trim().toLowerCase();
+    if (!email || email.length > 200 || !BASIC_EMAIL_RE.test(email)) continue;
+    if (seen.has(email)) continue;
+    seen.add(email);
+    normalized.push(email);
+    if (normalized.length >= 50) break;
+  }
+  return normalized;
+}
+
 export function getPublicAppBaseUrl(): string {
   const envUrl = (import.meta as any).env?.VITE_PUBLIC_APP_URL as string | undefined;
   if (Capacitor.isNativePlatform()) {
@@ -123,6 +144,8 @@ export function toSharedTaskRecord(
   if (task.recurrenceSeriesId) rec.recurrenceSeriesId = task.recurrenceSeriesId;
   if (typeof task.recurrenceIndex === 'number') rec.recurrenceIndex = task.recurrenceIndex;
   if (typeof task.recurrenceTotal === 'number') rec.recurrenceTotal = task.recurrenceTotal;
+  if (typeof task.isAllDay === 'boolean') rec.isAllDay = task.isAllDay;
+  if (task.timezone?.trim()) rec.timezone = task.timezone.trim().slice(0, 100);
   if (task.meetingUrl) rec.meetingUrl = task.meetingUrl;
 
   return rec;
@@ -272,6 +295,8 @@ export function mergeIncomingSharedTasks(params: {
         existing.sharedPermission !== permission ||
         (existing.assignee || '') !== (rt.assignee || '') ||
         (existing.dependsOnPerson || '') !== (rt.dependsOnPerson || '') ||
+        Boolean(existing.isAllDay) !== Boolean(rt.isAllDay) ||
+        (existing.timezone || '') !== (rt.timezone || '') ||
         (existing.meetingUrl || '') !== (rt.meetingUrl || '') ||
         JSON.stringify(existing.tags || []) !== JSON.stringify(rt.tags || []);
 
@@ -295,6 +320,8 @@ export function mergeIncomingSharedTasks(params: {
           recurrenceSeriesId: rt.recurrenceSeriesId,
           recurrenceIndex: rt.recurrenceIndex,
           recurrenceTotal: rt.recurrenceTotal,
+          isAllDay: rt.isAllDay,
+          timezone: rt.timezone,
           meetingUrl: rt.meetingUrl,
           sharedPermission: permission,
           sharedOriginBoardId: rt.originBoardId,
@@ -329,6 +356,8 @@ export function mergeIncomingSharedTasks(params: {
         recurrenceSeriesId: rt.recurrenceSeriesId,
         recurrenceIndex: rt.recurrenceIndex,
         recurrenceTotal: rt.recurrenceTotal,
+        isAllDay: rt.isAllDay,
+        timezone: rt.timezone,
         attachments: [],
         comments: [],
         reminders: [
@@ -414,6 +443,8 @@ export function mergeCollaboratorEditsIntoOwnerTasks(params: {
         current.endDate !== rt.endDate ||
         current.priority !== rt.priority ||
         current.type !== rt.type ||
+        Boolean(current.isAllDay) !== Boolean(rt.isAllDay) ||
+        (current.timezone || '') !== (rt.timezone || '') ||
         JSON.stringify(current.tags || []) !== JSON.stringify(rt.tags || []);
 
       if (changed) {
@@ -424,6 +455,8 @@ export function mergeCollaboratorEditsIntoOwnerTasks(params: {
           status: rt.status,
           startDate: rt.startDate,
           endDate: rt.endDate,
+          isAllDay: rt.isAllDay,
+          timezone: rt.timezone,
           priority: rt.priority,
           type: rt.type,
           tags: rt.tags || [],
@@ -449,6 +482,8 @@ export function mergeCollaboratorEditsIntoOwnerTasks(params: {
         status: rt.status,
         startDate: rt.startDate,
         endDate: rt.endDate,
+        isAllDay: rt.isAllDay,
+        timezone: rt.timezone,
         priority: rt.priority || 'media',
         type: rt.type || 'tarea',
         tags: rt.tags || [],

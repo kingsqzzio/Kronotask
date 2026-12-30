@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Board,
   CustomPriorityDefinition,
@@ -14,6 +14,8 @@ import {
   PlanningPeriodConfig,
   CalendarSyncSettings,
   DEFAULT_CALENDAR_SYNC_SETTINGS,
+  NationalHolidaysConfig,
+  DEFAULT_NATIONAL_HOLIDAYS,
   NotificationScheduleConfig,
   DEFAULT_NOTIFICATION_SCHEDULE,
   TypeNotificationConfig,
@@ -22,6 +24,7 @@ import {
 } from '../types';
 import type { CloudProviderMode } from '../services/cloudSync';
 import { AccountSyncSettingsTab } from './AccountSyncSettingsTab';
+import { HolidaysSettingsTab } from './HolidaysSettingsTab';
 import { ToneSelector } from './ToneSelector';
 import { DEFAULT_TONE_SPEC, formatToneLabel } from '../services/notifications';
 import { LIGHT_THEMES } from '../services/storage';
@@ -34,6 +37,7 @@ import {
   BoardExportPackage,
 } from '../utils/boardTransfer';
 import { triggerIcsDownload } from '../utils/icsParser';
+import { toLocalDateKey } from '../utils/dateTime';
 import { OptionPickerModal } from './OptionPickerModal';
 import { PriorityIcon } from './PriorityIcon';
 import {
@@ -64,6 +68,7 @@ import {
   AlertTriangle,
   History,
   CalendarRange,
+  CalendarOff,
   Bell,
   BellOff,
   Star,
@@ -79,6 +84,7 @@ export type SettingsTabId =
   | 'accounts'
   | 'transfer'
   | 'planning'
+  | 'holidays'
   | 'types'
   | 'priorities'
   | 'tags'
@@ -134,6 +140,9 @@ interface SettingsModalProps {
   onBgToneChange?: (tone: BackgroundTone) => void;
   planningPeriod?: PlanningPeriodConfig;
   onPlanningPeriodChange?: (config: PlanningPeriodConfig) => void;
+  nationalHolidays?: NationalHolidaysConfig;
+  onNationalHolidaysChange?: (config: NationalHolidaysConfig) => void;
+  onRescheduleHolidayTasks?: () => number;
   calendarSyncSettings?: CalendarSyncSettings;
   onCalendarSyncSettingsChange?: (settings: CalendarSyncSettings) => void;
   onRunManualCalendarSync?: (overrideSettings?: CalendarSyncSettings) => Promise<void>;
@@ -196,6 +205,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onBgToneChange,
   planningPeriod = { enabled: false, startDate: '', endDate: '', name: 'Plan Actual' },
   onPlanningPeriodChange,
+  nationalHolidays = DEFAULT_NATIONAL_HOLIDAYS,
+  onNationalHolidaysChange,
+  onRescheduleHolidayTasks,
   calendarSyncSettings = DEFAULT_CALENDAR_SYNC_SETTINGS,
   onCalendarSyncSettingsChange,
   onRunManualCalendarSync,
@@ -217,6 +229,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [mobileView, setMobileView] = useState<'menu' | 'detail'>(initialMobileView || 'menu');
   const [settingsSearch, setSettingsSearch] = useState('');
   const [expandedTypeNotifId, setExpandedTypeNotifId] = useState<string | null>(null);
+  const holidaysPendingCommitRef = useRef<(() => boolean) | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -358,6 +371,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           planningPeriod,
           notificationSchedule,
           calendarSyncSettings,
+          nationalHolidays,
         },
         { includeCompleted: true }
       );
@@ -383,6 +397,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       planningPeriod,
       notificationSchedule,
       calendarSyncSettings,
+      nationalHolidays,
     };
     if (selectedExportBoardId === 'all') {
       return exportBoardToChronoTaskFile('all', boards, allTasks, tags, types, priorities, extraCfg);
@@ -401,15 +416,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const getExportSlug = () => {
+    const todayKey = toLocalDateKey(new Date());
     if (selectedExportBoardId === 'all') {
-      return `taskings-respaldo-${new Date().toISOString().slice(0, 10)}`;
+      return `taskings-respaldo-${todayKey}`;
     }
     const boardToExport = boards.find((b) => b.id === selectedExportBoardId);
     const slug = (boardToExport?.name || 'tablero')
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-|-$/g, '');
-    return `taskings-${slug || 'tablero'}-${new Date().toISOString().slice(0, 10)}`;
+    return `taskings-${slug || 'tablero'}-${todayKey}`;
   };
 
   const handleDownloadIcs = async (share = false) => {
@@ -634,6 +650,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       accentClass: 'text-sky-600',
       iconBgClass: 'bg-sky-500/12 text-sky-600',
       statusText: planningPeriod?.enabled ? 'Activo' : undefined,
+    },
+    {
+      id: 'holidays',
+      group: 'workspace',
+      label: 'Feriados Nacionales',
+      description: 'Cargar y editar feriados para mover tareas al siguiente día hábil',
+      icon: CalendarOff,
+      accentClass: 'text-rose-600',
+      iconBgClass: 'bg-rose-500/12 text-rose-600',
+      statusText:
+        nationalHolidays?.enabled && nationalHolidays.holidays.length > 0
+          ? `${nationalHolidays.holidays.length}`
+          : undefined,
     },
     {
       id: 'types',
@@ -2173,6 +2202,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
             )}
 
+            {/* TAB: NATIONAL HOLIDAYS */}
+            {activeTab === 'holidays' && (
+              <HolidaysSettingsTab
+                config={nationalHolidays}
+                allTasks={allTasks}
+                boards={boards}
+                onChange={(next) => onNationalHolidaysChange?.(next)}
+                onRescheduleAffectedTasks={() => onRescheduleHolidayTasks?.() || 0}
+                commitPendingBulkRef={holidaysPendingCommitRef}
+              />
+            )}
+
             {/* TAB: PLANNING PERIOD */}
             {activeTab === 'planning' && (() => {
               const currentPlan = planningPeriod || {
@@ -3013,7 +3054,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="hidden md:flex items-center justify-end px-6 py-3 border-t border-slate-200/80 bg-slate-50/60 shrink-0">
             <button
               type="button"
-              onClick={onClose}
+              onClick={() => {
+                if (activeTab === 'holidays') {
+                  holidaysPendingCommitRef.current?.();
+                }
+                onClose();
+              }}
               className="min-h-[40px] px-5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold cursor-pointer transition-colors"
             >
               Listo

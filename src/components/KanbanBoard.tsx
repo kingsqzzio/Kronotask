@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { TaskItem, TaskStatus, CustomTag, TimeColorLevel, Board, CustomPriorityDefinition, BackgroundTone } from '../types';
 import { TaskCard } from './TaskCard';
 import {
@@ -122,59 +122,70 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
     }
   };
 
-  const getFilteredTasksForColumn = (status: TaskStatus) => {
-    const colTasks = tasks.filter((t) => {
-      if (t.status !== status) return false;
+  const boardById = useMemo(() => {
+    const map = new Map<string, Board>();
+    allBoards?.forEach((b) => map.set(b.id, b));
+    return map;
+  }, [allBoards]);
 
-      // Filter by color level if selected
+  const tasksByColumn = useMemo(() => {
+    const buckets: Record<TaskStatus, TaskItem[]> = {
+      todo: [],
+      in_progress: [],
+      waiting: [],
+      in_review: [],
+      done: [],
+    };
+    const nowMs = Date.now();
+    const q = searchQuery.trim().toLowerCase();
+
+    for (const t of tasks) {
+      const col = buckets[t.status];
+      if (!col) continue;
+
       if (filterColor !== 'all') {
-        const timeCalc = calculateTimeLevel(t.startDate, t.endDate, Date.now(), t.status === 'done');
-        if (timeCalc.level !== filterColor) return false;
+        const timeCalc = calculateTimeLevel(t.startDate, t.endDate, nowMs, t.status === 'done');
+        if (timeCalc.level !== filterColor) continue;
       }
 
-      // Search query filter
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
+      if (q) {
         const matchTitle = t.title.toLowerCase().includes(q);
         const matchDesc = t.description?.toLowerCase().includes(q);
         const matchAssignee = t.assignee?.toLowerCase().includes(q);
         const matchDep = t.dependsOnPerson?.toLowerCase().includes(q);
         const matchTags = t.tags.some((tag) => tag.toLowerCase().includes(q));
-        if (!matchTitle && !matchDesc && !matchAssignee && !matchDep && !matchTags) return false;
+        if (!matchTitle && !matchDesc && !matchAssignee && !matchDep && !matchTags) continue;
       }
 
-      // Priority filter
-      if (filterPriority !== 'all' && t.priority !== filterPriority) return false;
+      if (filterPriority !== 'all' && t.priority !== filterPriority) continue;
+      if (filterType !== 'all' && t.type !== filterType) continue;
+      if (filterTag !== 'all' && !t.tags.includes(filterTag)) continue;
 
-      // Type filter
-      if (filterType !== 'all' && t.type !== filterType) return false;
-
-      // Tag filter
-      if (filterTag !== 'all' && !t.tags.includes(filterTag)) return false;
-
-      // Assignee filter
       if (filterAssignee !== 'all') {
         const normalized = (t.assignee || '').trim();
         const dep = (t.dependsOnPerson || '').trim();
         if (filterAssignee === '__unassigned__') {
-          if (normalized || dep) return false;
+          if (normalized || dep) continue;
         } else if (normalized !== filterAssignee && dep !== filterAssignee) {
-          return false;
+          continue;
         }
       }
 
-      return true;
-    });
+      col.push(t);
+    }
 
-    return sortTasksByPriorityAndUrgency(colTasks, allPriorities);
-  };
+    for (const colDef of ACTIVE_COLUMNS) {
+      buckets[colDef.id] = sortTasksByPriorityAndUrgency(buckets[colDef.id], allPriorities, nowMs);
+    }
+    return buckets;
+  }, [tasks, filterColor, searchQuery, filterPriority, filterType, filterTag, filterAssignee, allPriorities]);
 
   return (
     <div className="w-full">
       {/* Mobile Column Navigation: ONLY ICONS + BADGES (sleek, modern design) */}
       <div className="md:hidden grid grid-cols-4 gap-1.5 pb-2 mb-2.5">
         {ACTIVE_COLUMNS.map((col) => {
-          const count = getFilteredTasksForColumn(col.id).length;
+          const count = tasksByColumn[col.id].length;
           const isActive = mobileActiveCol === col.id;
           const IconComp = col.icon;
           return (
@@ -204,7 +215,7 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
       {/* Kanban Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 items-start">
         {ACTIVE_COLUMNS.map((col) => {
-          const colTasks = getFilteredTasksForColumn(col.id);
+          const colTasks = tasksByColumn[col.id];
           const isDragOver = draggedOverCol === col.id;
           const isMobileVisible = mobileActiveCol === col.id;
           const IconComp = col.icon;
@@ -269,11 +280,11 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
                     </button>
                   </div>
                 ) : (
-                  colTasks.map((task, idx) => {
-                    const taskBoard = allBoards?.find((b) => b.id === task.boardId);
+                  colTasks.map((task) => {
+                    const taskBoard = boardById.get(task.boardId);
                     return (
                       <TaskCard
-                        key={`${task.id}-${idx}`}
+                        key={task.id}
                         task={task}
                         allTags={allTags}
                         board={taskBoard}

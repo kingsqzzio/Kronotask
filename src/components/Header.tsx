@@ -1,7 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { UserProfile, LightThemeConfig, BackgroundTone, CloudBackupSnapshot } from '../types';
-import { getLastKnownEmail } from '../services/firebase';
 import {
   User,
   TrendingUp,
@@ -18,16 +17,12 @@ import {
   History,
   Zap,
   RefreshCw,
-  Mail,
-  LogIn,
-  X,
 } from 'lucide-react';
 
 interface HeaderProps {
   currentUser: UserProfile | null;
   isKingsHubDelegated?: boolean;
   onGoogleSignIn: () => void;
-  onConnectEmail?: (email: string) => void;
   onLogout: () => void;
   isLoggingIn: boolean;
   onOpenReports: () => void;
@@ -56,7 +51,6 @@ export const Header: React.FC<HeaderProps> = ({
   currentUser,
   isKingsHubDelegated = false,
   onGoogleSignIn,
-  onConnectEmail,
   onLogout,
   isLoggingIn,
   onOpenReports,
@@ -81,8 +75,6 @@ export const Header: React.FC<HeaderProps> = ({
   realtimeStatus = 'connected',
 }) => {
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState(false);
-  const [isEmailModalOpen, setIsEmailModalOpen] = useState(false);
-  const [manualEmailInput, setManualEmailInput] = useState(() => getLastKnownEmail());
   const profileMenuRef = useRef<HTMLDivElement>(null);
 
   // Formatter for display of last backup date and time (e.g., "04 nov, 09:54")
@@ -239,20 +231,6 @@ export const Header: React.FC<HeaderProps> = ({
                           </svg>
                           {isLoggingIn ? 'Iniciando sesión...' : 'Iniciar Sesión con Google'}
                         </button>
-
-                        {onConnectEmail && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setIsProfileMenuOpen(false);
-                              setIsEmailModalOpen(true);
-                            }}
-                            className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 text-[11px] font-semibold text-blue-600 bg-blue-50/80 hover:bg-blue-100 rounded-xl transition-colors cursor-pointer"
-                          >
-                            <Mail className="w-3.5 h-3.5" />
-                            <span>Conectar cuenta Google por correo</span>
-                          </button>
-                        )}
                       </div>
                     )}
                   </div>
@@ -524,77 +502,6 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
         </div>
       </div>
-
-      {/* Modal para conectar cuenta Google por correo directamente */}
-      {isEmailModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
-          <div className="bg-white rounded-2xl max-w-sm w-full p-5 shadow-2xl border border-slate-200 space-y-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <div className="p-2 rounded-xl bg-blue-50 text-blue-600">
-                  <Mail className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-sm font-bold text-slate-900">Conectar Cuenta Google</h3>
-                  <p className="text-[11px] text-slate-500">Sincronización en vivo con la nube</p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsEmailModalOpen(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Ingresa el correo Gmail de tu cuenta para conectar este dispositivo y sincronizar tus tareas y tableros en tiempo real con la nube:
-            </p>
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (manualEmailInput.trim() && onConnectEmail) {
-                  onConnectEmail(manualEmailInput.trim());
-                  setIsEmailModalOpen(false);
-                }
-              }}
-              className="space-y-3"
-            >
-              <div>
-                <input
-                  type="email"
-                  required
-                  value={manualEmailInput}
-                  onChange={(e) => setManualEmailInput(e.target.value)}
-                  placeholder="ejemplo@gmail.com"
-                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all"
-                  autoFocus
-                />
-              </div>
-
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsEmailModalOpen(false)}
-                  className="flex-1 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors cursor-pointer"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={!manualEmailInput.trim()}
-                  className="flex-1 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-xl shadow-2xs transition-all cursor-pointer flex items-center justify-center gap-1.5"
-                >
-                  <LogIn className="w-3.5 h-3.5" />
-                  <span>Conectar</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
     </header>
   );
 };

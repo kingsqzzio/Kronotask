@@ -11,6 +11,11 @@ export interface RecurrenceRule {
   interval: number;
   unit: RecurrenceUnit;
   weekDays?: number[]; // [1, 2, 4, 5] (1=Monday, 2=Tuesday, 3=Wednesday, 4=Thursday, 5=Friday, 6=Saturday, 0=Sunday)
+  byMonthDay?: number[]; // RFC 5545 BYMONTHDAY (1..31 or -31..-1)
+  byMonth?: number[]; // RFC 5545 BYMONTH (1..12)
+  bySetPos?: number[]; // RFC 5545 BYSETPOS (e.g. [-1] for last matching day in period)
+  wkst?: number; // RFC 5545 WKST (0=SU .. 6=SA, defaults to 1=MO)
+  excludedDates?: string[]; // Local YYYY-MM-DD EXDATE keys excluded from the rule
   nextTriggerDate?: string;
   endCondition?: 'never' | 'until_date' | 'count';
   repeatUntilDate?: string;
@@ -131,6 +136,9 @@ export interface TaskItem {
   externalCalendarId?: string;
   externalCalendarName?: string;
   meetingUrl?: string;
+  isAllDay?: boolean;
+  timezone?: string;
+  isHolidayTask?: boolean;
   lastSyncedAt?: string;
   sharedSourceId?: string;
   sharedOriginTaskId?: string;
@@ -149,11 +157,13 @@ export type SharedBoardSubscriptionTargetMode = 'single_board' | 'per_origin_boa
 export interface SharedBoardConfig {
   shareId: string;
   ownerKey: string;
+  ownerUid?: string;
   ownerName: string;
   scope: SharedBoardScope;
   sourceBoardId: string;
   sourceBoardName: string;
   permission: SharedBoardPermission;
+  allowedEditorEmails?: string[];
   feedToken: string;
   active: boolean;
   createdAt: string;
@@ -178,6 +188,8 @@ export interface SharedTaskRecord {
   recurrenceSeriesId?: string;
   recurrenceIndex?: number;
   recurrenceTotal?: number;
+  isAllDay?: boolean;
+  timezone?: string;
   meetingUrl?: string;
   updatedBy: string;
   createdAt: string;
@@ -266,6 +278,7 @@ export interface ImportBoardAction {
     planningPeriod?: PlanningPeriodConfig;
     notificationSchedule?: NotificationScheduleConfig;
     calendarSyncSettings?: CalendarSyncSettings;
+    nationalHolidays?: NationalHolidaysConfig;
   };
   suffix?: string;
 }
@@ -382,6 +395,28 @@ export const DEFAULT_CALENDAR_SYNC_SETTINGS: CalendarSyncSettings = {
   },
 };
 
+export interface NationalHoliday {
+  id: string;
+  date: string; // YYYY-MM-DD
+  name: string;
+  recurringYearly?: boolean; // Si es true, se aplica todos los años en el mismo MM-DD
+}
+
+export interface NationalHolidaysConfig {
+  enabled: boolean;
+  autoShiftEnabled: boolean; // Si es true, tareas/recurrencias en feriado se mueven al siguiente día hábil
+  showAsTasks?: boolean; // Si es true, cada feriado se muestra como tarea de todo el día para marcarlo como listo
+  holidayTaskBoardId?: string; // Tablero donde se crean las tareas de feriado (visible también en Maestro)
+  holidays: NationalHoliday[];
+}
+
+export const DEFAULT_NATIONAL_HOLIDAYS: NationalHolidaysConfig = {
+  enabled: true,
+  autoShiftEnabled: true,
+  showAsTasks: true,
+  holidays: [],
+};
+
 export interface CloudBackupSnapshot {
   id: string;
   createdAt: string;
@@ -402,6 +437,7 @@ export interface CloudBackupSnapshot {
     planningPeriod?: PlanningPeriodConfig;
     notificationSchedule?: NotificationScheduleConfig;
     calendarSyncSettings?: CalendarSyncSettings;
+    nationalHolidays?: NationalHolidaysConfig;
     sharedBoards?: SharedBoardConfig[];
     sharedSubscriptions?: SharedBoardSubscription[];
     currentBoardId?: string;

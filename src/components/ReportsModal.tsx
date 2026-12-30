@@ -10,6 +10,7 @@ import {
   WeeklyComplianceStat,
 } from '../services/reports';
 import { calculateTimeLevel } from '../utils/timeColor';
+import { toLocalDateKey } from '../utils/dateTime';
 import {
   X,
   FileSpreadsheet,
@@ -112,8 +113,8 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
       const end = new Date(now);
       end.setHours(23, 59, 59, 999);
       setDateRange({ preset: '7d', startDate: start.toISOString(), endDate: end.toISOString() });
-      setCustomStart(start.toISOString().slice(0, 10));
-      setCustomEnd(end.toISOString().slice(0, 10));
+      setCustomStart(toLocalDateKey(start));
+      setCustomEnd(toLocalDateKey(end));
       return;
     }
     if (preset === '30d') {
@@ -123,24 +124,24 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
       const end = new Date(now);
       end.setHours(23, 59, 59, 999);
       setDateRange({ preset: '30d', startDate: start.toISOString(), endDate: end.toISOString() });
-      setCustomStart(start.toISOString().slice(0, 10));
-      setCustomEnd(end.toISOString().slice(0, 10));
+      setCustomStart(toLocalDateKey(start));
+      setCustomEnd(toLocalDateKey(end));
       return;
     }
     if (preset === 'this_month') {
       const start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
       const end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
       setDateRange({ preset: 'this_month', startDate: start.toISOString(), endDate: end.toISOString() });
-      setCustomStart(start.toISOString().slice(0, 10));
-      setCustomEnd(end.toISOString().slice(0, 10));
+      setCustomStart(toLocalDateKey(start));
+      setCustomEnd(toLocalDateKey(end));
       return;
     }
     if (preset === 'last_month') {
       const start = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0);
       const end = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
       setDateRange({ preset: 'last_month', startDate: start.toISOString(), endDate: end.toISOString() });
-      setCustomStart(start.toISOString().slice(0, 10));
-      setCustomEnd(end.toISOString().slice(0, 10));
+      setCustomStart(toLocalDateKey(start));
+      setCustomEnd(toLocalDateKey(end));
       return;
     }
     if (preset === 'custom') {

@@ -31,6 +31,114 @@ interface CachedTokenIdentity {
 }
 
 const verifiedTokenCache = new Map<string, CachedTokenIdentity>();
+const MAX_VERIFIED_TOKEN_CACHE = 500;
+const MAX_MINTED_TOKEN_CACHE = 500;
+const MAX_ICS_FEED_CACHE = 300;
+const MAX_RATE_LIMIT_ENTRIES = 10_000;
+
+function setBoundedCache<K, V>(
+  cache: Map<K, V>,
+  key: K,
+  value: V,
+  maxSize: number,
+  getExpiry?: (entry: V) => number
+): void {
+  const now = Date.now();
+  if (cache.has(key)) {
+    cache.delete(key);
+  }
+  if (cache.size >= maxSize && getExpiry) {
+    for (const [existingKey, existingVal] of cache.entries()) {
+      if (getExpiry(existingVal) <= now) {
+        cache.delete(existingKey);
+      }
+      if (cache.size < maxSize) break;
+    }
+  }
+  while (cache.size >= maxSize) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+  cache.set(key, value);
+}
+
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a).digest();
+  const digestB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+async function fetchWithTimeoutServer(
+  input: string | URL,
+  init: RequestInit = {},
+  timeoutMs = 8_000
+): Promise<globalThis.Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, {
+      ...init,
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+interface RateLimitBucket {
+  count: number;
+  resetAt: number;
+}
+
+function createIpRateLimiter(options: {
+  windowMs: number;
+  max: number;
+  keyPrefix: string;
+  message: string;
+  asText?: boolean;
+}) {
+  const buckets = new Map<string, RateLimitBucket>();
+
+  return (req: Request, res: Response): boolean => {
+    const now = Date.now();
+    const rawIp = String(req.ip || req.socket.remoteAddress || 'unknown').trim() || 'unknown';
+    const key = `${options.keyPrefix}:${rawIp}`;
+
+    const existing = buckets.get(key);
+    if (!existing || existing.resetAt <= now) {
+      if (buckets.size >= MAX_RATE_LIMIT_ENTRIES) {
+        for (const [k, b] of buckets.entries()) {
+          if (b.resetAt <= now) {
+            buckets.delete(k);
+          }
+          if (buckets.size < MAX_RATE_LIMIT_ENTRIES) break;
+        }
+        while (buckets.size >= MAX_RATE_LIMIT_ENTRIES) {
+          const oldest = buckets.keys().next().value;
+          if (oldest === undefined) break;
+          buckets.delete(oldest);
+        }
+      }
+      buckets.set(key, { count: 1, resetAt: now + options.windowMs });
+      return true;
+    }
+
+    if (existing.count >= options.max) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      if (options.asText) {
+        res.status(429).type('text/plain').send(options.message);
+      } else {
+        res.status(429).json({ ok: false, error: options.message });
+      }
+      return false;
+    }
+
+    existing.count += 1;
+    return true;
+  };
+}
 
 function loadFirebaseAppletConfig(): FirebaseAppletConfig {
   const candidates = [
@@ -223,7 +331,13 @@ async function mintNativeSupabaseSessionToken(
         expiresAtMs,
         authMode: 'native',
       };
-      mintedSupabaseTokenCache.set(canonicalKey, entry);
+      setBoundedCache(
+        mintedSupabaseTokenCache,
+        canonicalKey,
+        entry,
+        MAX_MINTED_TOKEN_CACHE,
+        (e) => e.expiresAtMs
+      );
       return entry;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
@@ -238,15 +352,37 @@ async function mintNativeSupabaseSessionToken(
   return { entry, error: lastError || undefined };
 }
 
+function getConfiguredPublicHosts(): Set<string> {
+  const hosts = new Set<string>();
+  const rawUrls = [
+    process.env.VITE_PUBLIC_APP_URL,
+    process.env.APP_URL,
+    ...(String(process.env.ALLOWED_ORIGINS || '').split(',')),
+  ];
+  for (const raw of rawUrls) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`);
+      if (parsed.host) hosts.add(parsed.host.toLowerCase());
+    } catch {
+      // ignore invalid origin entries
+    }
+  }
+  return hosts;
+}
+
 function isAllowedOriginHost(originHost: string, requestHost: string): boolean {
+  const configuredHosts = getConfiguredPublicHosts();
   return (
     (Boolean(requestHost) && originHost === requestHost) ||
+    configuredHosts.has(originHost) ||
     originHost === 'localhost' ||
     originHost.startsWith('localhost:') ||
     originHost === '127.0.0.1' ||
+    originHost.startsWith('127.0.0.1:') ||
     originHost.endsWith('.kings.qzz.io') ||
-    originHost === 'kings.qzz.io' ||
-    originHost.endsWith('.run.app')
+    originHost === 'kings.qzz.io'
   );
 }
 
@@ -279,7 +415,13 @@ function applyAllowlistedCors(req: Request, res: Response): boolean {
 
 function validateMutationOrigin(req: Request): boolean {
   const origin = req.header('origin');
-  if (!origin) return true;
+  if (!origin) {
+    const hasAuthHeader = Boolean((req.header('authorization') || '').trim());
+    const hasVerifiedKingsProxy = Boolean(
+      (req as Request & { kingsUser?: { id: string; email: string; role: string } | null }).kingsUser
+    );
+    return hasAuthHeader || hasVerifiedKingsProxy;
+  }
   try {
     const parsed = new URL(origin);
     if (parsed.protocol === 'capacitor:') return true;
@@ -288,7 +430,7 @@ function validateMutationOrigin(req: Request): boolean {
       .split(',')[0]
       .trim()
       .toLowerCase();
-    if (!requestHost) return true;
+    if (!requestHost) return false;
     return isAllowedOriginHost(originHost, requestHost);
   } catch {
     return false;
@@ -296,6 +438,109 @@ function validateMutationOrigin(req: Request): boolean {
 }
 
 async function resolveAuthenticatedAccount(req: Request): Promise<AuthenticatedAccount | null> {
+  const authHeader = (req.header('authorization') || '').trim();
+  if (authHeader) {
+    if (!authHeader.toLowerCase().startsWith('bearer ')) {
+      return null;
+    }
+
+    const token = authHeader.slice(7).trim();
+    if (!token || token.length < 20) return null;
+
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const cached = verifiedTokenCache.get(tokenHash);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.account;
+    }
+
+    const fbConfig = loadFirebaseAppletConfig();
+    if (fbConfig.apiKey) {
+      try {
+        const lookupRes = await fetchWithTimeoutServer(
+          `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(fbConfig.apiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ idToken: token }),
+          },
+          8_000
+        );
+        if (lookupRes.ok) {
+          const lookupData = (await lookupRes.json()) as {
+            users?: Array<{ localId?: string; email?: string; displayName?: string }>;
+          };
+          const user = lookupData.users?.[0];
+          if (user && (user.email || user.localId)) {
+            const email = (user.email || user.localId || '').trim();
+            const account: AuthenticatedAccount = {
+              key: email.toLowerCase(),
+              email,
+              displayName: user.displayName || email.split('@')[0] || 'Usuario',
+            };
+            setBoundedCache(
+              verifiedTokenCache,
+              tokenHash,
+              {
+                account,
+                expiresAt: Date.now() + 5 * 60 * 1000,
+              },
+              MAX_VERIFIED_TOKEN_CACHE,
+              (e) => e.expiresAt
+            );
+            return account;
+          }
+        }
+      } catch {
+        // Fallback to Google tokeninfo below
+      }
+    }
+
+    try {
+      const infoRes = await fetchWithTimeoutServer(
+        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(token)}`,
+        {},
+        8_000
+      );
+      if (infoRes.ok) {
+        const info = (await infoRes.json()) as {
+          email?: string;
+          sub?: string;
+          name?: string;
+          aud?: string;
+        };
+        const allowedPrefix = fbConfig.oAuthClientId?.split('-')[0] || '';
+        const audValid =
+          !fbConfig.oAuthClientId ||
+          info.aud === fbConfig.oAuthClientId ||
+          (allowedPrefix && typeof info.aud === 'string' && info.aud.startsWith(`${allowedPrefix}-`));
+
+        if (audValid && (info.email || info.sub)) {
+          const email = (info.email || info.sub || '').trim();
+          const account: AuthenticatedAccount = {
+            key: email.toLowerCase(),
+            email,
+            displayName: info.name || email.split('@')[0] || 'Usuario',
+          };
+          setBoundedCache(
+            verifiedTokenCache,
+            tokenHash,
+            {
+              account,
+              expiresAt: Date.now() + 5 * 60 * 1000,
+            },
+            MAX_VERIFIED_TOKEN_CACHE,
+            (e) => e.expiresAt
+          );
+          return account;
+        }
+      }
+    } catch {
+      // Unauthorized
+    }
+
+    return null;
+  }
+
   const kingsUser = (req as Request & { kingsUser?: { id: string; email: string; role: string } | null }).kingsUser;
   if (kingsUser && (kingsUser.email || kingsUser.id)) {
     const email = (kingsUser.email || kingsUser.id).trim();
@@ -304,90 +549,6 @@ async function resolveAuthenticatedAccount(req: Request): Promise<AuthenticatedA
       email,
       displayName: email.split('@')[0] || 'Usuario',
     };
-  }
-
-  const authHeader = (req.header('authorization') || '').trim();
-  if (!authHeader.toLowerCase().startsWith('bearer ')) {
-    return null;
-  }
-
-  const token = authHeader.slice(7).trim();
-  if (!token || token.length < 20) return null;
-
-  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-  const cached = verifiedTokenCache.get(tokenHash);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.account;
-  }
-
-  const fbConfig = loadFirebaseAppletConfig();
-  if (fbConfig.apiKey) {
-    try {
-      const lookupRes = await fetch(
-        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(fbConfig.apiKey)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ idToken: token }),
-        }
-      );
-      if (lookupRes.ok) {
-        const lookupData = (await lookupRes.json()) as {
-          users?: Array<{ localId?: string; email?: string; displayName?: string }>;
-        };
-        const user = lookupData.users?.[0];
-        if (user && (user.email || user.localId)) {
-          const email = (user.email || user.localId || '').trim();
-          const account: AuthenticatedAccount = {
-            key: email.toLowerCase(),
-            email,
-            displayName: user.displayName || email.split('@')[0] || 'Usuario',
-          };
-          verifiedTokenCache.set(tokenHash, {
-            account,
-            expiresAt: Date.now() + 5 * 60 * 1000,
-          });
-          return account;
-        }
-      }
-    } catch {
-      // Fallback to Google tokeninfo below
-    }
-  }
-
-  try {
-    const infoRes = await fetch(
-      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(token)}`
-    );
-    if (infoRes.ok) {
-      const info = (await infoRes.json()) as {
-        email?: string;
-        sub?: string;
-        name?: string;
-        aud?: string;
-      };
-      const allowedPrefix = fbConfig.oAuthClientId?.split('-')[0] || '';
-      const audValid =
-        !fbConfig.oAuthClientId ||
-        info.aud === fbConfig.oAuthClientId ||
-        (allowedPrefix && typeof info.aud === 'string' && info.aud.startsWith(`${allowedPrefix}-`));
-
-      if (audValid && (info.email || info.sub)) {
-        const email = (info.email || info.sub || '').trim();
-        const account: AuthenticatedAccount = {
-          key: email.toLowerCase(),
-          email,
-          displayName: info.name || email.split('@')[0] || 'Usuario',
-        };
-        verifiedTokenCache.set(tokenHash, {
-          account,
-          expiresAt: Date.now() + 5 * 60 * 1000,
-        });
-        return account;
-      }
-    }
-  } catch {
-    // Unauthorized
   }
 
   return null;
@@ -413,12 +574,26 @@ function isDisallowedIpAddress(ip: string): boolean {
   }
   if (version === 6) {
     if (normalized === '::' || normalized === '::1') return true;
-    if (normalized.startsWith('fe80:') || normalized.startsWith('fc') || normalized.startsWith('fd')) {
+    if (/^fe[89ab][0-9a-f]:/i.test(normalized) || /^f[cd]/i.test(normalized) || /^ff/i.test(normalized)) {
       return true;
     }
     return false;
   }
   return true;
+}
+
+function sanitizeIcsExternalUrl(rawUrl?: string): string {
+  const cleaned = String(rawUrl || '').replace(/[\r\n]+/g, '').trim().slice(0, 2000);
+  if (!cleaned) return '';
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return '';
+    }
+    return parsed.toString();
+  } catch {
+    return '';
+  }
 }
 
 async function assertPublicExternalUrl(rawUrl: string): Promise<URL> {
@@ -436,6 +611,10 @@ async function assertPublicExternalUrl(rawUrl: string): Promise<URL> {
 
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error('Solo se permiten URLs http, https o webcal para feeds .ics.');
+  }
+
+  if (parsed.port && parsed.port !== '80' && parsed.port !== '443') {
+    throw new Error('Puerto no permitido para feeds .ics externos.');
   }
 
   if (parsed.username || parsed.password) {
@@ -630,6 +809,32 @@ const icsFeedCache = new Map<string, { icsBody: string; expiresAt: number }>();
 const ICS_CACHE_TTL_MS = 15 * 1000;
 
 export function registerCalendarRoutes(app: Express): void {
+  const supabaseConfigLimiter = createIpRateLimiter({
+    windowMs: 60_000,
+    max: 60,
+    keyPrefix: 'supa_cfg',
+    message: 'Demasiadas solicitudes de configuración. Intenta en un minuto.',
+  });
+  const supabaseTokenLimiter = createIpRateLimiter({
+    windowMs: 60_000,
+    max: 20,
+    keyPrefix: 'supa_tok',
+    message: 'Demasiados intentos de autenticación. Espera un minuto.',
+  });
+  const icsSharedFeedLimiter = createIpRateLimiter({
+    windowMs: 60_000,
+    max: 60,
+    keyPrefix: 'ics_shared',
+    message: 'Demasiadas solicitudes al feed compartido. Intenta en un minuto.',
+    asText: true,
+  });
+  const icsFetchLimiter = createIpRateLimiter({
+    windowMs: 60_000,
+    max: 15,
+    keyPrefix: 'ics_fetch',
+    message: 'Has alcanzado el límite temporal de importación .ics. Espera un minuto.',
+  });
+
   const registerBoth = (
     method: 'get' | 'post' | 'options',
     subpath: string,
@@ -653,14 +858,12 @@ export function registerCalendarRoutes(app: Express): void {
       res.status(403).json({ ok: false, configured: false });
       return;
     }
+    if (!supabaseConfigLimiter(req, res)) return;
     const { url, anonKey } = getSupabasePublicConfigServer();
     res.setHeader('Cache-Control', 'no-store');
     res.status(200).json({
       ok: true,
       configured: Boolean(url && anonKey),
-      hasServiceKey: Boolean(getSupabaseAdminKeyServer()),
-      hasJwtSecret: Boolean(String(process.env.SUPABASE_JWT_SECRET || '').trim()),
-      serviceName: process.env.RENDER_SERVICE_NAME || undefined,
       url,
       anonKey,
     });
@@ -680,6 +883,7 @@ export function registerCalendarRoutes(app: Express): void {
       res.status(403).json({ ok: false, error: 'Origen no autorizado.' });
       return;
     }
+    if (!supabaseTokenLimiter(req, res)) return;
 
     const account = await resolveAuthenticatedAccount(req);
     if (!account) {
@@ -700,7 +904,6 @@ export function registerCalendarRoutes(app: Express): void {
         ok: true,
         configured: true,
         authMode: 'native',
-        serviceName: process.env.RENDER_SERVICE_NAME || undefined,
         token: nativeMint.entry.token,
         userKey: canonicalKey,
         expiresAt: nativeMint.entry.expiresAtMs,
@@ -716,7 +919,6 @@ export function registerCalendarRoutes(app: Express): void {
       res.status(503).json({
         ok: false,
         configured: false,
-        serviceName: process.env.RENDER_SERVICE_NAME || undefined,
         error: nativeMint.error
           ? `No se pudo emitir sesión nativa en Supabase (${nativeMint.error}) y falta SUPABASE_JWT_SECRET.`
           : 'Falta SUPABASE_SECRET_KEY o SUPABASE_JWT_SECRET en las variables del servidor.',
@@ -744,7 +946,6 @@ export function registerCalendarRoutes(app: Express): void {
       ok: true,
       configured: true,
       authMode: 'legacy',
-      serviceName: process.env.RENDER_SERVICE_NAME || undefined,
       token,
       userKey: canonicalKey,
       expiresAt: exp * 1000,
@@ -755,6 +956,7 @@ export function registerCalendarRoutes(app: Express): void {
 
   // GET Public live .ics feed for a shared KronoTask board or Master board (active pending tasks only)
   registerBoth('get', '/api/calendar/ics/shared/:shareId', async (req, res) => {
+    if (!icsSharedFeedLimiter(req, res)) return;
     const shareId = String(req.params.shareId || '').trim();
     const token = String(req.query.token || '').trim();
 
@@ -772,7 +974,7 @@ export function registerCalendarRoutes(app: Express): void {
     if (cachedFeed && cachedFeed.expiresAt > Date.now()) {
       res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
       res.setHeader('Content-Disposition', `inline; filename="taskings-${shareId}.ics"`);
-      res.setHeader('Cache-Control', 'public, max-age=15, must-revalidate');
+      res.setHeader('Cache-Control', 'private, max-age=15, must-revalidate');
       res.status(200).send(cachedFeed.icsBody);
       return;
     }
@@ -792,7 +994,8 @@ export function registerCalendarRoutes(app: Express): void {
           .maybeSingle();
 
         if (sbMeta) {
-          if (sbMeta.active !== true || String(sbMeta.feed_token || '') !== token) {
+          const expectedSbToken = String(sbMeta.feed_token || '');
+          if (sbMeta.active !== true || !expectedSbToken || !timingSafeEqualStrings(expectedSbToken, token)) {
             res.status(403).type('text/plain').send('Token inválido o calendario compartido desactivado.');
             return;
           }
@@ -835,9 +1038,10 @@ export function registerCalendarRoutes(app: Express): void {
           fbConfig.projectId
         )}/databases/${encodeURIComponent(dbId)}/documents`;
 
-        const metaResp = await fetch(
+        const metaResp = await fetchWithTimeoutServer(
           `${baseFirestore}/shared_boards/${encodeURIComponent(shareId)}?key=${encodeURIComponent(fbConfig.apiKey)}`,
-          { headers: { Accept: 'application/json' } }
+          { headers: { Accept: 'application/json' } },
+          8_000
         );
         if (!metaResp.ok) {
           res.status(404).type('text/plain').send('Calendario compartido no encontrado o revocado.');
@@ -845,7 +1049,13 @@ export function registerCalendarRoutes(app: Express): void {
         }
 
         metaDoc = unwrapFirestoreDoc(await metaResp.json());
-        if (!metaDoc || metaDoc.active !== true || String(metaDoc.feedToken || '') !== token) {
+        const expectedFbToken = String(metaDoc?.feedToken || '');
+        if (
+          !metaDoc ||
+          metaDoc.active !== true ||
+          !expectedFbToken ||
+          !timingSafeEqualStrings(expectedFbToken, token)
+        ) {
           res.status(403).type('text/plain').send('Token inválido o calendario compartido desactivado.');
           return;
         }
@@ -853,11 +1063,12 @@ export function registerCalendarRoutes(app: Express): void {
         let nextPageToken = '';
         for (let page = 0; page < 4; page++) {
           const pageParam = nextPageToken ? `&pageToken=${encodeURIComponent(nextPageToken)}` : '';
-          const tasksResp = await fetch(
+          const tasksResp = await fetchWithTimeoutServer(
             `${baseFirestore}/shared_boards/${encodeURIComponent(shareId)}/tasks?pageSize=300${pageParam}&key=${encodeURIComponent(
               fbConfig.apiKey
             )}`,
-            { headers: { Accept: 'application/json' } }
+            { headers: { Accept: 'application/json' } },
+            8_000
           );
           if (!tasksResp.ok) break;
           const tasksJson = (await tasksResp.json()) as { documents?: any[]; nextPageToken?: string };
@@ -906,17 +1117,58 @@ export function registerCalendarRoutes(app: Express): void {
             : endDate;
         const originBoardName = String(task.originBoardName || metaDoc.sourceBoardName || 'General');
 
+        const pad = (n: number) => String(n).padStart(2, '0');
+        const toDateKeyServer = (d: Date, tz?: string): string => {
+          const cleanTz = typeof tz === 'string' ? tz.trim() : '';
+          if (cleanTz) {
+            try {
+              const parts = new Intl.DateTimeFormat('en-CA', {
+                timeZone: cleanTz,
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+              }).formatToParts(d);
+              const y = parts.find((p) => p.type === 'year')?.value;
+              const m = parts.find((p) => p.type === 'month')?.value;
+              const day = parts.find((p) => p.type === 'day')?.value;
+              if (y && m && day) return `${y}-${m}-${day}`;
+            } catch {
+              // fallback to UTC date below
+            }
+          }
+          return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+        };
+        const toIcsDateOnlyFromKey = (dateKey: string, extraDays = 0): string => {
+          const [y, m, day] = dateKey.split('-').map(Number);
+          const shifted = new Date(Date.UTC(y || 1970, (m || 1) - 1, (day || 1) + extraDays));
+          return `${shifted.getUTCFullYear()}${pad(shifted.getUTCMonth() + 1)}${pad(shifted.getUTCDate())}`;
+        };
+
         lines.push('BEGIN:VEVENT');
         lines.push(`UID:${escapeIcsTextServer(String(task.id))}@kronotask.app`);
         lines.push(`DTSTAMP:${nowStamp}`);
-        lines.push(`DTSTART:${toIcsUtcServer(safeStart.toISOString())}`);
-        lines.push(`DTEND:${toIcsUtcServer(safeEnd.toISOString())}`);
+        if (task.isAllDay) {
+          const taskTz = typeof task.timezone === 'string' ? task.timezone : undefined;
+          const startKey = toDateKeyServer(safeStart, taskTz);
+          const rawEndKey = toDateKeyServer(safeEnd, taskTz);
+          const inclusiveEndKey = rawEndKey >= startKey ? rawEndKey : startKey;
+          lines.push(`DTSTART;VALUE=DATE:${toIcsDateOnlyFromKey(startKey, 0)}`);
+          lines.push(`DTEND;VALUE=DATE:${toIcsDateOnlyFromKey(inclusiveEndKey, 1)}`);
+          lines.push('X-KRONOTASK-ALLDAY:true');
+        } else {
+          lines.push(`DTSTART:${toIcsUtcServer(safeStart.toISOString())}`);
+          lines.push(`DTEND:${toIcsUtcServer(safeEnd.toISOString())}`);
+        }
+        if (task.timezone) {
+          lines.push(`X-KRONOTASK-TZ:${escapeIcsTextServer(String(task.timezone))}`);
+        }
         lines.push(`SUMMARY:${escapeIcsTextServer(String(task.title || 'Tarea'))}`);
         if (task.description) {
           lines.push(`DESCRIPTION:${escapeIcsTextServer(String(task.description))}`);
         }
-        if (task.meetingUrl) {
-          lines.push(`URL:${String(task.meetingUrl)}`);
+        const safeMeetingUrl = sanitizeIcsExternalUrl(task.meetingUrl);
+        if (safeMeetingUrl) {
+          lines.push(`URL:${safeMeetingUrl}`);
         }
         lines.push('STATUS:CONFIRMED');
         lines.push(`CATEGORIES:${escapeIcsTextServer(originBoardName)}`);
@@ -938,17 +1190,23 @@ export function registerCalendarRoutes(app: Express): void {
 
       lines.push('END:VCALENDAR');
       const icsBody = lines.map(foldIcsLineServer).join('\r\n') + '\r\n';
-      icsFeedCache.set(cacheKey, { icsBody, expiresAt: Date.now() + ICS_CACHE_TTL_MS });
+      setBoundedCache(
+        icsFeedCache,
+        cacheKey,
+        { icsBody, expiresAt: Date.now() + ICS_CACHE_TTL_MS },
+        MAX_ICS_FEED_CACHE,
+        (e) => e.expiresAt
+      );
 
       res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
       res.setHeader('Content-Disposition', `inline; filename="taskings-${shareId}.ics"`);
-      res.setHeader('Cache-Control', 'public, max-age=15, must-revalidate');
+      res.setHeader('Cache-Control', 'private, max-age=15, must-revalidate');
       res.status(200).send(icsBody);
-    } catch (err) {
+    } catch {
       res
         .status(500)
         .type('text/plain')
-        .send(err instanceof Error ? err.message : 'Error generando el feed .ics.');
+        .send('Error generando el feed .ics.');
     }
   });
 
@@ -958,6 +1216,7 @@ export function registerCalendarRoutes(app: Express): void {
       res.status(403).json({ error: 'Origen no autorizado.' });
       return;
     }
+    if (!icsFetchLimiter(req, res)) return;
 
     const account = await resolveAuthenticatedAccount(req);
     if (!account) {

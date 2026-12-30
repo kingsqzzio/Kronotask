@@ -20,6 +20,15 @@ import {
   getFuturePendingSeriesTasks,
   getSeriesEarliestPendingTask,
 } from '../utils/recurrence';
+import {
+  addCalendarMonthsLocal,
+  addCalendarYearsLocal,
+  getLocalIanaTimeZone,
+  parseLocalDateKey,
+  safeParseDate,
+  toDateKeyInTimeZone,
+} from '../utils/dateTime';
+import { getHolidayForDate, getNextBusinessDay } from '../utils/holidays';
 import { ConfirmationModal } from './ConfirmationModal';
 import { checkTaskCollisionWithExisting } from '../utils/collisionUtils';
 import { OptionPickerModal } from './OptionPickerModal';
@@ -35,6 +44,7 @@ import {
 import {
   X,
   Calendar,
+  CalendarOff,
   Clock,
   Repeat,
   Tag,
@@ -99,7 +109,7 @@ interface TaskModalProps {
   onClose: () => void;
   onSave: (
     task: TaskItem,
-    options?: { editScope?: 'single' | 'series'; applyNotificationToPendingSeries?: boolean }
+    options?: { editScope?: 'single' | 'following' | 'series'; applyNotificationToPendingSeries?: boolean }
   ) => void;
   onDelete: (taskId: string) => void;
   onAddTag: (name: string, color: string) => void;
@@ -146,6 +156,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const [type, setType] = useState<string>('tarea');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+  const [isAllDay, setIsAllDay] = useState(false);
   const [endMode, setEndMode] = useState<'date' | 'duration'>('date');
   const [durationValue, setDurationValue] = useState<number>(2);
   const [durationUnit, setDurationUnit] = useState<'minutes' | 'hours' | 'days' | 'weeks' | 'months' | 'years'>('hours');
@@ -161,7 +172,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const [recurrenceUntilDate, setRecurrenceUntilDate] = useState<string>('');
   const [recurrenceCount, setRecurrenceCount] = useState<number>(6);
   const [generateInstances, setGenerateInstances] = useState<boolean>(true);
-  const [seriesEditScope, setSeriesEditScope] = useState<'single' | 'series'>('series');
+  const [seriesEditScope, setSeriesEditScope] = useState<'single' | 'following' | 'series'>('series');
   const [quickExtendCycles, setQuickExtendCycles] = useState<number>(3);
   const [microSessionHours, setMicroSessionHours] = useState<number>(() => loadSavedMicroHours());
   const [recurrenceTouchedManually, setRecurrenceTouchedManually] = useState<boolean>(false);
@@ -170,6 +181,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const prevOverTwoDaysRef = useRef<boolean>(false);
   const origTaskStartMsRef = useRef<number>(NaN);
   const origTaskUntilMsRef = useRef<number>(NaN);
+  const isSubmittingRef = useRef<boolean>(false);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
   // Reminders & Per-task Notification Tone
   const [reminders, setReminders] = useState<{ id: string; offsetMinutes: number; label: string }[]>([]);
@@ -181,6 +194,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
   // Attachments & Comments
   const [attachments, setAttachments] = useState<TaskAttachment[]>([]);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [comments, setComments] = useState<TaskComment[]>([]);
   const [newCommentText, setNewCommentText] = useState('');
 
@@ -212,17 +226,20 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const [isRecurrenceUnitPickerOpen, setIsRecurrenceUnitPickerOpen] = useState(false);
   const [isRecurrenceShortcutPickerOpen, setIsRecurrenceShortcutPickerOpen] = useState(false);
   const [isReminderPickerOpen, setIsReminderPickerOpen] = useState(false);
+  const [isAssigneePickerOpen, setIsAssigneePickerOpen] = useState(false);
+  const [isDependsOnPickerOpen, setIsDependsOnPickerOpen] = useState(false);
 
   const [selectedShortcutId, setSelectedShortcutId] = useState<string>('custom');
   const [activeTab, setActiveTab] = useState<'details' | 'comments' | 'attachments'>('details');
 
   const toDateTimeLocal = (date: Date) => {
+    const safeDate = Number.isNaN(date.getTime()) ? new Date() : date;
     const pad = (n: number) => (n < 10 ? '0' + n : n);
-    const yyyy = date.getFullYear();
-    const mm = pad(date.getMonth() + 1);
-    const dd = pad(date.getDate());
-    const hh = pad(date.getHours());
-    const min = pad(date.getMinutes());
+    const yyyy = safeDate.getFullYear();
+    const mm = pad(safeDate.getMonth() + 1);
+    const dd = pad(safeDate.getDate());
+    const hh = pad(safeDate.getHours());
+    const min = pad(safeDate.getMinutes());
     return `${yyyy}-${mm}-${dd}T${hh}:${min}`;
   };
 
@@ -234,7 +251,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   };
 
   useEffect(() => {
+    isSubmittingRef.current = false;
+    setIsSubmitting(false);
     if (task) {
+      const parsedTaskStart = safeParseDate(task.startDate) || new Date();
+      const parsedTaskEnd = safeParseDate(task.endDate) || new Date(parsedTaskStart.getTime() + 2 * 60 * 60 * 1000);
       setBoardId(getValidBoardId(task.boardId || currentBoardId));
       setTitle(task.title);
       setDescription(task.description || '');
@@ -243,8 +264,17 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setStatus(task.status);
       setPriority(task.priority);
       setType(task.type);
-      setStartDate(toDateTimeLocal(new Date(task.startDate)));
-      setEndDate(toDateTimeLocal(new Date(task.endDate)));
+      setIsAllDay(Boolean(task.isAllDay));
+      if (task.isAllDay) {
+        const sKey = toDateKeyInTimeZone(parsedTaskStart, task.timezone);
+        const eKeyRaw = toDateKeyInTimeZone(parsedTaskEnd, task.timezone);
+        const eKey = eKeyRaw >= sKey ? eKeyRaw : sKey;
+        setStartDate(`${sKey}T09:00`);
+        setEndDate(`${eKey}T21:00`);
+      } else {
+        setStartDate(toDateTimeLocal(parsedTaskStart));
+        setEndDate(toDateTimeLocal(parsedTaskEnd));
+      }
       setSelectedTags(task.tags || []);
       setRecurrenceEnabled(task.recurrence?.enabled || false);
       const existingInterval = task.recurrence?.interval || 15;
@@ -261,10 +291,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setRecurrenceEndCondition(
         task.recurrence?.endCondition || (task.recurrence?.repeatCount ? 'count' : 'until_date')
       );
-      if (task.recurrence?.repeatUntilDate) {
-        setRecurrenceUntilDate(toDateTimeLocal(new Date(task.recurrence.repeatUntilDate)));
+      const parsedUntil = safeParseDate(task.recurrence?.repeatUntilDate);
+      if (parsedUntil) {
+        setRecurrenceUntilDate(toDateTimeLocal(parsedUntil));
       } else {
-        const inThreeMonths = new Date(new Date(task.startDate).getTime() + 90 * 24 * 60 * 60 * 1000);
+        const inThreeMonths = addCalendarMonthsLocal(parsedTaskStart, 3);
         setRecurrenceUntilDate(toDateTimeLocal(inThreeMonths));
       }
       setRecurrenceCount(task.recurrence?.repeatCount || 6);
@@ -312,6 +343,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       setStatus(initialStatus);
       setPriority(allPriorities[1]?.id || 'media');
       setType(allTypes.find(t => t.id === 'tarea' || t.name.toLowerCase() === 'tarea')?.id || 'tarea');
+      setIsAllDay(false);
       setStartDate(toDateTimeLocal(now));
       setEndDate(toDateTimeLocal(inTwoHours));
       setEndMode('date');
@@ -377,6 +409,28 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     }
     return Array.from(unique).sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }));
   }, [allTasks]);
+
+  const personPickerOptions = useMemo(() => {
+    const getPersonInitials = (fullName: string) => {
+      const parts = fullName.trim().split(/\s+/).filter(Boolean);
+      if (parts.length === 0) return '?';
+      if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+      return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+    };
+    return [
+      {
+        id: '__clear__',
+        label: 'Sin asignar',
+        description: 'Dejar este campo vacío',
+        icon: User,
+      },
+      ...availableAssignees.map((person) => ({
+        id: person,
+        label: person,
+        avatarText: getPersonInitials(person),
+      })),
+    ];
+  }, [availableAssignees]);
 
   const spanHours = useMemo(() => {
     if (!startDate || !endDate) return 0;
@@ -449,7 +503,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
     const currentUntilMs = new Date(recurrenceUntilDate).getTime();
     if (isNaN(currentUntilMs) || currentUntilMs < newStartMs) {
-      const shiftedUntil = new Date(newStartMs + 90 * 24 * 60 * 60 * 1000);
+      const shiftedUntil = addCalendarMonthsLocal(new Date(newStartMs), 3);
       setRecurrenceUntilDate(toDateTimeLocal(shiftedUntil));
     }
   }, [
@@ -659,21 +713,37 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmittingRef.current) return;
     if (!title.trim()) return;
+    isSubmittingRef.current = true;
+    setIsSubmitting(true);
 
-    let finalEndMs = new Date(endDate).getTime();
-    const startMs = new Date(startDate).getTime();
+    try {
+      const startKey = startDate.slice(0, 10);
+      const endKey = endDate.slice(0, 10);
+      const parsedStart = isAllDay
+        ? parseLocalDateKey(startKey, 9, 0, 0, 0) || safeParseDate(startDate) || new Date()
+        : safeParseDate(startDate) || new Date();
+      const startMs = parsedStart.getTime();
+      let finalEndMs = isAllDay
+        ? (
+            parseLocalDateKey(endKey >= startKey ? endKey : startKey, 21, 0, 0, 0) ||
+            new Date(parsedStart.getFullYear(), parsedStart.getMonth(), parsedStart.getDate(), 21, 0, 0, 0)
+          ).getTime()
+        : safeParseDate(endDate)?.getTime() ?? NaN;
 
-    // Si la fecha fin queda antes o igual a la fecha de inicio, desplazar automáticamente 12 horas después
-    if (!isNaN(startMs) && (isNaN(finalEndMs) || finalEndMs <= startMs)) {
-      finalEndMs = startMs + 12 * 60 * 60 * 1000;
-    }
+      // Si la fecha fin queda antes o igual a la fecha de inicio, desplazar automáticamente 12 horas después
+      if (isNaN(finalEndMs) || finalEndMs <= startMs) {
+        finalEndMs = isAllDay
+          ? new Date(parsedStart.getFullYear(), parsedStart.getMonth(), parsedStart.getDate(), 21, 0, 0, 0).getTime()
+          : startMs + 12 * 60 * 60 * 1000;
+      }
 
-    const sessionDurationMs = Math.max(30 * 60 * 1000, microSessionHours * 60 * 60 * 1000);
-    const effectiveEndMs =
-      isMicrotaskMode && finalEndMs > startMs
-        ? Math.min(finalEndMs, startMs + sessionDurationMs)
-        : finalEndMs;
+      const sessionDurationMs = Math.max(30 * 60 * 1000, microSessionHours * 60 * 60 * 1000);
+      const effectiveEndMs =
+        !isAllDay && isMicrotaskMode && finalEndMs > startMs
+          ? Math.min(finalEndMs, startMs + sessionDurationMs)
+          : finalEndMs;
 
     const isSingleCycleEdit = Boolean(task?.recurrenceSeriesId && seriesEditScope === 'single');
     const effectiveRecurrence = isSingleCycleEdit
@@ -693,6 +763,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({
               : undefined,
           repeatCount: recurrenceEndCondition === 'count' ? Math.max(1, recurrenceCount) : undefined,
           generateInstances,
+          byMonthDay: task?.recurrence?.byMonthDay,
+          byMonth: task?.recurrence?.byMonth,
+          bySetPos: task?.recurrence?.bySetPos,
+          wkst: task?.recurrence?.wkst,
+          excludedDates: task?.recurrence?.excludedDates,
         }
       : undefined;
 
@@ -719,8 +794,10 @@ export const TaskModal: React.FC<TaskModalProps> = ({
       frictionPoints: task?.frictionPoints || 0,
       priority,
       type,
-      startDate: new Date(startDate).toISOString(),
+      startDate: parsedStart.toISOString(),
       endDate: new Date(effectiveEndMs).toISOString(),
+      isAllDay: isAllDay || undefined,
+      timezone: isAllDay ? getLocalIanaTimeZone() : task?.timezone || getLocalIanaTimeZone(),
       completedAt: status === 'done' ? task?.completedAt || new Date().toISOString() : null,
       tags: selectedTags,
       recurrence: effectiveRecurrence,
@@ -773,6 +850,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     }
 
     onClose();
+    } catch (err) {
+      isSubmittingRef.current = false;
+      setIsSubmitting(false);
+      throw err;
+    }
   };
 
   const handleDeleteTask = () => {
@@ -803,25 +885,66 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     });
   };
 
+  const MAX_ATTACHMENT_SIZE_BYTES = 750 * 1024;
+  const MAX_ATTACHMENTS_PER_TASK = 10;
+  const ALLOWED_ATTACHMENT_EXTS = new Set([
+    'png', 'jpg', 'jpeg', 'webp', 'gif', 'pdf', 'txt', 'csv',
+    'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'ics',
+  ]);
+
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
+    setAttachmentError(null);
+    const errors: string[] = [];
+    let remainingSlots = Math.max(0, MAX_ATTACHMENTS_PER_TASK - attachments.length);
+
     Array.from(files).forEach((file) => {
+      if (remainingSlots <= 0) {
+        errors.push(`Máximo ${MAX_ATTACHMENTS_PER_TASK} adjuntos por tarea.`);
+        return;
+      }
+
+      const ext = (file.name.split('.').pop() || '').toLowerCase();
+      const mime = (file.type || '').toLowerCase();
+      const isDangerousMime =
+        mime.includes('svg') || mime.includes('html') || mime.includes('javascript');
+
+      if (!ALLOWED_ATTACHMENT_EXTS.has(ext) || isDangerousMime) {
+        errors.push(`Tipo no permitido: ${file.name}`);
+        return;
+      }
+
+      if (file.size > MAX_ATTACHMENT_SIZE_BYTES) {
+        errors.push(`${file.name} supera el límite de 750 KB.`);
+        return;
+      }
+
+      remainingSlots -= 1;
       const reader = new FileReader();
       reader.onload = (uploadEvent) => {
+        const resultUrl = (uploadEvent.target?.result as string) || '';
+        if (!resultUrl.startsWith('data:') || resultUrl.startsWith('data:text/html') || resultUrl.startsWith('data:image/svg+xml')) {
+          setAttachmentError(`Formato de contenido inválido en ${file.name}.`);
+          return;
+        }
         const newAttachment: TaskAttachment = {
           id: `att-${Date.now()}-${Math.random()}`,
-          name: file.name,
+          name: file.name.slice(0, 180),
           size: file.size,
           type: file.type || 'application/octet-stream',
-          url: (uploadEvent.target?.result as string) || '',
+          url: resultUrl,
           uploadedAt: new Date().toISOString(),
         };
         setAttachments((prev) => [...prev, newAttachment]);
       };
       reader.readAsDataURL(file);
     });
+
+    if (errors.length > 0) {
+      setAttachmentError(errors.join(' '));
+    }
     e.target.value = '';
   };
 
@@ -1273,17 +1396,19 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                   <div className="flex flex-wrap items-center gap-1">
                     <span className="text-[10px] text-slate-500 font-bold mr-0.5">Fijar hasta:</span>
                     {[
-                      { label: '+1 Mes', days: 30 },
-                      { label: '+3 Meses', days: 90 },
-                      { label: '+6 Meses', days: 180 },
-                      { label: '+1 Año', days: 365 },
+                      { label: '+1 Mes', months: 1 },
+                      { label: '+3 Meses', months: 3 },
+                      { label: '+6 Meses', months: 6 },
+                      { label: '+1 Año', years: 1 },
                     ].map((btn) => (
                       <button
                         key={btn.label}
                         type="button"
                         onClick={() => {
-                          const base = startDate ? new Date(startDate) : new Date();
-                          const target = new Date(base.getTime() + btn.days * 24 * 60 * 60 * 1000);
+                          const base = safeParseDate(startDate) || new Date();
+                          const target = btn.months
+                            ? addCalendarMonthsLocal(base, btn.months)
+                            : addCalendarYearsLocal(base, btn.years || 1);
                           setRecurrenceUntilDate(toDateTimeLocal(target));
                           setUntilDateTouchedManually(true);
                         }}
@@ -1464,19 +1589,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                   </p>
 
                   {task.recurrenceSeriesId && (
-                    <div className="grid grid-cols-2 gap-2 text-xs">
-                      <button
-                        type="button"
-                        onClick={() => setSeriesEditScope('series')}
-                        className={`p-2 rounded-lg border text-left cursor-pointer transition-all ${
-                          seriesEditScope === 'series'
-                            ? 'bg-amber-100 border-amber-400 font-bold text-amber-950 shadow-2xs'
-                            : 'bg-white border-amber-200 text-amber-800 hover:bg-amber-100/50'
-                        }`}
-                      >
-                        <div>Actualizar toda la serie</div>
-                        <div className="text-[10px] opacity-75 font-normal">Aplica periodicidad a toda la cadena</div>
-                      </button>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
                       <button
                         type="button"
                         onClick={() => setSeriesEditScope('single')}
@@ -1486,8 +1599,32 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                             : 'bg-white border-amber-200 text-amber-800 hover:bg-amber-100/50'
                         }`}
                       >
-                        <div>Solo esta ocurrencia</div>
-                        <div className="text-[10px] opacity-75 font-normal">Modifica solo el ciclo {currentCycle}</div>
+                        <div>Solo esta</div>
+                        <div className="text-[10px] opacity-75 font-normal">Solo el ciclo {currentCycle}</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSeriesEditScope('following')}
+                        className={`p-2 rounded-lg border text-left cursor-pointer transition-all ${
+                          seriesEditScope === 'following'
+                            ? 'bg-amber-100 border-amber-400 font-bold text-amber-950 shadow-2xs'
+                            : 'bg-white border-amber-200 text-amber-800 hover:bg-amber-100/50'
+                        }`}
+                      >
+                        <div>Esta y siguientes</div>
+                        <div className="text-[10px] opacity-75 font-normal">Desde el ciclo {currentCycle}</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSeriesEditScope('series')}
+                        className={`p-2 rounded-lg border text-left cursor-pointer transition-all ${
+                          seriesEditScope === 'series'
+                            ? 'bg-amber-100 border-amber-400 font-bold text-amber-950 shadow-2xs'
+                            : 'bg-white border-amber-200 text-amber-800 hover:bg-amber-100/50'
+                        }`}
+                      >
+                        <div>Toda la serie</div>
+                        <div className="text-[10px] opacity-75 font-normal">Aplica a toda la cadena</div>
                       </button>
                     </div>
                   )}
@@ -2046,17 +2183,31 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                         value={assignee}
                         onChange={(e) => setAssignee(e.target.value)}
                         placeholder="Responsable (opcional)"
-                        className="w-full pl-9 pr-8 py-2 text-sm bg-slate-50 disabled:opacity-75 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500 transition-all text-slate-900 font-medium"
+                        className="w-full pl-9 pr-16 py-2 text-sm bg-slate-50 disabled:opacity-75 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500 transition-all text-slate-900 font-medium"
                       />
-                      {assignee && !isSharedReadOnly && (
-                        <button
-                          type="button"
-                          onClick={() => setAssignee('')}
-                          title="Quitar persona asignada"
-                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
+                      {!isSharedReadOnly && (
+                        <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+                          {assignee && (
+                            <button
+                              type="button"
+                              onClick={() => setAssignee('')}
+                              title="Quitar persona asignada"
+                              className="p-1 text-slate-400 hover:text-slate-600 rounded-md hover:bg-slate-200/60 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {availableAssignees.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setIsAssigneePickerOpen(true)}
+                              title="Elegir persona de la lista"
+                              className="p-1 text-slate-500 hover:text-blue-600 rounded-md hover:bg-blue-50 cursor-pointer transition-colors"
+                            >
+                              <ChevronDown className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
                   </div>
@@ -2074,17 +2225,31 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                         value={dependsOnPerson}
                         onChange={(e) => setDependsOnPerson(e.target.value)}
                         placeholder="Si depende de otra persona"
-                        className="w-full pl-9 pr-8 py-2 text-sm bg-slate-50 disabled:opacity-75 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500 transition-all text-slate-900 font-medium"
+                        className="w-full pl-9 pr-16 py-2 text-sm bg-slate-50 disabled:opacity-75 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-blue-500 transition-all text-slate-900 font-medium"
                       />
-                      {dependsOnPerson && !isSharedReadOnly && (
-                        <button
-                          type="button"
-                          onClick={() => setDependsOnPerson('')}
-                          title="Quitar persona de dependencia"
-                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
+                      {!isSharedReadOnly && (
+                        <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+                          {dependsOnPerson && (
+                            <button
+                              type="button"
+                              onClick={() => setDependsOnPerson('')}
+                              title="Quitar persona de dependencia"
+                              className="p-1 text-slate-400 hover:text-slate-600 rounded-md hover:bg-slate-200/60 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {availableAssignees.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setIsDependsOnPickerOpen(true)}
+                              title="Elegir persona de la lista"
+                              className="p-1 text-slate-500 hover:text-blue-600 rounded-md hover:bg-blue-50 cursor-pointer transition-colors"
+                            >
+                              <ChevronDown className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
                   </div>
@@ -2238,7 +2403,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                           <Repeat className="w-3.5 h-3.5 text-indigo-600" />
                           Ciclo {task.recurrenceIndex || 1} de {task.recurrenceTotal || '?'} · ¿A qué aplica este cambio?
                         </span>
-                        <div className="flex items-center bg-slate-100 p-0.5 rounded-lg text-[11px] font-bold">
+                        <div className="flex flex-wrap items-center bg-slate-100 p-0.5 rounded-lg text-[11px] font-bold">
                           <button
                             type="button"
                             onClick={() => setSeriesEditScope('single')}
@@ -2248,7 +2413,18 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                                 : 'text-slate-600 hover:text-slate-900'
                             }`}
                           >
-                            Solo este ciclo ({task.recurrenceIndex || 1}/{task.recurrenceTotal || '?'})
+                            Solo este ({task.recurrenceIndex || 1}/{task.recurrenceTotal || '?'})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSeriesEditScope('following')}
+                            className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
+                              seriesEditScope === 'following'
+                                ? 'bg-indigo-600 text-white shadow-2xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Este y siguientes
                           </button>
                           <button
                             type="button"
@@ -2266,6 +2442,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                       <p className="text-[10px] text-slate-500">
                         {seriesEditScope === 'single'
                           ? 'Puedes mover la fecha o extender la duración solo de este ciclo sin alterar los demás.'
+                          : seriesEditScope === 'following'
+                          ? 'Los ciclos anteriores quedan intactos y desde este ciclo se crea una nueva serie con tus cambios.'
                           : seriesDatesChanged && recurrenceEnabled
                           ? isSameDaySeriesTimeEdit
                             ? `Al guardar, se actualizarán todas las microtareas pendientes (${Math.max(1, previewOccurrences.length)} ciclos) con el nuevo horario y duración (conservando completadas en el historial).`
@@ -2275,45 +2453,170 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                     </div>
                   )}
 
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={isAllDay}
+                        onChange={(e) => {
+                          const nextAllDay = e.target.checked;
+                          setIsAllDay(nextAllDay);
+                          if (nextAllDay) {
+                            setEndMode('date');
+                            const sKey = (startDate || toDateTimeLocal(new Date())).slice(0, 10);
+                            const eKeyRaw = (endDate || startDate || toDateTimeLocal(new Date())).slice(0, 10);
+                            const eKey = eKeyRaw >= sKey ? eKeyRaw : sKey;
+                            setStartDate(`${sKey}T09:00`);
+                            setEndDate(`${eKey}T21:00`);
+                          }
+                        }}
+                        className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                      />
+                      <span>Todo el día</span>
+                    </label>
+                    {isAllDay && (
+                      <span className="text-[11px] font-medium text-slate-500">
+                        Sin hora específica · {getLocalIanaTimeZone()}
+                      </span>
+                    )}
+                  </div>
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     {/* Start Date */}
                     <div>
-                      <CustomDateTimePicker
-                        label="Inicio"
-                        required
-                        value={startDate}
-                        onChange={(newVal) => {
-                          const prevStartMs = new Date(startDate).getTime();
-                          const newStartMs = new Date(newVal).getTime();
-                          const currentEndMs = new Date(endDate).getTime();
-                          setStartDate(newVal);
-                          if (endMode === 'duration') {
-                            const d = new Date(newVal);
-                            if (durationUnit === 'minutes') d.setMinutes(d.getMinutes() + durationValue);
-                            else if (durationUnit === 'hours') d.setHours(d.getHours() + durationValue);
-                            else if (durationUnit === 'days') d.setDate(d.getDate() + durationValue);
-                            else if (durationUnit === 'weeks') d.setDate(d.getDate() + durationValue * 7);
-                            else if (durationUnit === 'months') d.setMonth(d.getMonth() + durationValue);
-                            else if (durationUnit === 'years') d.setFullYear(d.getFullYear() + durationValue);
-                            setEndDate(toDateTimeLocal(d));
-                          } else {
-                            // Si la fecha fin queda antes o igual a la nueva fecha inicio,
-                            // conservar la duración previa válida (mín. 30 min; fallback 12h).
-                            if (!isNaN(newStartMs) && (isNaN(currentEndMs) || currentEndMs <= newStartMs)) {
-                              const prevValidDurationMs =
-                                !isNaN(prevStartMs) && !isNaN(currentEndMs) && currentEndMs > prevStartMs
-                                  ? Math.max(30 * 60 * 1000, currentEndMs - prevStartMs)
-                                  : 12 * 60 * 60 * 1000;
-                              const pushedEnd = new Date(newStartMs + prevValidDurationMs);
-                              setEndDate(toDateTimeLocal(pushedEnd));
+                      {isAllDay ? (
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">
+                            Inicio *
+                          </label>
+                          <input
+                            type="date"
+                            required
+                            value={startDate.slice(0, 10)}
+                            onChange={(e) => {
+                              const nextKey = e.target.value;
+                              if (!nextKey) return;
+                              setStartDate(`${nextKey}T09:00`);
+                              const curEndKey = endDate.slice(0, 10);
+                              if (!curEndKey || curEndKey < nextKey) {
+                                setEndDate(`${nextKey}T21:00`);
+                              }
+                            }}
+                            className="w-full min-h-[38px] px-3 py-1.5 text-xs font-semibold bg-white border border-slate-300 rounded-xl text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                          />
+                        </div>
+                      ) : (
+                        <CustomDateTimePicker
+                          label="Inicio"
+                          required
+                          value={startDate}
+                          onChange={(newVal) => {
+                            const prevStartMs = new Date(startDate).getTime();
+                            const newStartMs = new Date(newVal).getTime();
+                            const currentEndMs = new Date(endDate).getTime();
+                            setStartDate(newVal);
+                            if (endMode === 'duration') {
+                              const d = new Date(newVal);
+                              if (durationUnit === 'minutes') d.setMinutes(d.getMinutes() + durationValue);
+                              else if (durationUnit === 'hours') d.setHours(d.getHours() + durationValue);
+                              else if (durationUnit === 'days') d.setDate(d.getDate() + durationValue);
+                              else if (durationUnit === 'weeks') d.setDate(d.getDate() + durationValue * 7);
+                              else if (durationUnit === 'months') d.setMonth(d.getMonth() + durationValue);
+                              else if (durationUnit === 'years') d.setFullYear(d.getFullYear() + durationValue);
+                              setEndDate(toDateTimeLocal(d));
+                            } else {
+                              // Si la fecha fin queda antes o igual a la nueva fecha inicio,
+                              // conservar la duración previa válida (mín. 30 min; fallback 12h).
+                              if (!isNaN(newStartMs) && (isNaN(currentEndMs) || currentEndMs <= newStartMs)) {
+                                const prevValidDurationMs =
+                                  !isNaN(prevStartMs) && !isNaN(currentEndMs) && currentEndMs > prevStartMs
+                                    ? Math.max(30 * 60 * 1000, currentEndMs - prevStartMs)
+                                    : 12 * 60 * 60 * 1000;
+                                const pushedEnd = new Date(newStartMs + prevValidDurationMs);
+                                setEndDate(toDateTimeLocal(pushedEnd));
+                              }
                             }
-                          }
-                        }}
-                      />
+                          }}
+                        />
+                      )}
                     </div>
 
+                    {/* Holiday inline warning */}
+                    {(() => {
+                      const sKey = startDate ? startDate.slice(0, 10) : '';
+                      if (!/^\d{4}-\d{2}-\d{2}$/.test(sKey)) return null;
+                      const hol = getHolidayForDate(sKey);
+                      if (!hol) return null;
+                      const startParsed = parseLocalDateKey(sKey, 9, 0, 0, 0) || safeParseDate(startDate);
+                      if (!startParsed) return null;
+                      const nextBiz = getNextBusinessDay(startParsed, undefined, false);
+                      const nextBizKey = `${nextBiz.getFullYear()}-${String(nextBiz.getMonth() + 1).padStart(2, '0')}-${String(nextBiz.getDate()).padStart(2, '0')}`;
+                      return (
+                        <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
+                          <div className="flex items-center gap-2 text-[11px] font-medium min-w-0">
+                            <CalendarOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                            <span>
+                              Cae en feriado nacional: <strong className="font-bold">{hol.name}</strong>. Siguiente día hábil: <strong>{nextBizKey}</strong>.
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const prevStart = safeParseDate(startDate);
+                              const prevEnd = safeParseDate(endDate);
+                              if (!prevStart) return;
+                              const nextStart = new Date(
+                                nextBiz.getFullYear(),
+                                nextBiz.getMonth(),
+                                nextBiz.getDate(),
+                                prevStart.getHours(),
+                                prevStart.getMinutes(),
+                                0,
+                                0
+                              );
+                              const durMs =
+                                prevEnd && prevEnd.getTime() > prevStart.getTime()
+                                  ? prevEnd.getTime() - prevStart.getTime()
+                                  : 60 * 60 * 1000;
+                              const nextEnd = new Date(nextStart.getTime() + durMs);
+                              setStartDate(toDateTimeLocal(nextStart));
+                              if (isAllDay) {
+                                const endDays = Math.max(0, Math.round((durMs) / (24 * 60 * 60 * 1000)));
+                                const shiftedEnd = new Date(nextStart.getFullYear(), nextStart.getMonth(), nextStart.getDate() + endDays, 21, 0, 0, 0);
+                                setEndDate(toDateTimeLocal(shiftedEnd));
+                              } else {
+                                setEndDate(toDateTimeLocal(nextEnd));
+                              }
+                            }}
+                            className="px-2.5 py-1 text-[10px] font-bold bg-amber-600 hover:bg-amber-700 text-white rounded-lg cursor-pointer shrink-0 transition-colors"
+                          >
+                            Mover al {nextBizKey}
+                          </button>
+                        </div>
+                      );
+                    })()}
+
                     {/* End Date (by Date or by Duration) */}
-                    {endMode === 'date' ? (
+                    {isAllDay ? (
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1">
+                          Fin (Último día) *
+                        </label>
+                        <input
+                          type="date"
+                          required
+                          min={startDate.slice(0, 10)}
+                          value={endDate.slice(0, 10)}
+                          onChange={(e) => {
+                            const nextEndKey = e.target.value;
+                            if (!nextEndKey) return;
+                            const startKey = startDate.slice(0, 10);
+                            setEndDate(`${nextEndKey < startKey ? startKey : nextEndKey}T21:00`);
+                          }}
+                          className="w-full min-h-[38px] px-3 py-1.5 text-xs font-semibold bg-white border border-slate-300 rounded-xl text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                        />
+                      </div>
+                    ) : endMode === 'date' ? (
                       <div>
                         <CustomDateTimePicker
                           label="Fin (Fecha Límite)"
@@ -2584,11 +2887,20 @@ export const TaskModal: React.FC<TaskModalProps> = ({
               <div className="space-y-3">
                 <div className="border-2 border-dashed border-slate-300 rounded-xl p-5 text-center bg-slate-50/50">
                   <Paperclip className="w-6 h-6 text-slate-400 mx-auto mb-1.5" />
-                  <p className="text-xs font-semibold text-slate-700">Subir archivos adjuntos</p>
+                  <p className="text-xs font-semibold text-slate-700">Subir archivos adjuntos (máx. 750 KB c/u)</p>
                   <label className="mt-2 inline-block px-3 py-1.5 bg-white border border-slate-300 text-slate-700 rounded-lg text-xs font-bold hover:bg-slate-50 cursor-pointer shadow-xs">
                     Examinar...
-                    <input type="file" multiple onChange={handleFileUpload} className="hidden" />
+                    <input
+                      type="file"
+                      multiple
+                      accept=".png,.jpg,.jpeg,.webp,.gif,.pdf,.txt,.csv,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.ics"
+                      onChange={handleFileUpload}
+                      className="hidden"
+                    />
                   </label>
+                  {attachmentError && (
+                    <p className="mt-2 text-[11px] font-semibold text-rose-600">{attachmentError}</p>
+                  )}
                 </div>
 
                 <div className="space-y-1.5">
@@ -2636,11 +2948,14 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-1.5 text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white rounded-xl shadow-md shadow-blue-200 transition-colors cursor-pointer"
+                  disabled={isSubmitting}
+                  className="px-4 py-1.5 text-xs font-bold bg-blue-600 hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed text-white rounded-xl shadow-md shadow-blue-200 transition-colors cursor-pointer"
                 >
                   {task?.recurrenceSeriesId
                     ? seriesEditScope === 'single'
                       ? `Guardar solo ciclo ${task.recurrenceIndex || 1}/${task.recurrenceTotal || '?'}`
+                      : seriesEditScope === 'following'
+                      ? `Actualizar desde ciclo ${task.recurrenceIndex || 1}`
                       : seriesDatesChanged && recurrenceEnabled && generateInstances
                       ? `Replanificar serie (${Math.max(1, previewOccurrences.length)} ciclos)`
                       : 'Actualizar toda la serie'
@@ -2952,6 +3267,36 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         selectedValue={newReminderMinutes}
         onSelect={(val) => setNewReminderMinutes(Number(val))}
         onClose={() => setIsReminderPickerOpen(false)}
+      />
+
+      {/* 7. Custom Assignee Picker Modal */}
+      <OptionPickerModal
+        isOpen={isAssigneePickerOpen}
+        title="Asignar a Persona"
+        subtitle="Elige un responsable existente o escribe uno nuevo"
+        icon={User}
+        searchable={availableAssignees.length > 4}
+        searchPlaceholder="Buscar persona..."
+        emptyMessage="No hay personas que coincidan"
+        options={personPickerOptions}
+        selectedValue={assignee.trim() || '__clear__'}
+        onSelect={(val) => setAssignee(val === '__clear__' ? '' : String(val))}
+        onClose={() => setIsAssigneePickerOpen(false)}
+      />
+
+      {/* 8. Custom Dependency Person Picker Modal */}
+      <OptionPickerModal
+        isOpen={isDependsOnPickerOpen}
+        title="Depende de (Persona)"
+        subtitle="Elige una persona existente o escribe una nueva"
+        icon={Users}
+        searchable={availableAssignees.length > 4}
+        searchPlaceholder="Buscar persona..."
+        emptyMessage="No hay personas que coincidan"
+        options={personPickerOptions}
+        selectedValue={dependsOnPerson.trim() || '__clear__'}
+        onSelect={(val) => setDependsOnPerson(val === '__clear__' ? '' : String(val))}
+        onClose={() => setIsDependsOnPickerOpen(false)}
       />
     </>
   );

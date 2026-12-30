@@ -6,6 +6,8 @@
       "type": "object",
       "properties": {
         "uid": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "email": { "type": "string" },
         "updatedAt": { "type": "string" },
         "boards": { "type": "array" },
         "tasks": { "type": "array" },
@@ -18,6 +20,30 @@
       },
       "required": ["uid", "updatedAt"]
     },
+    "UserMeta": {
+      "title": "UserMeta",
+      "description": "User board settings, preferences, and subcollection migration flags",
+      "type": "object",
+      "properties": {
+        "boards": { "type": "array" },
+        "customTypes": { "type": "array" },
+        "customPriorities": { "type": "array" },
+        "tags": { "type": "array" },
+        "quadrantConfig": { "type": "object" },
+        "theme": { "type": "object" },
+        "bgTone": { "type": "string" },
+        "acceptedCollisions": { "type": "array" },
+        "planningPeriod": { "type": "object" },
+        "notificationSchedule": { "type": "object" },
+        "calendarSyncSettings": { "type": "object" },
+        "nationalHolidays": { "type": "object" },
+        "sharedBoards": { "type": "array" },
+        "sharedSubscriptions": { "type": "array" },
+        "tasksMigratedToSubcollection": { "type": "boolean" },
+        "tasksMigratedAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      }
+    },
     "SharedBoard": {
       "title": "SharedBoard",
       "description": "Live shared board or Master board metadata, permission mode, and .ics feed token",
@@ -25,11 +51,13 @@
       "properties": {
         "shareId": { "type": "string", "maxLength": 128 },
         "ownerKey": { "type": "string", "maxLength": 200 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
         "ownerName": { "type": "string", "maxLength": 120 },
         "scope": { "type": "string", "enum": ["board", "master"] },
         "sourceBoardId": { "type": "string", "maxLength": 128 },
         "sourceBoardName": { "type": "string", "maxLength": 120 },
         "permission": { "type": "string", "enum": ["view", "edit"] },
+        "allowedEditorEmails": { "type": "array" },
         "feedToken": { "type": "string", "maxLength": 128 },
         "active": { "type": "boolean" },
         "createdAt": { "type": "string", "maxLength": 64 },
@@ -65,11 +93,15 @@
         "priority": { "type": "string", "maxLength": 64 },
         "type": { "type": "string", "maxLength": 64 },
         "tags": { "type": "array" },
+        "assignee": { "type": "string", "maxLength": 120 },
+        "dependsOnPerson": { "type": "string", "maxLength": 120 },
         "recurrence": { "type": "object" },
-        "recurrenceSeriesId": { "type": "string" },
+        "recurrenceSeriesId": { "type": "string", "maxLength": 128 },
         "recurrenceIndex": { "type": "number" },
         "recurrenceTotal": { "type": "number" },
-        "meetingUrl": { "type": "string" },
+        "isAllDay": { "type": "boolean" },
+        "timezone": { "type": "string", "maxLength": 100 },
+        "meetingUrl": { "type": "string", "maxLength": 2000 },
         "updatedBy": { "type": "string", "maxLength": 200 },
         "createdAt": { "type": "string", "maxLength": 64 },
         "updatedAt": { "type": "string", "maxLength": 64 }
@@ -100,6 +132,10 @@
     "/user_data/{userId}/tasks/{taskId}": {
       "schema": "TaskItem",
       "description": "Granular real-time task document"
+    },
+    "/user_data/{userId}/meta/{metaId}": {
+      "schema": "UserMeta",
+      "description": "Compact user settings and sync metadata"
     },
     "/shared_boards/{shareId}": {
       "schema": "SharedBoard",

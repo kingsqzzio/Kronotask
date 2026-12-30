@@ -13,6 +13,112 @@ service cloud.firestore {
       return resource.data;
     }
 
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email_verified == true;
+    }
+
+    function canonicalAuthEmailKey() {
+      return 'email_' + request.auth.token.email.lower().replace('[^a-z0-9]', '_');
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedEmail()
+        && request.auth.token.email.lower() == 'lissandro545@gmail.com';
+    }
+
+    function isOwnerOfUserData(docId) {
+      return isSignedIn() && (
+        docId == request.auth.uid ||
+        (isVerifiedEmail() && docId == canonicalAuthEmailKey()) ||
+        (isBootstrappedAdmin() && docId == 'lissandro-google-uid-545') ||
+        (exists(/databases/$(database)/documents/user_data/$(docId)) && (
+          ('ownerUid' in get(/databases/$(database)/documents/user_data/$(docId)).data &&
+            get(/databases/$(database)/documents/user_data/$(docId)).data.ownerUid == request.auth.uid) ||
+          get(/databases/$(database)/documents/user_data/$(docId)).data.uid == request.auth.uid ||
+          (isVerifiedEmail() &&
+            'email' in get(/databases/$(database)/documents/user_data/$(docId)).data &&
+            get(/databases/$(database)/documents/user_data/$(docId)).data.email is string &&
+            get(/databases/$(database)/documents/user_data/$(docId)).data.email.lower() == request.auth.token.email.lower())
+        ))
+      );
+    }
+
+    function isValidUserDataDoc(data) {
+      return data.keys().hasAll(['uid', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 200
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('ownerUid' in data) || (data.ownerUid is string && data.ownerUid == request.auth.uid))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 200));
+    }
+
+    function isValidUserTaskDoc(data) {
+      return data.keys().hasAll(['id', 'boardId', 'title', 'status', 'startDate', 'endDate', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id.size() >= 1 && data.id.size() <= 128
+        && data.boardId is string && data.boardId.size() >= 1 && data.boardId.size() <= 128
+        && data.title is string && data.title.size() <= 500
+        && data.status in ['todo', 'in_progress', 'waiting', 'in_review', 'done']
+        && data.startDate is string && data.startDate.size() <= 64
+        && data.endDate is string && data.endDate.size() <= 64
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidUserMetaDoc(data) {
+      return data is map
+        && data.size() <= 40
+        && (!('updatedAt' in data) || data.updatedAt == null || (data.updatedAt is string && data.updatedAt.size() <= 64))
+        && (!('bgTone' in data) || data.bgTone == null || (data.bgTone is string && data.bgTone.size() <= 32))
+        && (!('tasksMigratedToSubcollection' in data) || data.tasksMigratedToSubcollection == null || data.tasksMigratedToSubcollection is bool)
+        && (!('tasksMigratedAt' in data) || data.tasksMigratedAt == null || (data.tasksMigratedAt is string && data.tasksMigratedAt.size() <= 64))
+        && (!('boards' in data) || data.boards == null || (data.boards is list && data.boards.size() <= 200))
+        && (!('customTypes' in data) || data.customTypes == null || (data.customTypes is list && data.customTypes.size() <= 100))
+        && (!('customPriorities' in data) || data.customPriorities == null || (data.customPriorities is list && data.customPriorities.size() <= 100))
+        && (!('tags' in data) || data.tags == null || (data.tags is list && data.tags.size() <= 300))
+        && (!('acceptedCollisions' in data) || data.acceptedCollisions == null || (data.acceptedCollisions is list && data.acceptedCollisions.size() <= 1000))
+        && (!('sharedBoards' in data) || data.sharedBoards == null || (data.sharedBoards is list && data.sharedBoards.size() <= 100))
+        && (!('sharedSubscriptions' in data) || data.sharedSubscriptions == null || (data.sharedSubscriptions is list && data.sharedSubscriptions.size() <= 100))
+        && (!('quadrantConfig' in data) || data.quadrantConfig == null || data.quadrantConfig is map)
+        && (!('theme' in data) || data.theme == null || data.theme is map)
+        && (!('planningPeriod' in data) || data.planningPeriod == null || data.planningPeriod is map)
+        && (!('notificationSchedule' in data) || data.notificationSchedule == null || data.notificationSchedule is map)
+        && (!('calendarSyncSettings' in data) || data.calendarSyncSettings == null || data.calendarSyncSettings is map)
+        && (!('nationalHolidays' in data) || data.nationalHolidays == null || data.nationalHolidays is map);
+    }
+
+    function isSharedBoardOwnerData(data) {
+      return isVerifiedEmail() && (
+        ('ownerUid' in data && data.ownerUid == request.auth.uid) ||
+        data.ownerKey == canonicalAuthEmailKey() ||
+        data.ownerKey == request.auth.uid ||
+        data.ownerKey.lower() == request.auth.token.email.lower()
+      );
+    }
+
+    function isSharedBoardOwnerById(shareId) {
+      return exists(/databases/$(database)/documents/shared_boards/$(shareId))
+        && isSharedBoardOwnerData(get(/databases/$(database)/documents/shared_boards/$(shareId)).data);
+    }
+
+    function isSharedBoardAllowedEditorData(data) {
+      return isVerifiedEmail()
+        && data.active == true
+        && data.permission == 'edit'
+        && ('allowedEditorEmails' in data)
+        && data.allowedEditorEmails is list
+        && request.auth.token.email.lower() in data.allowedEditorEmails;
+    }
+
+    function isSharedBoardAllowedEditorById(shareId) {
+      return exists(/databases/$(database)/documents/shared_boards/$(shareId))
+        && isSharedBoardAllowedEditorData(get(/databases/$(database)/documents/shared_boards/$(shareId)).data);
+    }
+
     function isValidSharedBoardDoc(data) {
       return data.keys().hasAll([
         'shareId', 'ownerKey', 'ownerName', 'scope',
@@ -20,17 +126,23 @@ service cloud.firestore {
         'feedToken', 'active', 'createdAt', 'updatedAt'
       ]) &&
       data.keys().hasOnly([
-        'shareId', 'ownerKey', 'ownerName', 'scope',
-        'sourceBoardId', 'sourceBoardName', 'permission',
+        'shareId', 'ownerKey', 'ownerUid', 'ownerName', 'scope',
+        'sourceBoardId', 'sourceBoardName', 'permission', 'allowedEditorEmails',
         'feedToken', 'active', 'createdAt', 'updatedAt'
       ]) &&
-      data.shareId is string && data.shareId.size() <= 128 &&
+      data.shareId is string && data.shareId.size() >= 1 && data.shareId.size() <= 128 &&
       data.ownerKey is string && data.ownerKey.size() >= 1 && data.ownerKey.size() <= 200 &&
+      (!('ownerUid' in data) || (data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128)) &&
       data.ownerName is string && data.ownerName.size() <= 120 &&
       data.scope in ['board', 'master'] &&
       data.sourceBoardId is string && data.sourceBoardId.size() >= 1 && data.sourceBoardId.size() <= 128 &&
       data.sourceBoardName is string && data.sourceBoardName.size() >= 1 && data.sourceBoardName.size() <= 120 &&
       data.permission in ['view', 'edit'] &&
+      (!('allowedEditorEmails' in data) || (
+        data.allowedEditorEmails is list &&
+        data.allowedEditorEmails.size() <= 50 &&
+        (data.allowedEditorEmails.size() == 0 || data.allowedEditorEmails[0] is string)
+      )) &&
       data.feedToken is string && data.feedToken.size() >= 12 && data.feedToken.size() <= 128 &&
       data.active is bool &&
       data.createdAt is string && data.createdAt.size() <= 64 &&
@@ -47,9 +159,9 @@ service cloud.firestore {
       data.keys().hasOnly([
         'id', 'originBoardId', 'originBoardName', 'title',
         'description', 'status', 'startDate', 'endDate',
-        'priority', 'type', 'tags', 'recurrence',
-        'recurrenceSeriesId', 'recurrenceIndex', 'recurrenceTotal',
-        'meetingUrl', 'updatedBy', 'createdAt', 'updatedAt'
+        'priority', 'type', 'tags', 'assignee', 'dependsOnPerson',
+        'recurrence', 'recurrenceSeriesId', 'recurrenceIndex',
+        'recurrenceTotal', 'isAllDay', 'timezone', 'meetingUrl', 'updatedBy', 'createdAt', 'updatedAt'
       ]) &&
       data.id is string && data.id.size() >= 1 && data.id.size() <= 128 &&
       data.originBoardId is string && data.originBoardId.size() <= 128 &&
@@ -63,50 +175,81 @@ service cloud.firestore {
       data.type is string && data.type.size() <= 64 &&
       data.tags is list && data.tags.size() <= 30 &&
       (data.tags.size() == 0 || data.tags[0] is string) &&
+      (!('assignee' in data) || (data.assignee is string && data.assignee.size() <= 120)) &&
+      (!('dependsOnPerson' in data) || (data.dependsOnPerson is string && data.dependsOnPerson.size() <= 120)) &&
+      (!('recurrence' in data) || data.recurrence is map) &&
+      (!('recurrenceSeriesId' in data) || (data.recurrenceSeriesId is string && data.recurrenceSeriesId.size() <= 128)) &&
+      (!('recurrenceIndex' in data) || data.recurrenceIndex is number) &&
+      (!('recurrenceTotal' in data) || data.recurrenceTotal is number) &&
+      (!('isAllDay' in data) || data.isAllDay is bool) &&
+      (!('timezone' in data) || (data.timezone is string && data.timezone.size() <= 100)) &&
+      (!('meetingUrl' in data) || (data.meetingUrl is string && data.meetingUrl.size() <= 2000)) &&
       data.updatedBy is string && data.updatedBy.size() <= 200 &&
       data.createdAt is string && data.createdAt.size() <= 64 &&
       data.updatedAt is string && data.updatedAt.size() <= 64;
     }
 
     match /user_data/{docId} {
-      allow read, write: if true;
+      allow get: if isValidId(docId) && isOwnerOfUserData(docId);
+      allow list: if false;
+      allow create, update: if isValidId(docId) && isOwnerOfUserData(docId) && isValidUserDataDoc(incoming());
+      allow delete: if isValidId(docId) && isOwnerOfUserData(docId);
 
       match /tasks/{taskId} {
-        allow read, write: if true;
+        allow read: if isValidId(docId) && isOwnerOfUserData(docId);
+        allow create, update: if isValidId(docId) && isValidId(taskId)
+          && isOwnerOfUserData(docId)
+          && isValidUserTaskDoc(incoming())
+          && incoming().id == taskId;
+        allow delete: if isValidId(docId) && isValidId(taskId) && isOwnerOfUserData(docId);
       }
 
       match /meta/{metaId} {
-        allow read, write: if true;
+        allow read: if isValidId(docId) && isOwnerOfUserData(docId);
+        allow create, update: if isValidId(docId) && isValidId(metaId)
+          && isOwnerOfUserData(docId)
+          && isValidUserMetaDoc(incoming());
+        allow delete: if isValidId(docId) && isValidId(metaId) && isOwnerOfUserData(docId);
       }
     }
 
     match /shared_boards/{shareId} {
-      allow get: if isValidId(shareId);
+      allow get: if isValidId(shareId) && (existing().active == true || isSharedBoardOwnerData(existing()));
       allow list: if false;
       allow create: if isValidId(shareId) &&
+        isVerifiedEmail() &&
         isValidSharedBoardDoc(incoming()) &&
-        incoming().shareId == shareId;
+        incoming().shareId == shareId &&
+        (!('ownerUid' in incoming()) || incoming().ownerUid == request.auth.uid) &&
+        isSharedBoardOwnerData(incoming());
       allow update: if isValidId(shareId) &&
+        isSharedBoardOwnerData(existing()) &&
         isValidSharedBoardDoc(incoming()) &&
         incoming().shareId == existing().shareId &&
         incoming().ownerKey == existing().ownerKey &&
-        incoming().createdAt == existing().createdAt;
-      allow delete: if isValidId(shareId);
+        incoming().createdAt == existing().createdAt &&
+        (!('ownerUid' in existing()) || ('ownerUid' in incoming() && incoming().ownerUid == existing().ownerUid));
+      allow delete: if isValidId(shareId) && isSharedBoardOwnerData(existing());
 
       match /tasks/{taskId} {
-        allow get, list: if isValidId(shareId) &&
-          get(/databases/$(database)/documents/shared_boards/$(shareId)).data.active == true;
+        allow get, list: if isValidId(shareId) && (
+          get(/databases/$(database)/documents/shared_boards/$(shareId)).data.active == true ||
+          isSharedBoardOwnerById(shareId)
+        );
         allow create, update: if isValidId(shareId) &&
           isValidId(taskId) &&
           isValidSharedTaskDoc(incoming()) &&
-          get(/databases/$(database)/documents/shared_boards/$(shareId)).data.active == true &&
+          incoming().id == taskId &&
           (
-            get(/databases/$(database)/documents/shared_boards/$(shareId)).data.permission == 'edit' ||
-            incoming().updatedBy == get(/databases/$(database)/documents/shared_boards/$(shareId)).data.ownerKey
+            isSharedBoardOwnerById(shareId) ||
+            isSharedBoardAllowedEditorById(shareId)
           );
         allow delete: if isValidId(shareId) &&
           isValidId(taskId) &&
-          exists(/databases/$(database)/documents/shared_boards/$(shareId));
+          (
+            isSharedBoardOwnerById(shareId) ||
+            isSharedBoardAllowedEditorById(shareId)
+          );
       }
     }
 

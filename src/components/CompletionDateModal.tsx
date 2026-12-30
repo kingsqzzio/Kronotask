@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { TaskItem } from '../types';
 import {
   RecurrenceCompletionAction,
@@ -46,8 +46,12 @@ export const CompletionDateModal: React.FC<CompletionDateModalProps> = ({
   const [customCompletedAt, setCustomCompletedAt] = useState<string>('');
   const [seriesAction, setSeriesAction] = useState<'continue' | 'extend' | 'finish'>('continue');
   const [extraCycles, setExtraCycles] = useState<number>(3);
+  const isSubmittingRef = useRef<boolean>(false);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
   useEffect(() => {
+    isSubmittingRef.current = false;
+    setIsSubmitting(false);
     if (isOpen && task) {
       setOutcome('completed');
       setClosureOption('scheduled');
@@ -115,17 +119,26 @@ export const CompletionDateModal: React.FC<CompletionDateModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    let recurrenceAction: RecurrenceCompletionAction | undefined;
-    if (isRecurring) {
-      if (seriesAction === 'extend') {
-        recurrenceAction = { type: 'extend', extraCycles: Math.max(1, extraCycles || 1) };
-      } else if (seriesAction === 'finish') {
-        recurrenceAction = { type: 'finish' };
-      } else {
-        recurrenceAction = { type: 'continue' };
+    if (isSubmittingRef.current) return;
+    isSubmittingRef.current = true;
+    setIsSubmitting(true);
+    try {
+      let recurrenceAction: RecurrenceCompletionAction | undefined;
+      if (isRecurring) {
+        if (seriesAction === 'extend') {
+          recurrenceAction = { type: 'extend', extraCycles: Math.max(1, extraCycles || 1) };
+        } else if (seriesAction === 'finish') {
+          recurrenceAction = { type: 'finish' };
+        } else {
+          recurrenceAction = { type: 'continue' };
+        }
       }
+      onConfirm(getEffectiveCompletedIso(), outcome, recurrenceAction);
+    } catch (err) {
+      isSubmittingRef.current = false;
+      setIsSubmitting(false);
+      throw err;
     }
-    onConfirm(getEffectiveCompletedIso(), outcome, recurrenceAction);
   };
 
   return (
@@ -607,7 +620,8 @@ export const CompletionDateModal: React.FC<CompletionDateModalProps> = ({
             </button>
             <button
               type="submit"
-              className={`px-5 py-2.5 text-xs font-black text-white active:scale-[0.98] rounded-xl transition-all shadow-md cursor-pointer flex items-center gap-1.5 ${
+              disabled={isSubmitting}
+              className={`px-5 py-2.5 text-xs font-black text-white active:scale-[0.98] disabled:opacity-60 disabled:cursor-not-allowed rounded-xl transition-all shadow-md cursor-pointer flex items-center gap-1.5 ${
                 outcome === 'completed'
                   ? 'bg-emerald-600 hover:bg-emerald-700 shadow-emerald-200'
                   : 'bg-rose-700 hover:bg-rose-800 shadow-rose-200'

@@ -10,6 +10,7 @@ import {
   PlanningPeriodConfig,
   NotificationScheduleConfig,
   CalendarSyncSettings,
+  NationalHolidaysConfig,
 } from '../types';
 import { exportTasksToIcs, parseIcsToFullBackupPackage } from './icsParser';
 import { exportTextFile, ExportDownloadResult } from './fileExport';
@@ -32,6 +33,7 @@ export interface BoardExportPackage {
     planningPeriod?: PlanningPeriodConfig;
     notificationSchedule?: NotificationScheduleConfig;
     calendarSyncSettings?: CalendarSyncSettings;
+    nationalHolidays?: NationalHolidaysConfig;
   };
 }
 

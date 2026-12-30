@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { TaskItem, CustomTag, TaskStatus, Board, CustomPriorityDefinition, BackgroundTone } from '../types';
 import { calculateTimeLevel } from '../utils/timeColor';
 import { formatRecurrenceLabel } from '../utils/recurrence';
@@ -6,6 +6,7 @@ import { sortTasksByPriorityAndUrgency } from '../utils/prioritySort';
 import { OptionPickerModal, PickerOption } from './OptionPickerModal';
 import { PriorityIcon } from './PriorityIcon';
 import { formatShortDateWithDayInitial } from '../utils/dateFormat';
+import { toLocalDateKey } from '../utils/dateTime';
 import {
   CheckCircle2,
   Clock,
@@ -71,15 +72,18 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
   const [whatsappDraftText, setWhatsappDraftText] = useState('');
   const [whatsappCopied, setWhatsappCopied] = useState(false);
 
-  // Filter ranges computation
+  const [visibleRowLimit, setVisibleRowLimit] = useState<number>(100);
+  const localTodayKey = toLocalDateKey(new Date());
+
+  // Filter ranges computation (auto-refreshes when local calendar day rolls over)
   const { startOfThisWeek, endOfThisWeek, startOfNextWeek, endOfNextWeek, startOfThisMonth, endOfThisMonth } = useMemo(() => {
     const now = new Date();
     const dayOfWeek = (now.getDay() + 6) % 7; // Mon = 0, Sun = 6
     const startWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOfWeek, 0, 0, 0, 0);
-    const endWeek = new Date(startWeek.getTime() + 7 * 24 * 60 * 60 * 1000 - 1);
+    const endWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOfWeek + 6, 23, 59, 59, 999);
 
-    const startNext = new Date(endWeek.getTime() + 1);
-    const endNext = new Date(startNext.getTime() + 7 * 24 * 60 * 60 * 1000 - 1);
+    const startNext = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOfWeek + 7, 0, 0, 0, 0);
+    const endNext = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOfWeek + 13, 23, 59, 59, 999);
 
     const startMonth = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
     const endMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
@@ -92,7 +96,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
       startOfThisMonth: startMonth.getTime(),
       endOfThisMonth: endMonth.getTime(),
     };
-  }, []);
+  }, [localTodayKey]);
 
   interface TableEntry {
     key: string;
@@ -257,6 +261,27 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
     return sortTasksByPriorityAndUrgency(filteredTasks, allPriorities);
   }, [filteredTasks, allPriorities]);
 
+  useEffect(() => {
+    setVisibleRowLimit(100);
+  }, [deliveryFilter, completionFilter, semaforoFilter, groupSeries]);
+
+  const renderedTasks = useMemo(
+    () => (sortedTasks.length > visibleRowLimit ? sortedTasks.slice(0, visibleRowLimit) : sortedTasks),
+    [sortedTasks, visibleRowLimit]
+  );
+
+  const boardById = useMemo(() => {
+    const map = new Map<string, Board>();
+    allBoards?.forEach((b) => map.set(b.id, b));
+    return map;
+  }, [allBoards]);
+
+  const tagByName = useMemo(() => {
+    const map = new Map<string, CustomTag>();
+    allTags.forEach((t) => map.set(t.name, t));
+    return map;
+  }, [allTags]);
+
   const visibleSelectableIds = useMemo(() => {
     const ids: string[] = [];
     sortedTasks.forEach((t) => {
@@ -273,32 +298,45 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
   const someVisibleSelected =
     !allVisibleSelected && visibleSelectableIds.some((id) => selectedTaskIds?.has(id));
 
-  // Count tallies for quick badges
-  const overdueCount = useMemo(() => {
+  // Single-pass count tallies for filter badges
+  const {
+    overdueCount,
+    thisWeekCount,
+    nextWeekCount,
+    thisMonthCount,
+    pendingCount,
+    completedCount,
+  } = useMemo(() => {
     const now = Date.now();
-    return baseTasks.filter((t) => t.status !== 'done' && new Date(t.endDate).getTime() < now).length;
-  }, [baseTasks]);
+    let overdue = 0;
+    let thisWeek = 0;
+    let nextWeek = 0;
+    let thisMonth = 0;
+    let pending = 0;
+    let completed = 0;
 
-  const thisWeekCount = useMemo(() => {
-    return baseTasks.filter((t) => {
+    for (const t of baseTasks) {
+      if (t.status === 'done') {
+        completed++;
+      } else {
+        pending++;
+      }
       const end = new Date(t.endDate).getTime();
-      return end >= startOfThisWeek && end <= endOfThisWeek;
-    }).length;
-  }, [baseTasks, startOfThisWeek, endOfThisWeek]);
+      if (t.status !== 'done' && end < now) overdue++;
+      if (end >= startOfThisWeek && end <= endOfThisWeek) thisWeek++;
+      if (end >= startOfNextWeek && end <= endOfNextWeek) nextWeek++;
+      if (end >= startOfThisMonth && end <= endOfThisMonth) thisMonth++;
+    }
 
-  const nextWeekCount = useMemo(() => {
-    return baseTasks.filter((t) => {
-      const end = new Date(t.endDate).getTime();
-      return end >= startOfNextWeek && end <= endOfNextWeek;
-    }).length;
-  }, [baseTasks, startOfNextWeek, endOfNextWeek]);
-
-  const thisMonthCount = useMemo(() => {
-    return baseTasks.filter((t) => {
-      const end = new Date(t.endDate).getTime();
-      return end >= startOfThisMonth && end <= endOfThisMonth;
-    }).length;
-  }, [baseTasks, startOfThisMonth, endOfThisMonth]);
+    return {
+      overdueCount: overdue,
+      thisWeekCount: thisWeek,
+      nextWeekCount: nextWeek,
+      thisMonthCount: thisMonth,
+      pendingCount: pending,
+      completedCount: completed,
+    };
+  }, [baseTasks, startOfThisWeek, endOfThisWeek, startOfNextWeek, endOfNextWeek, startOfThisMonth, endOfThisMonth]);
 
   const [activePickerModal, setActivePickerModal] = useState<'delivery' | 'completion' | 'semaforo' | null>(null);
 
@@ -311,9 +349,6 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
     { id: 'next_week', label: `🗓️ Próxima Semana (${nextWeekCount})`, description: 'Entregas programadas para la siguiente semana' },
     { id: 'this_month', label: `📆 Este Mes (${thisMonthCount})`, description: 'Entregas programadas para este mes' },
   ];
-
-  const pendingCount = useMemo(() => baseTasks.filter((t) => t.status !== 'done').length, [baseTasks]);
-  const completedCount = useMemo(() => baseTasks.filter((t) => t.status === 'done').length, [baseTasks]);
 
   const completionOptions: PickerOption[] = [
     { id: 'all', label: `Todas las Tareas (${baseTasks.length})`, description: 'Mostrar tareas activas y completadas' },
@@ -612,7 +647,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                sortedTasks.map((task, idx) => {
+                renderedTasks.map((task, idx) => {
                   const entry = entryByDisplayId.get(task.id);
                   const actionTask = entry?.actionTask || task;
                   const isGroupedSeries = Boolean(entry?.isGroupedSeries);
@@ -623,7 +658,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                   const isDone = task.status === 'done';
                   const isMissed = isDone && task.completionOutcome === 'missed';
                   const timeCalc = calculateTimeLevel(task.startDate, task.endDate, Date.now(), isDone, task.completionOutcome);
-                  const taskBoard = allBoards?.find((b) => b.id === task.boardId);
+                  const taskBoard = boardById.get(task.boardId);
                   const entryIds = cycles.map((c) => c.id);
                   const allEntrySelected = entryIds.length > 0 && entryIds.every((id) => selectedTaskIds?.has(id));
                   const someEntrySelected = !allEntrySelected && entryIds.some((id) => selectedTaskIds?.has(id));
@@ -892,7 +927,7 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
                         <td className="py-3 px-4">
                           <div className="flex flex-wrap gap-1">
                             {task.tags.map((tagName) => {
-                              const tagObj = allTags.find((t) => t.name === tagName);
+                              const tagObj = tagByName.get(tagName);
                               const color = tagObj?.color || '#64748b';
                               return (
                                 <span
@@ -1020,6 +1055,20 @@ export const TaskListView: React.FC<TaskListViewProps> = ({
             </tbody>
           </table>
         </div>
+        {sortedTasks.length > renderedTasks.length && (
+          <div className="p-3 bg-slate-50/90 border-t border-slate-200 flex items-center justify-between gap-3 text-xs">
+            <span className="text-slate-500 font-medium tabular-nums">
+              Mostrando {renderedTasks.length} de {sortedTasks.length} tareas
+            </span>
+            <button
+              type="button"
+              onClick={() => setVisibleRowLimit((prev) => prev + 100)}
+              className="px-3.5 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-xl font-bold text-slate-700 cursor-pointer transition-colors"
+            >
+              Mostrar {Math.min(100, sortedTasks.length - renderedTasks.length)} más
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Option Picker Modals for Filter Selections */}

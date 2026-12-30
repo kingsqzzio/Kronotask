@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { verifyBiometricCredential, setVaultLocked } from '../services/biometrics';
-import { Fingerprint, Lock, ShieldCheck, KeyRound, AlertCircle } from 'lucide-react';
+import { Fingerprint, ShieldCheck, AlertCircle } from 'lucide-react';
 
 interface BiometricLockScreenProps {
   onUnlocked: () => void;
@@ -26,16 +26,6 @@ export const BiometricLockScreen: React.FC<BiometricLockScreenProps> = ({ onUnlo
     }
   };
 
-  const handleBypassWithPin = () => {
-    const pin = window.prompt('Introduce PIN de respaldo (por defecto: 1234):');
-    if (pin === '1234' || pin === 'admin') {
-      setVaultLocked(false);
-      onUnlocked();
-    } else if (pin !== null) {
-      setErrorMsg('PIN de respaldo incorrecto.');
-    }
-  };
-
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/90 backdrop-blur-md">
       <div className="bg-white rounded-3xl shadow-2xl max-w-sm w-full p-8 text-center border border-slate-200 animate-in zoom-in-95 duration-200">
@@ -55,7 +45,7 @@ export const BiometricLockScreen: React.FC<BiometricLockScreenProps> = ({ onUnlo
           </div>
         )}
 
-        <div className="mt-6 space-y-2.5">
+        <div className="mt-6">
           <button
             type="button"
             disabled={loading}
@@ -64,15 +54,6 @@ export const BiometricLockScreen: React.FC<BiometricLockScreenProps> = ({ onUnlo
           >
             <ShieldCheck className="w-4 h-4" />
             {loading ? 'Leyendo sensor...' : 'Desbloquear con Huella / Face ID'}
-          </button>
-
-          <button
-            type="button"
-            onClick={handleBypassWithPin}
-            className="w-full py-2.5 px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-          >
-            <KeyRound className="w-3.5 h-3.5" />
-            PIN de respaldo
           </button>
         </div>
       </div>

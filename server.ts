@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import fs from 'fs';
@@ -22,7 +23,23 @@ function readHeaderValue(req: Request, name: string): string {
   return typeof raw === 'string' ? raw.trim() : '';
 }
 
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a).digest();
+  const digestB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
 function extractKingsUser(req: Request): KingsHubUser | null {
+  const configuredSecret = String(process.env.KINGS_PROXY_SECRET || '').trim();
+  if (!configuredSecret) {
+    return null;
+  }
+
+  const providedSecret = readHeaderValue(req, 'x-kings-proxy-secret');
+  if (!providedSecret || !timingSafeEqualStrings(providedSecret, configuredSecret)) {
+    return null;
+  }
+
   const id = readHeaderValue(req, 'x-kings-user-id');
   const email = readHeaderValue(req, 'x-kings-user-email');
   const role = readHeaderValue(req, 'x-kings-user-role') || 'user';
@@ -45,7 +62,43 @@ function kingsAuthMiddleware(req: Request, _res: Response, next: NextFunction) {
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', true);
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    if (req.secure || req.header('x-forwarded-proto') === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+
+    const isDevMode =
+      process.env.VITE_DEV_SERVER === 'true' ||
+      (process.env.NODE_ENV !== 'production' &&
+        !fs.existsSync(path.join(path.resolve(__dirname, 'dist'), 'index.html')));
+
+    const scriptSrc = isDevMode
+      ? "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://apis.google.com https://accounts.google.com"
+      : "script-src 'self' 'unsafe-inline' https://apis.google.com https://accounts.google.com";
+
+    const cspDirectives = [
+      "default-src 'self'",
+      "base-uri 'self'",
+      "object-src 'none'",
+      "form-action 'self'",
+      "frame-ancestors 'self' https://*.google.com https://*.googleapis.com https://aistudio.google.com https://*.run.app https://kings.qzz.io https://*.kings.qzz.io",
+      scriptSrc,
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+      "font-src 'self' data: https://fonts.gstatic.com",
+      "img-src 'self' data: blob: https:",
+      "media-src 'self' data: blob:",
+      "worker-src 'self' blob:",
+      "frame-src 'self' https://accounts.google.com https://*.firebaseapp.com https://*.web.app",
+      "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://*.firestore.googleapis.com wss://*.firebaseio.com https://*.supabase.co wss://*.supabase.co https://accounts.google.com https://oauth2.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://api.open-meteo.com",
+    ];
+    res.setHeader('Content-Security-Policy', cspDirectives.join('; '));
+    next();
+  });
   app.use(express.json({ limit: '1mb' }));
   app.use(kingsAuthMiddleware);
 
@@ -120,7 +173,7 @@ async function startServer() {
   } else {
     app.get('/', (req: Request, res: Response) => {
       const hasKingsProxy =
-        Boolean(readHeaderValue(req, 'x-kings-user-id')) ||
+        Boolean((req as Request & { kingsUser?: KingsHubUser | null }).kingsUser) ||
         readHeaderValue(req, 'x-forwarded-prefix') === BASE_PATH;
       if (hasKingsProxy && hasDist) {
         res.sendFile(distIndexPath);
@@ -149,6 +202,18 @@ async function startServer() {
       res.sendFile(distIndexPath);
     });
   }
+
+  app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) {
+      return;
+    }
+    if (err instanceof SyntaxError && (err as any).status === 400 && 'body' in err) {
+      res.status(400).json({ error: 'Solicitud JSON inválida.' });
+      return;
+    }
+    console.error('Unhandled Express error:', err?.message || 'Unknown error');
+    res.status(500).json({ error: 'Error interno del servidor.' });
+  });
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Taskings server listening on http://0.0.0.0:${PORT}${BASE_PATH}/`);

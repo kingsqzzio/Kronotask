@@ -1,6 +1,23 @@
 import { ComplianceMetrics, TaskItem } from '../types';
 import { calculateTimeLevel } from '../utils/timeColor';
 import { formatRecurrenceLabel } from '../utils/recurrence';
+import { safeParseDate, toLocalDateKey } from '../utils/dateTime';
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function escapeCsvCell(value: unknown): string {
+  const raw = String(value ?? '');
+  const trimmedStart = raw.replace(/^[\u0000-\u0020]+/, '');
+  const neutralized = /^[=+\-@\t\r]/.test(trimmedStart) ? `'${raw}` : raw;
+  return `"${neutralized.replace(/"/g, '""')}"`;
+}
 
 export function calculateComplianceMetrics(tasks: TaskItem[]): ComplianceMetrics {
   const totalTasks = tasks.length;
@@ -32,8 +49,11 @@ export function calculateComplianceMetrics(tasks: TaskItem[]): ComplianceMetrics
   const now = Date.now();
 
   tasks.forEach((task) => {
-    const end = new Date(task.endDate).getTime();
-    const start = new Date(task.startDate).getTime();
+    const parsedEnd = safeParseDate(task.endDate);
+    const parsedStart = safeParseDate(task.startDate);
+    if (!parsedEnd) return;
+    const end = parsedEnd.getTime();
+    const start = parsedStart ? parsedStart.getTime() : end;
 
     if (task.status === 'done') {
       if (task.completionOutcome === 'missed') {
@@ -41,7 +61,7 @@ export function calculateComplianceMetrics(tasks: TaskItem[]): ComplianceMetrics
         closedMissedTasks++;
       } else {
         completedTasks++;
-        const completedTime = task.completedAt ? new Date(task.completedAt).getTime() : now;
+        const completedTime = safeParseDate(task.completedAt)?.getTime() ?? now;
         if (completedTime <= end) {
           completedOnTime++;
         } else {
@@ -133,30 +153,30 @@ export function exportTasksToExcel(tasks: TaskItem[], dateRangeText?: string) {
     }
 
     return [
-      `"${t.id}"`,
-      `"${t.boardId || 'General'}"`,
-      `"${t.title.replace(/"/g, '""')}"`,
-      `"${t.status}"`,
-      `"${timeCalc.label}"`,
-      `"${timeCalc.percentElapsed.toFixed(1)}%"`,
-      `"${timeCalc.remainingText}"`,
-      `"${t.priority}"`,
-      `"${t.type}"`,
-      `"${new Date(t.startDate).toLocaleString()}"`,
-      `"${new Date(t.endDate).toLocaleString()}"`,
-      `"${t.completedAt ? new Date(t.completedAt).toLocaleString() : 'Pendiente'}"`,
-      `"${complianceStatus}"`,
-      `"${formatRecurrenceLabel(t.recurrence)}"`,
-      `"${t.tags.join(', ')}"`,
-      `"${t.attachments.length}"`,
-      `"${t.comments.length}"`,
+      escapeCsvCell(t.id),
+      escapeCsvCell(t.boardId || 'General'),
+      escapeCsvCell(t.title),
+      escapeCsvCell(t.status),
+      escapeCsvCell(timeCalc.label),
+      escapeCsvCell(`${timeCalc.percentElapsed.toFixed(1)}%`),
+      escapeCsvCell(timeCalc.remainingText),
+      escapeCsvCell(t.priority),
+      escapeCsvCell(t.type),
+      escapeCsvCell(new Date(t.startDate).toLocaleString()),
+      escapeCsvCell(new Date(t.endDate).toLocaleString()),
+      escapeCsvCell(t.completedAt ? new Date(t.completedAt).toLocaleString() : 'Pendiente'),
+      escapeCsvCell(complianceStatus),
+      escapeCsvCell(formatRecurrenceLabel(t.recurrence)),
+      escapeCsvCell(t.tags.join(', ')),
+      escapeCsvCell(t.attachments.length),
+      escapeCsvCell(t.comments.length),
     ].join(',');
   });
 
   const summaryLines = [
     '',
     '--- RESUMEN EJECUTIVO DE CUMPLIMIENTO ---',
-    ...(dateRangeText ? [`"Rango de Fechas Analizado","${dateRangeText}"`] : []),
+    ...(dateRangeText ? [`"Rango de Fechas Analizado",${escapeCsvCell(dateRangeText)}`] : []),
     `"Total Tareas Analizadas",${metrics.totalTasks}`,
     `"Tareas Evaluadas (Cerradas o Vencidas)",${metrics.evaluatedTasks}`,
     `"Tasa de Cumplimiento (${metrics.completedOnTime} a tiempo de ${metrics.evaluatedTasks} evaluadas)",${metrics.complianceRate}%`,
@@ -175,7 +195,7 @@ export function exportTasksToExcel(tasks: TaskItem[], dateRangeText?: string) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.setAttribute('href', url);
-  link.setAttribute('download', `ChronoTask_Reporte_Cumplimiento_${new Date().toISOString().slice(0, 10)}.csv`);
+  link.setAttribute('download', `ChronoTask_Reporte_Cumplimiento_${toLocalDateKey(new Date())}.csv`);
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
@@ -200,25 +220,23 @@ export function printCompliancePDF(tasks: TaskItem[], dateRangeText?: string) {
 
     return `
       <tr style="border-bottom: 1px solid #e2e8f0; font-size: 12px;">
-        <td style="padding: 8px 10px; font-weight: 600;">${t.title}</td>
+        <td style="padding: 8px 10px; font-weight: 600;">${escapeHtml(t.title)}</td>
         <td style="padding: 8px 10px;">
-          <span style="display: inline-block; width: 10px; height: 10px; border-radius: 50%; background-color: ${colorHex}; margin-right: 6px;"></span>
-          ${timeCalc.label}
+          <span style="display: inline-block; width: 10px; height: 10px; border-radius: 50%; background-color: ${escapeHtml(colorHex)}; margin-right: 6px;"></span>
+          ${escapeHtml(timeCalc.label)}
         </td>
-        <td style="padding: 8px 10px; text-transform: capitalize;">${t.priority}</td>
-        <td style="padding: 8px 10px; text-transform: capitalize;">${t.status.replace('_', ' ')}</td>
-        <td style="padding: 8px 10px;">${new Date(t.startDate).toLocaleDateString()}</td>
-        <td style="padding: 8px 10px; font-weight: 600;">${new Date(t.endDate).toLocaleDateString()} ${new Date(t.endDate).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</td>
+        <td style="padding: 8px 10px; text-transform: capitalize;">${escapeHtml(t.priority)}</td>
+        <td style="padding: 8px 10px; text-transform: capitalize;">${escapeHtml(t.status.replace('_', ' '))}</td>
+        <td style="padding: 8px 10px;">${escapeHtml(new Date(t.startDate).toLocaleDateString())}</td>
+        <td style="padding: 8px 10px; font-weight: 600;">${escapeHtml(new Date(t.endDate).toLocaleDateString())} ${escapeHtml(new Date(t.endDate).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}</td>
         <td style="padding: 8px 10px; font-weight: 500; color: ${timeCalc.isOverdue && t.status !== 'done' ? '#b91c1c' : '#334155'};">
-          ${timeCalc.remainingText}
+          ${escapeHtml(timeCalc.remainingText)}
         </td>
       </tr>
     `;
   }).join('');
 
-  const printWindow = window.open('', '_blank');
-  if (!printWindow) {
-    alert('Por favor permite ventanas emergentes para generar el PDF');
+  if (typeof document === 'undefined') {
     return;
   }
 
@@ -227,6 +245,7 @@ export function printCompliancePDF(tasks: TaskItem[], dateRangeText?: string) {
     <html lang="es">
     <head>
       <meta charset="utf-8">
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
       <title>Reporte de Cumplimiento - ChronoTask</title>
       <style>
         body {
@@ -309,14 +328,9 @@ export function printCompliancePDF(tasks: TaskItem[], dateRangeText?: string) {
           <div style="font-size: 13px; color: #64748b; margin-top: 4px;">Auditoría de plazos, semáforo de tiempo y rendimiento de proyectos</div>
         </div>
         <div class="meta-info">
-          <div><strong>Fecha Emisión:</strong> ${nowStr}</div>
-          ${dateRangeText ? `<div><strong>Rango Evaluado:</strong> ${dateRangeText}</div>` : ''}
+          <div><strong>Fecha Emisión:</strong> ${escapeHtml(nowStr)}</div>
+          ${dateRangeText ? `<div><strong>Rango Evaluado:</strong> ${escapeHtml(dateRangeText)}</div>` : ''}
           <div><strong>Total Tareas:</strong> ${metrics.totalTasks}</div>
-          <div class="no-print" style="margin-top: 8px;">
-            <button onclick="window.print()" style="padding: 6px 14px; background: #2563eb; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: 600;">
-              Imprimir / Guardar como PDF
-            </button>
-          </div>
         </div>
       </div>
 
@@ -366,20 +380,45 @@ export function printCompliancePDF(tasks: TaskItem[], dateRangeText?: string) {
           ${taskRowsHtml}
         </tbody>
       </table>
-
-      <script>
-        window.addEventListener('load', () => {
-          setTimeout(() => {
-            window.print();
-          }, 400);
-        });
-      </script>
     </body>
     </html>
   `;
 
-  printWindow.document.write(html);
-  printWindow.document.close();
+  const iframe = document.createElement('iframe');
+  iframe.setAttribute('aria-hidden', 'true');
+  iframe.setAttribute('sandbox', 'allow-same-origin allow-modals');
+  iframe.style.position = 'fixed';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  iframe.style.opacity = '0';
+  iframe.style.pointerEvents = 'none';
+  iframe.srcdoc = html;
+
+  const cleanup = () => {
+    setTimeout(() => {
+      if (iframe.parentNode) {
+        iframe.parentNode.removeChild(iframe);
+      }
+    }, 1000);
+  };
+
+  iframe.addEventListener('load', () => {
+    try {
+      const win = iframe.contentWindow;
+      if (win) {
+        win.addEventListener('afterprint', cleanup, { once: true });
+        win.focus();
+        win.print();
+      }
+    } catch {
+      // ignore print dialog timing issues inside restricted webviews
+    } finally {
+      setTimeout(cleanup, 15000);
+    }
+  });
+
+  document.body.appendChild(iframe);
 }
 
 export interface ReportDateRange {
@@ -405,13 +444,16 @@ export function filterTasksByDateRange(tasks: TaskItem[], range?: ReportDateRang
   if (!range || range.preset === 'all' || (!range.startDate && !range.endDate)) {
     return tasks;
   }
-  const startMs = range.startDate ? new Date(range.startDate).getTime() : -Infinity;
-  const endMs = range.endDate ? new Date(range.endDate).getTime() : Infinity;
+  const startMs = safeParseDate(range.startDate)?.getTime() ?? -Infinity;
+  const endMs = safeParseDate(range.endDate)?.getTime() ?? Infinity;
 
   return tasks.filter((t) => {
-    const taskStart = new Date(t.startDate).getTime();
-    const taskEnd = new Date(t.endDate).getTime();
-    const taskComp = t.completedAt ? new Date(t.completedAt).getTime() : null;
+    const parsedStart = safeParseDate(t.startDate);
+    const parsedEnd = safeParseDate(t.endDate);
+    if (!parsedStart && !parsedEnd) return false;
+    const taskStart = parsedStart ? parsedStart.getTime() : parsedEnd!.getTime();
+    const taskEnd = parsedEnd ? parsedEnd.getTime() : parsedStart!.getTime();
+    const taskComp = safeParseDate(t.completedAt)?.getTime() ?? null;
 
     // 1. Tarea completada dentro del período o cuya fecha fin cae en el rango
     if (taskComp && taskComp >= startMs && taskComp <= endMs) return true;
@@ -435,8 +477,9 @@ export function calculateWeeklyComplianceStats(
 
   // Rango personalizado explícito
   if (range && range.startDate && range.endDate && range.preset !== 'all') {
-    const rangeStart = new Date(range.startDate);
-    const rangeEnd = new Date(range.endDate);
+    const rangeStart = safeParseDate(range.startDate);
+    const rangeEnd = safeParseDate(range.endDate);
+    if (rangeStart && rangeEnd && rangeStart.getTime() <= rangeEnd.getTime()) {
 
     const startDay = rangeStart.getDay();
     const diffToMonday = (startDay === 0 ? -6 : 1) - startDay;
@@ -463,6 +506,7 @@ export function calculateWeeklyComplianceStats(
       });
 
       curStart.setDate(curStart.getDate() + 7);
+    }
     }
   }
 
@@ -507,8 +551,10 @@ export function calculateWeeklyComplianceStats(
     let overdue = 0;
 
     tasks.forEach((t) => {
-      const taskEnd = new Date(t.endDate).getTime();
-      const taskComp = t.completedAt ? new Date(t.completedAt).getTime() : null;
+      const parsedEnd = safeParseDate(t.endDate);
+      if (!parsedEnd) return;
+      const taskEnd = parsedEnd.getTime();
+      const taskComp = safeParseDate(t.completedAt)?.getTime() ?? null;
 
       if (t.status === 'done') {
         if (t.completionOutcome === 'missed') {
@@ -539,7 +585,7 @@ export function calculateWeeklyComplianceStats(
       : 100;
 
     return {
-      weekKey: w.start.toISOString().slice(0, 10),
+      weekKey: toLocalDateKey(w.start),
       label: w.label,
       shortLabel: w.shortLabel,
       startDate: w.start.toISOString(),

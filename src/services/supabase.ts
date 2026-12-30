@@ -9,6 +9,7 @@ import {
   CustomTag,
   CustomTypeDefinition,
   LightThemeConfig,
+  NationalHolidaysConfig,
   NotificationScheduleConfig,
   PlanningPeriodConfig,
   QuadrantConfig,
@@ -56,6 +57,7 @@ export type SyncableSettingsPayload = {
   planningPeriod?: PlanningPeriodConfig;
   notificationSchedule?: NotificationScheduleConfig;
   calendarSyncSettings?: CalendarSyncSettings;
+  nationalHolidays?: NationalHolidaysConfig;
   sharedBoards?: SharedBoardConfig[];
   sharedSubscriptions?: SharedBoardSubscription[];
   currentBoardId?: string;
@@ -946,6 +948,7 @@ function mapSettingsRowToClient(row: Record<string, any>): Record<string, any> {
     planningPeriod: row.planning_period ?? undefined,
     notificationSchedule: row.notification_schedule ?? undefined,
     calendarSyncSettings: row.calendar_sync_settings ?? undefined,
+    nationalHolidays: row.national_holidays ?? undefined,
     sharedBoards: Array.isArray(row.shared_boards) ? row.shared_boards : undefined,
     sharedSubscriptions: Array.isArray(row.shared_subscriptions) ? row.shared_subscriptions : undefined,
     currentBoardId: row.current_board_id ?? undefined,
@@ -971,6 +974,7 @@ function mapClientSettingsToDbPatch(input: Record<string, any>): Record<string, 
       input.calendarSyncSettings as CalendarSyncSettings
     );
   }
+  if (input.nationalHolidays !== undefined) dbPatch.national_holidays = input.nationalHolidays;
   if (input.sharedBoards !== undefined) dbPatch.shared_boards = input.sharedBoards;
   if (input.sharedSubscriptions !== undefined) dbPatch.shared_subscriptions = input.sharedSubscriptions;
   if (input.currentBoardId !== undefined) dbPatch.current_board_id = input.currentBoardId;
@@ -1162,6 +1166,9 @@ export async function seedInitialSupabaseSettingsIfMissing(
     }
     if (!existing.notificationSchedule && localSettings.notificationSchedule) {
       patch.notificationSchedule = localSettings.notificationSchedule;
+    }
+    if (!existing.nationalHolidays && localSettings.nationalHolidays?.holidays?.length) {
+      patch.nationalHolidays = localSettings.nationalHolidays;
     }
     if ((!existing.sharedBoards || existing.sharedBoards.length === 0) && localSettings.sharedBoards?.length) {
       patch.sharedBoards = localSettings.sharedBoards;
@@ -1451,6 +1458,7 @@ export async function replaceSupabaseRealtimeStateWithSnapshot(
     planningPeriod: snapshotData.planningPeriod,
     notificationSchedule: snapshotData.notificationSchedule,
     calendarSyncSettings: snapshotData.calendarSyncSettings,
+    nationalHolidays: snapshotData.nationalHolidays,
     sharedBoards: snapshotData.sharedBoards,
     sharedSubscriptions: snapshotData.sharedSubscriptions,
   });
@@ -1461,6 +1469,12 @@ export async function replaceSupabaseRealtimeStateWithSnapshot(
 // ============================================================================
 
 function mapSharedBoardRow(row: Record<string, any>): SharedBoardConfig {
+  const rawEditors = Array.isArray(row.allowed_editor_emails)
+    ? row.allowed_editor_emails
+        .map((email: any) => String(email || '').trim().toLowerCase())
+        .filter((email: string) => Boolean(email) && email.includes('@'))
+        .slice(0, 50)
+    : [];
   return {
     shareId: String(row.share_id),
     ownerKey: String(row.owner_key),
@@ -1469,6 +1483,7 @@ function mapSharedBoardRow(row: Record<string, any>): SharedBoardConfig {
     sourceBoardId: String(row.source_board_id),
     sourceBoardName: String(row.source_board_name || 'Tablero'),
     permission: row.permission === 'edit' ? 'edit' : 'view',
+    allowedEditorEmails: rawEditors,
     feedToken: String(row.feed_token),
     active: Boolean(row.active),
     createdAt: String(row.created_at),
@@ -1483,6 +1498,13 @@ export async function upsertSharedBoardConfigInSupabase(
   if (!session.ok) {
     throw new Error(session.reason || 'Sesión Supabase requerida para compartir tablero.');
   }
+  const allowedEditorEmails = Array.from(
+    new Set(
+      (Array.isArray(config.allowedEditorEmails) ? config.allowedEditorEmails : [])
+        .map((email) => String(email || '').trim().toLowerCase())
+        .filter((email) => email.length <= 200 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+    )
+  ).slice(0, 50);
   const client = getAuthedClient();
   const { error } = await client.from('chronotask_shared_boards').upsert(
     {
@@ -1493,6 +1515,7 @@ export async function upsertSharedBoardConfigInSupabase(
       source_board_id: config.sourceBoardId,
       source_board_name: (config.sourceBoardName || 'Tablero').slice(0, 120),
       permission: config.permission,
+      allowed_editor_emails: allowedEditorEmails,
       feed_token: config.feedToken,
       active: Boolean(config.active),
       created_at: config.createdAt || new Date().toISOString(),
@@ -1509,7 +1532,12 @@ export async function upsertSharedBoardConfigInSupabase(
 
 export async function updateSharedBoardMetadataInSupabase(
   config: SharedBoardConfig,
-  patch: Partial<Pick<SharedBoardConfig, 'permission' | 'feedToken' | 'active' | 'sourceBoardName'>>
+  patch: Partial<
+    Pick<
+      SharedBoardConfig,
+      'permission' | 'allowedEditorEmails' | 'feedToken' | 'active' | 'sourceBoardName'
+    >
+  >
 ): Promise<SharedBoardConfig> {
   const next: SharedBoardConfig = {
     ...config,

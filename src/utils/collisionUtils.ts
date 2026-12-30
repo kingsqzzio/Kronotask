@@ -79,18 +79,32 @@ function findMaximalCollisionClusters(tasks: TaskItem[]): {
   }
 
   const rawByKey = new Map<string, RawCluster>();
+  let activePrior: NormalizedTaskWindow[] = [];
+  let startCursor = 0;
+  let endCursor = 0;
 
   for (const anchorMs of candidateAnchors) {
     const windowEndMs = anchorMs + COLLISION_WINDOW_MS;
-    const matching = normalized.filter((item) => {
-      if (item.startMs >= anchorMs && item.startMs < windowEndMs) {
-        return true;
+
+    // Move tasks that started before this anchorMs into activePrior
+    while (startCursor < normalized.length && normalized[startCursor].startMs < anchorMs) {
+      if (normalized[startCursor].endMs >= anchorMs + MIN_WINDOW_OVERLAP_MS) {
+        activePrior.push(normalized[startCursor]);
       }
-      if (item.startMs < anchorMs && item.endMs >= anchorMs + MIN_WINDOW_OVERLAP_MS) {
-        return true;
-      }
-      return false;
-    });
+      startCursor++;
+    }
+    // Prune tasks that no longer reach MIN_WINDOW_OVERLAP_MS past anchorMs
+    if (activePrior.length > 0) {
+      activePrior = activePrior.filter((item) => item.endMs >= anchorMs + MIN_WINDOW_OVERLAP_MS);
+    }
+
+    // Advance endCursor to include all tasks starting before windowEndMs
+    while (endCursor < normalized.length && normalized[endCursor].startMs < windowEndMs) {
+      endCursor++;
+    }
+
+    // Tasks starting inside [anchorMs, windowEndMs) are normalized[startCursor .. endCursor - 1]
+    const matching = [...activePrior, ...normalized.slice(startCursor, endCursor)];
 
     if (matching.length >= COLLISION_MIN_TASKS) {
       const key = getCollisionClusterKey(matching.map((m) => m.task.id));

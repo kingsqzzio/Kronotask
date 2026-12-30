@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS public.chronotask_user_settings (
   planning_period JSONB,
   notification_schedule JSONB,
   calendar_sync_settings JSONB,
+  national_holidays JSONB,
   shared_boards JSONB NOT NULL DEFAULT '[]'::jsonb,
   shared_subscriptions JSONB NOT NULL DEFAULT '[]'::jsonb,
   current_board_id TEXT,
@@ -28,6 +29,9 @@ CREATE TABLE IF NOT EXISTS public.chronotask_user_settings (
   migrated_at TIMESTAMPTZ,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.chronotask_user_settings
+  ADD COLUMN IF NOT EXISTS national_holidays JSONB;
 
 -- 2. Tareas normalizadas por fila (una edicion = una fila ligera, sin limite de documento)
 CREATE TABLE IF NOT EXISTS public.chronotask_tasks (
@@ -74,11 +78,15 @@ CREATE TABLE IF NOT EXISTS public.chronotask_shared_boards (
   source_board_id TEXT NOT NULL,
   source_board_name TEXT NOT NULL DEFAULT 'Tablero',
   permission TEXT NOT NULL CHECK (permission IN ('view', 'edit')),
+  allowed_editor_emails JSONB NOT NULL DEFAULT '[]'::jsonb,
   feed_token TEXT NOT NULL,
   active BOOLEAN NOT NULL DEFAULT true,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.chronotask_shared_boards
+  ADD COLUMN IF NOT EXISTS allowed_editor_emails JSONB NOT NULL DEFAULT '[]'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_chronotask_shared_boards_owner
   ON public.chronotask_shared_boards (owner_key);
@@ -254,7 +262,7 @@ CREATE POLICY chronotask_shared_tasks_owner_all
     )
   );
 
--- 2. Colaboradores con permiso de edicion en tableros activos
+-- 2. Colaboradores autorizados explicitamente con permiso de edicion en tableros activos
 DROP POLICY IF EXISTS chronotask_shared_tasks_editor_insert ON public.chronotask_shared_tasks;
 CREATE POLICY chronotask_shared_tasks_editor_insert
   ON public.chronotask_shared_tasks
@@ -266,6 +274,9 @@ CREATE POLICY chronotask_shared_tasks_editor_insert
       WHERE sb.share_id = chronotask_shared_tasks.share_id
         AND sb.active = true
         AND sb.permission = 'edit'
+        AND jsonb_typeof(sb.allowed_editor_emails) = 'array'
+        AND NULLIF(lower(COALESCE(auth.jwt() ->> 'email', '')), '') IS NOT NULL
+        AND sb.allowed_editor_emails ? lower(auth.jwt() ->> 'email')
     )
   );
 
@@ -280,6 +291,9 @@ CREATE POLICY chronotask_shared_tasks_editor_update
       WHERE sb.share_id = chronotask_shared_tasks.share_id
         AND sb.active = true
         AND sb.permission = 'edit'
+        AND jsonb_typeof(sb.allowed_editor_emails) = 'array'
+        AND NULLIF(lower(COALESCE(auth.jwt() ->> 'email', '')), '') IS NOT NULL
+        AND sb.allowed_editor_emails ? lower(auth.jwt() ->> 'email')
     )
   )
   WITH CHECK (
@@ -289,6 +303,9 @@ CREATE POLICY chronotask_shared_tasks_editor_update
       WHERE sb.share_id = chronotask_shared_tasks.share_id
         AND sb.active = true
         AND sb.permission = 'edit'
+        AND jsonb_typeof(sb.allowed_editor_emails) = 'array'
+        AND NULLIF(lower(COALESCE(auth.jwt() ->> 'email', '')), '') IS NOT NULL
+        AND sb.allowed_editor_emails ? lower(auth.jwt() ->> 'email')
     )
   );
 
@@ -303,6 +320,9 @@ CREATE POLICY chronotask_shared_tasks_editor_delete
       WHERE sb.share_id = chronotask_shared_tasks.share_id
         AND sb.active = true
         AND sb.permission = 'edit'
+        AND jsonb_typeof(sb.allowed_editor_emails) = 'array'
+        AND NULLIF(lower(COALESCE(auth.jwt() ->> 'email', '')), '') IS NOT NULL
+        AND sb.allowed_editor_emails ? lower(auth.jwt() ->> 'email')
     )
   );
 

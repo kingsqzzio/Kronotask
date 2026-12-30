@@ -10,6 +10,7 @@ import {
 import {
   clearGoogleCalendarAccessToken,
   getGoogleCalendarAccessToken,
+  getGoogleCalendarConnectedEmail,
   getServerAuthToken,
 } from './firebase';
 import {
@@ -34,6 +35,7 @@ import {
   extendRecurringSeries,
   replanSeriesFromTask,
 } from '../utils/recurrence';
+import { getLocalIanaTimeZone } from '../utils/dateTime';
 
 function normalizeCalendarMatchTitle(title?: string): string {
   const stripped = (title || '')
@@ -51,6 +53,8 @@ export interface ExternalCalendarEvent {
   description: string;
   startDate: string;
   endDate: string;
+  isAllDay?: boolean;
+  timezone?: string;
   meetingUrl?: string;
   targetBoardId: string;
   originBoardId?: string;
@@ -112,6 +116,81 @@ function buildApiUrl(subpath: string): string {
   return `${prefix}${subpath}`;
 }
 
+const SYNC_FETCH_TIMEOUT_MS = 15000;
+const GOOGLE_CALENDAR_SYNC_STATE_KEY = 'kronotask_gcal_sync_state_v1';
+
+interface GoogleSyncState {
+  syncToken: string;
+  windowSignature: string;
+  updatedAt: string;
+}
+
+function readGoogleSyncState(): GoogleSyncState | null {
+  try {
+    const raw = localStorage.getItem(GOOGLE_CALENDAR_SYNC_STATE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.syncToken === 'string' && typeof parsed.windowSignature === 'string') {
+      return parsed as GoogleSyncState;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writeGoogleSyncState(state: GoogleSyncState): void {
+  try {
+    localStorage.setItem(GOOGLE_CALENDAR_SYNC_STATE_KEY, JSON.stringify(state));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearGoogleCalendarSyncState(): void {
+  try {
+    localStorage.removeItem(GOOGLE_CALENDAR_SYNC_STATE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = SYNC_FETCH_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const externalSignal = init.signal;
+  const onExternalAbort = () => controller.abort();
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, {
+      ...init,
+      signal: controller.signal,
+    });
+  } catch (err: any) {
+    if (err?.name === 'AbortError' && !externalSignal?.aborted) {
+      throw new Error('La solicitud de calendario tardó demasiado en responder.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
 async function authenticatedServerFetch(subpath: string, init: RequestInit = {}): Promise<Response> {
   const token = await getServerAuthToken();
   const headers = new Headers(init.headers || {});
@@ -121,7 +200,7 @@ async function authenticatedServerFetch(subpath: string, init: RequestInit = {})
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  return fetch(buildApiUrl(subpath), {
+  return fetchWithTimeout(buildApiUrl(subpath), {
     ...init,
     headers,
     credentials: 'include',
@@ -141,106 +220,198 @@ function extractGoogleMeetingUrl(item: any): string | undefined {
   return match ? match[0] : undefined;
 }
 
+function parseGoogleCalendarItem(item: any, targetBoardId: string): ExternalCalendarEvent | null {
+  let startDate = '';
+  let endDate = '';
+  const isAllDay = Boolean(!item.start?.dateTime && item.start?.date);
+  const timezone = item.start?.timeZone
+    ? String(item.start.timeZone)
+    : isAllDay
+    ? getLocalIanaTimeZone()
+    : undefined;
+
+  if (item.start?.dateTime) {
+    startDate = new Date(item.start.dateTime).toISOString();
+  } else if (item.start?.date) {
+    const [y, m, d] = String(item.start.date).split('-').map(Number);
+    startDate = new Date(y, (m || 1) - 1, d || 1, 9, 0, 0).toISOString();
+  }
+  if (!startDate) return null;
+
+  if (item.end?.dateTime) {
+    endDate = new Date(item.end.dateTime).toISOString();
+  } else if (item.end?.date) {
+    const [y, m, d] = String(item.end.date).split('-').map(Number);
+    const inclusiveEnd = new Date(y, (m || 1) - 1, (d || 1) - 1, 21, 0, 0);
+    endDate =
+      inclusiveEnd.getTime() < new Date(startDate).getTime()
+        ? new Date(new Date(startDate).setHours(21, 0, 0, 0)).toISOString()
+        : inclusiveEnd.toISOString();
+  } else if (isAllDay) {
+    const s = new Date(startDate);
+    endDate = new Date(s.getFullYear(), s.getMonth(), s.getDate(), 21, 0, 0).toISOString();
+  } else {
+    endDate = new Date(new Date(startDate).getTime() + 60 * 60 * 1000).toISOString();
+  }
+
+  if (new Date(endDate).getTime() <= new Date(startDate).getTime()) {
+    endDate = isAllDay
+      ? new Date(
+          new Date(startDate).getFullYear(),
+          new Date(startDate).getMonth(),
+          new Date(startDate).getDate(),
+          21,
+          0,
+          0
+        ).toISOString()
+      : new Date(new Date(startDate).getTime() + 30 * 60 * 1000).toISOString();
+  }
+
+  const descParts: string[] = [];
+  if (item.organizer?.displayName || item.organizer?.email) {
+    descParts.push(`Organizador: ${item.organizer.displayName || item.organizer.email}`);
+  }
+  if (item.location) {
+    descParts.push(`Ubicación: ${item.location}`);
+  }
+  if (item.description) {
+    descParts.push(String(item.description).trim());
+  }
+
+  return {
+    source: 'google',
+    externalEventId: String(item.id),
+    externalCalendarId: 'primary',
+    externalCalendarName: 'Google Calendar',
+    title: String(item.summary || 'Evento de Google Calendar').trim(),
+    description: descParts.join('\n\n'),
+    startDate,
+    endDate,
+    isAllDay,
+    timezone,
+    meetingUrl: extractGoogleMeetingUrl(item),
+    targetBoardId,
+  };
+}
+
+export async function fetchGoogleCalendarEventsIncremental(
+  accessToken: string,
+  startIso: string,
+  endIso: string,
+  targetBoardId: string,
+  windowSignature?: string
+): Promise<{
+  events: ExternalCalendarEvent[];
+  cancelledEventIds: string[];
+  isIncremental: boolean;
+}> {
+  const MAX_GOOGLE_PAGES = 12;
+  const runRequestLoop = async (activeSyncToken: string | null) => {
+    const events: ExternalCalendarEvent[] = [];
+    const cancelledEventIds: string[] = [];
+    let pageToken = '';
+    let nextSyncToken = '';
+
+    for (let page = 0; page < MAX_GOOGLE_PAGES; page++) {
+      const params = new URLSearchParams({
+        singleEvents: 'true',
+        maxResults: '250',
+      });
+      if (activeSyncToken) {
+        params.set('syncToken', activeSyncToken);
+        params.set('showDeleted', 'true');
+      } else {
+        params.set('timeMin', startIso);
+        params.set('timeMax', endIso);
+        params.set('orderBy', 'startTime');
+      }
+      if (pageToken) params.set('pageToken', pageToken);
+
+      const res = await fetchWithTimeout(
+        `https://www.googleapis.com/calendar/v3/calendars/primary/events?${params.toString()}`,
+        {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+          },
+        }
+      );
+
+      if (res.status === 410 && activeSyncToken) {
+        return { gone410: true as const, events: [], cancelledEventIds: [], nextSyncToken: '' };
+      }
+
+      if (res.status === 401 || res.status === 403) {
+        clearGoogleCalendarAccessToken();
+        clearGoogleCalendarSyncState();
+        const err: Error & { needsAuth?: boolean } = new Error(
+          'La autorización de Google Calendar expiró o fue revocada. Vuelve a autorizar en Ajustes.'
+        );
+        err.needsAuth = true;
+        throw err;
+      }
+
+      if (!res.ok) {
+        throw new Error(`Google Calendar respondió HTTP ${res.status}.`);
+      }
+
+      const data = await res.json();
+      for (const item of data.items || []) {
+        if (item.status === 'cancelled') {
+          if (item.id) cancelledEventIds.push(String(item.id));
+          continue;
+        }
+        const parsed = parseGoogleCalendarItem(item, targetBoardId);
+        if (parsed) {
+          events.push(parsed);
+        }
+      }
+
+      pageToken = data.nextPageToken || '';
+      if (!pageToken) {
+        nextSyncToken = typeof data.nextSyncToken === 'string' ? data.nextSyncToken : '';
+        break;
+      }
+    }
+
+    return { gone410: false as const, events, cancelledEventIds, nextSyncToken };
+  };
+
+  const storedState = windowSignature ? readGoogleSyncState() : null;
+  const usableSyncToken =
+    storedState && storedState.windowSignature === windowSignature ? storedState.syncToken : null;
+
+  let isIncremental = Boolean(usableSyncToken);
+  let result = await runRequestLoop(usableSyncToken);
+
+  if (result.gone410) {
+    clearGoogleCalendarSyncState();
+    isIncremental = false;
+    result = await runRequestLoop(null);
+  }
+
+  if (windowSignature && result.nextSyncToken) {
+    writeGoogleSyncState({
+      syncToken: result.nextSyncToken,
+      windowSignature,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  return {
+    events: result.events,
+    cancelledEventIds: result.cancelledEventIds,
+    isIncremental,
+  };
+}
+
 export async function fetchGoogleCalendarEvents(
   accessToken: string,
   startIso: string,
   endIso: string,
   targetBoardId: string
 ): Promise<ExternalCalendarEvent[]> {
-  const events: ExternalCalendarEvent[] = [];
-  let pageToken = '';
-
-  for (let page = 0; page < 4; page++) {
-    const params = new URLSearchParams({
-      timeMin: startIso,
-      timeMax: endIso,
-      singleEvents: 'true',
-      orderBy: 'startTime',
-      maxResults: '250',
-    });
-    if (pageToken) params.set('pageToken', pageToken);
-
-    const res = await fetch(
-      `https://www.googleapis.com/calendar/v3/calendars/primary/events?${params.toString()}`,
-      {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-        },
-      }
-    );
-
-    if (res.status === 401 || res.status === 403) {
-      clearGoogleCalendarAccessToken();
-      const err: Error & { needsAuth?: boolean } = new Error(
-        'La autorización de Google Calendar expiró o fue revocada. Vuelve a autorizar en Ajustes.'
-      );
-      err.needsAuth = true;
-      throw err;
-    }
-
-    if (!res.ok) {
-      throw new Error(`Google Calendar respondió HTTP ${res.status}.`);
-    }
-
-    const data = await res.json();
-    for (const item of data.items || []) {
-      if (item.status === 'cancelled') continue;
-
-      let startDate = '';
-      let endDate = '';
-
-      if (item.start?.dateTime) {
-        startDate = new Date(item.start.dateTime).toISOString();
-      } else if (item.start?.date) {
-        const [y, m, d] = String(item.start.date).split('-').map(Number);
-        startDate = new Date(y, (m || 1) - 1, d || 1, 9, 0, 0).toISOString();
-      }
-      if (!startDate) continue;
-
-      if (item.end?.dateTime) {
-        endDate = new Date(item.end.dateTime).toISOString();
-      } else if (item.end?.date) {
-        const [y, m, d] = String(item.end.date).split('-').map(Number);
-        const endExclusive = new Date(y, (m || 1) - 1, d || 1, 18, 0, 0);
-        endDate = new Date(endExclusive.getTime() - 24 * 60 * 60 * 1000).toISOString();
-      } else {
-        endDate = new Date(new Date(startDate).getTime() + 60 * 60 * 1000).toISOString();
-      }
-
-      if (new Date(endDate).getTime() <= new Date(startDate).getTime()) {
-        endDate = new Date(new Date(startDate).getTime() + 30 * 60 * 1000).toISOString();
-      }
-
-      const descParts: string[] = [];
-      if (item.organizer?.displayName || item.organizer?.email) {
-        descParts.push(`Organizador: ${item.organizer.displayName || item.organizer.email}`);
-      }
-      if (item.location) {
-        descParts.push(`Ubicación: ${item.location}`);
-      }
-      if (item.description) {
-        descParts.push(String(item.description).trim());
-      }
-
-      events.push({
-        source: 'google',
-        externalEventId: String(item.id),
-        externalCalendarId: 'primary',
-        externalCalendarName: 'Google Calendar',
-        title: String(item.summary || 'Evento de Google Calendar').trim(),
-        description: descParts.join('\n\n'),
-        startDate,
-        endDate,
-        meetingUrl: extractGoogleMeetingUrl(item),
-        targetBoardId,
-      });
-    }
-
-    pageToken = data.nextPageToken || '';
-    if (!pageToken) break;
-  }
-
-  return events;
+  const result = await fetchGoogleCalendarEventsIncremental(accessToken, startIso, endIso, targetBoardId);
+  return result.events;
 }
 
 export function normalizeIcsUrl(rawUrl: string): string {
@@ -286,7 +457,7 @@ async function fetchRawIcsFromUrl(normalizedUrl: string): Promise<string> {
       const sameOriginUrl = normalizedUrl.startsWith(window.location.origin) || normalizedUrl.startsWith('/')
         ? normalizedUrl
         : normalizedUrl;
-      const directRes = await fetch(sameOriginUrl, {
+      const directRes = await fetchWithTimeout(sameOriginUrl, {
         headers: {
           Accept: 'text/calendar, text/plain, */*',
           'Cache-Control': 'no-cache, no-store, max-age=0',
@@ -386,6 +557,8 @@ export async function fetchIcsFeedDetailed(
       description: ev.description,
       startDate: ev.startDate,
       endDate: ev.endDate,
+      isAllDay: ev.isAllDay,
+      timezone: ev.timezone,
       meetingUrl: ev.meetingUrl,
       targetBoardId: feed.boardId,
       originBoardId: ev.originBoardId,
@@ -441,6 +614,8 @@ export function parseLocalIcsFileToEvents(
     description: ev.description,
     startDate: ev.startDate,
     endDate: ev.endDate,
+    isAllDay: ev.isAllDay,
+    timezone: ev.timezone,
     meetingUrl: ev.meetingUrl,
     targetBoardId,
     originBoardId: ev.originBoardId,
@@ -796,6 +971,8 @@ export function upsertCalendarEventsIntoTasks(
         current.description !== ev.description ||
         current.startDate !== ev.startDate ||
         current.endDate !== effectiveEndDate ||
+        Boolean(current.isAllDay) !== Boolean(ev.isAllDay) ||
+        (current.timezone || '') !== (ev.timezone || '') ||
         (current.meetingUrl || '') !== (ev.meetingUrl || '') ||
         (current.externalCalendarName || '') !== ev.externalCalendarName ||
         current.externalEventId !== ev.externalEventId ||
@@ -818,6 +995,8 @@ export function upsertCalendarEventsIntoTasks(
           assignee: nextAssignee,
           startDate: ev.startDate,
           endDate: effectiveEndDate,
+          isAllDay: ev.isAllDay,
+          timezone: ev.timezone ?? current.timezone,
           meetingUrl: ev.meetingUrl || current.meetingUrl,
           externalSource: ev.source,
           externalEventId: ev.externalEventId,
@@ -1046,6 +1225,8 @@ export function upsertCalendarEventsIntoTasks(
         status: initialStatus,
         startDate: ev.startDate,
         endDate: ev.endDate,
+        isAllDay: ev.isAllDay,
+        timezone: ev.timezone,
         completedAt:
           initialStatus === 'done' ? ev.completedAt || ev.endDate || nowIso : null,
         completionOutcome:
@@ -1182,7 +1363,9 @@ export async function runCalendarSyncAllEnabled(params: {
   let googleNeedsAuth = false;
   let googleSyncedAt: string | undefined;
   let googleSucceeded = false;
+  let googleIsIncremental = false;
   const activeGoogleEventIds = new Set<string>();
+  const cancelledGoogleEventIds = new Set<string>();
   const syncedIcsFeedIds: string[] = [];
 
   interface SucceededIcsFeedInfo {
@@ -1206,17 +1389,23 @@ export async function runCalendarSyncAllEnabled(params: {
       errors.push('Google Calendar requiere autorización en Ajustes.');
     } else {
       try {
-        const gEvents = await fetchGoogleCalendarEvents(
+        const googleTargetBoardId = settings.google.boardId || fallbackBoardId;
+        const googleAccountEmail = getGoogleCalendarConnectedEmail() || '';
+        const googleWindowSig = `${googleAccountEmail}|${googleTargetBoardId}|${settings.syncDaysBehind || 1}|${settings.syncDaysAhead || 30}`;
+        const gResult = await fetchGoogleCalendarEventsIncremental(
           token,
           startIso,
           endIso,
-          settings.google.boardId || fallbackBoardId
+          googleTargetBoardId,
+          googleWindowSig
         );
-        collectedEvents.push(...gEvents);
-        gEvents.forEach((ev) => activeGoogleEventIds.add(ev.externalEventId));
+        collectedEvents.push(...gResult.events);
+        gResult.events.forEach((ev) => activeGoogleEventIds.add(ev.externalEventId));
+        gResult.cancelledEventIds.forEach((id) => cancelledGoogleEventIds.add(id));
+        googleIsIncremental = gResult.isIncremental;
         googleSucceeded = true;
         googleSyncedAt = new Date().toISOString();
-        providerMessages.push(`Google: ${gEvents.length}`);
+        providerMessages.push(`Google: ${gResult.events.length}`);
       } catch (err: any) {
         if (err?.needsAuth) googleNeedsAuth = true;
         errors.push(err?.message || 'Error sincronizando Google Calendar.');
@@ -1437,7 +1626,10 @@ export async function runCalendarSyncAllEnabled(params: {
       const extId = t.externalEventId || '';
       const isLocallyCompleted = t.status === 'done' || Boolean(t.sharedLocalCompleted);
       const isUserPeriodic = Boolean(t.recurrence?.enabled || t.recurrenceSeriesId);
-      if (!activeGoogleEventIds.has(extId) && overlapsSyncWindow(t) && !isLocallyCompleted && !isUserPeriodic) {
+      const shouldRemoveGoogleTask = googleIsIncremental
+        ? cancelledGoogleEventIds.has(extId)
+        : !activeGoogleEventIds.has(extId) && overlapsSyncWindow(t);
+      if (shouldRemoveGoogleTask && !isLocallyCompleted && !isUserPeriodic) {
         removedTaskIds.push(t.id);
         clearTaskNotificationCache(t.id);
         return false;

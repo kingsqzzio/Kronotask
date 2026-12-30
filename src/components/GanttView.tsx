@@ -3,6 +3,7 @@ import { TaskItem, CustomTag, Board, CustomPriorityDefinition } from '../types';
 import { calculateTimeLevel } from '../utils/timeColor';
 import { sortTasksByPriorityAndUrgency, sortTasksByDeadlineAndPriority } from '../utils/prioritySort';
 import { formatShortDateWithDayInitial } from '../utils/dateFormat';
+import { addCalendarDaysLocal, getLocalDayBoundsMs, toLocalDateKey } from '../utils/dateTime';
 import { PriorityIcon } from './PriorityIcon';
 import { ChevronLeft, ChevronRight, Calendar, ZoomIn, ZoomOut, Clock, ArrowUpDown, ChevronDown } from 'lucide-react';
 import { OptionPickerModal, PickerOption } from './OptionPickerModal';
@@ -70,7 +71,7 @@ export const GanttView: React.FC<GanttViewProps> = ({
   const visibleGanttTasks = useMemo(() => {
     if (timeFilter === 'all') return sortedGanttTasks;
     const days = Number(timeFilter);
-    const limitMs = Date.now() + days * 24 * 60 * 60 * 1000;
+    const { endMs: limitMs } = getLocalDayBoundsMs(addCalendarDaysLocal(new Date(), days));
     return sortedGanttTasks.filter((t) => {
       const sMs = new Date(t.startDate).getTime();
       return isNaN(sMs) || sMs <= limitMs;
@@ -95,23 +96,31 @@ export const GanttView: React.FC<GanttViewProps> = ({
     },
   ];
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  const localTodayKey = toLocalDateKey(new Date());
 
-  const timelineStart = new Date(today);
-  timelineStart.setDate(timelineStart.getDate() + startDateOffset);
+  const boardById = useMemo(() => {
+    const map = new Map<string, Board>();
+    allBoards?.forEach((b) => map.set(b.id, b));
+    return map;
+  }, [allBoards]);
 
-  const daysList: Date[] = [];
-  for (let i = 0; i < zoomDays; i++) {
-    const d = new Date(timelineStart);
-    d.setDate(d.getDate() + i);
-    daysList.push(d);
-  }
-
-  const timelineEnd = new Date(timelineStart);
-  timelineEnd.setDate(timelineEnd.getDate() + zoomDays);
-
-  const totalTimelineMs = timelineEnd.getTime() - timelineStart.getTime();
+  const { today, timelineStart, timelineEnd, daysList, totalTimelineMs } = useMemo(() => {
+    const now = new Date();
+    const todayLocal = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const tStart = addCalendarDaysLocal(todayLocal, startDateOffset);
+    const list: Date[] = [];
+    for (let i = 0; i < zoomDays; i++) {
+      list.push(addCalendarDaysLocal(tStart, i));
+    }
+    const tEnd = addCalendarDaysLocal(tStart, zoomDays);
+    return {
+      today: todayLocal,
+      timelineStart: tStart,
+      timelineEnd: tEnd,
+      daysList: list,
+      totalTimelineMs: Math.max(1, tEnd.getTime() - tStart.getTime()),
+    };
+  }, [localTodayKey, startDateOffset, zoomDays]);
 
   // Scroll to 'today' on initial mount
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -271,9 +280,11 @@ export const GanttView: React.FC<GanttViewProps> = ({
                 No hay tareas que inicien dentro del periodo seleccionado ({timeFilter === 'all' ? 'Todas' : timeFilter === '7' ? '1 semana' : timeFilter === '14' ? '2 semanas' : '1 mes'}).
               </div>
             ) : (
-              visibleGanttTasks.map((task, idx) => {
+              (() => {
+                const ganttNowMs = Date.now();
+                return visibleGanttTasks.map((task) => {
                 const isDone = task.status === 'done';
-                const timeCalc = calculateTimeLevel(task.startDate, task.endDate, Date.now(), isDone);
+                const timeCalc = calculateTimeLevel(task.startDate, task.endDate, ganttNowMs, isDone);
                 const leftPos = getPositionPercent(task.startDate);
                 const widthPercent = getWidthPercent(task.startDate, task.endDate);
 
@@ -298,7 +309,7 @@ export const GanttView: React.FC<GanttViewProps> = ({
 
                 return (
                   <div
-                    key={`${task.id}-${idx}`}
+                    key={task.id}
                     onClick={() => onSelectTask(task)}
                     className="flex items-center hover:bg-slate-50 cursor-pointer group transition-colors relative min-h-[54px]"
                   >
@@ -307,7 +318,7 @@ export const GanttView: React.FC<GanttViewProps> = ({
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex items-center gap-1.5 truncate">
                           {isMasterView && (() => {
-                            const taskBoard = allBoards?.find((b) => b.id === task.boardId);
+                            const taskBoard = boardById.get(task.boardId);
                             return taskBoard ? (
                               <span
                                 className="w-2 h-2 rounded-full shrink-0 shadow-2xs"
@@ -387,7 +398,8 @@ export const GanttView: React.FC<GanttViewProps> = ({
                     </div>
                   </div>
                 );
-              })
+                });
+              })()
             )}
           </div>
         </div>

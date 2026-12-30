@@ -16,8 +16,11 @@ import {
   DEFAULT_CALENDAR_SYNC_SETTINGS,
   SharedBoardConfig,
   SharedBoardSubscription,
+  NationalHolidaysConfig,
+  DEFAULT_NATIONAL_HOLIDAYS,
 } from '../types';
 import { deduplicateTaskList } from '../utils/taskDeduplication';
+import { sanitizeHolidaysConfig } from '../utils/holidays';
 
 const STORAGE_BG_TONE_KEY = 'kronotask_bg_tone_v1';
 
@@ -41,9 +44,9 @@ export function saveBackgroundTone(tone: BackgroundTone) {
   }
 }
 
-const STORAGE_TASKS_KEY = 'kronotask_tasks_v5';
+export const STORAGE_TASKS_KEY = 'kronotask_tasks_v5';
 const STORAGE_TAGS_KEY = 'kronotask_tags_v5';
-const STORAGE_BOARDS_KEY = 'kronotask_boards_v5';
+export const STORAGE_BOARDS_KEY = 'kronotask_boards_v5';
 const STORAGE_TYPES_KEY = 'kronotask_types_v5';
 const STORAGE_PRIORITIES_KEY = 'kronotask_priorities_v5';
 const STORAGE_THEME_KEY = 'kronotask_theme_v5';
@@ -158,9 +161,9 @@ export function loadTasks(): TaskItem[] {
   return [];
 }
 
-export function saveTasks(tasks: TaskItem[]) {
+export function saveTasks(tasks: TaskItem[], options?: { skipDeduplicate?: boolean }) {
   try {
-    const clean = deduplicateStorageTasks(tasks);
+    const clean = options?.skipDeduplicate ? tasks : deduplicateStorageTasks(tasks);
     localStorage.setItem(STORAGE_TASKS_KEY, JSON.stringify(clean));
   } catch (e) {
     console.error('Error saving tasks:', e);
@@ -519,6 +522,32 @@ export function saveSharedSubscriptions(subs: SharedBoardSubscription[]) {
     localStorage.setItem(STORAGE_SHARED_SUBSCRIPTIONS_KEY, JSON.stringify(subs));
   } catch (e) {
     console.error('Error saving shared subscriptions:', e);
+  }
+}
+
+const STORAGE_NATIONAL_HOLIDAYS_KEY = 'kronotask_national_holidays_v1';
+
+export function loadNationalHolidays(): NationalHolidaysConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_NATIONAL_HOLIDAYS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return sanitizeHolidaysConfig(parsed);
+    }
+  } catch (e) {
+    console.error('Error loading national holidays:', e);
+  }
+  return { ...DEFAULT_NATIONAL_HOLIDAYS, holidays: [] };
+}
+
+export function saveNationalHolidays(config: NationalHolidaysConfig) {
+  try {
+    localStorage.setItem(
+      STORAGE_NATIONAL_HOLIDAYS_KEY,
+      JSON.stringify(sanitizeHolidaysConfig(config))
+    );
+  } catch (e) {
+    console.error('Error saving national holidays:', e);
   }
 }
 

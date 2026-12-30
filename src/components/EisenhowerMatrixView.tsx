@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { TaskItem, CustomTag, Board, TaskStatus, CustomPriorityDefinition, QuadrantConfig, DEFAULT_QUADRANT_CONFIG, BackgroundTone } from '../types';
 import { TaskCard } from './TaskCard';
 import { calculateTimeLevel } from '../utils/timeColor';
@@ -297,7 +297,13 @@ export const EisenhowerMatrixView: React.FC<EisenhowerMatrixViewProps> = ({
   onToggleSelectTask,
   onToggleSelectMany,
 }) => {
-  const quadrants = getQuadrants3x3(quadrantConfig);
+  const quadrants = useMemo(() => getQuadrants3x3(quadrantConfig), [quadrantConfig]);
+
+  const boardById = useMemo(() => {
+    const map = new Map<string, Board>();
+    allBoards?.forEach((b) => map.set(b.id, b));
+    return map;
+  }, [allBoards]);
 
   const quadrantBgClass =
     bgTone === 'cream'
@@ -320,44 +326,54 @@ export const EisenhowerMatrixView: React.FC<EisenhowerMatrixViewProps> = ({
       ? 'border-[#d0d6df] bg-[#dbe1e9]/40 text-slate-500'
       : 'border-slate-200/80 bg-white/40 text-slate-400';
 
-  // Filter active tasks
-  const filteredTasks = tasks.filter((t) => {
-    if (t.status === 'done') return false;
-
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      const matchTitle = (t.title || '').toLowerCase().includes(q);
-      const matchDesc = (t.description || '').toLowerCase().includes(q);
-      const matchAssignee = (t.assignee || '').toLowerCase().includes(q);
-      const matchDep = (t.dependsOnPerson || '').toLowerCase().includes(q);
-      const matchTags = Array.isArray(t.tags) && t.tags.some((tag) => (tag || '').toLowerCase().includes(q));
-      if (!matchTitle && !matchDesc && !matchAssignee && !matchDep && !matchTags) return false;
+  // Filter active tasks and assign all 9 quadrants in a single pass
+  const quadrantBuckets = useMemo(() => {
+    const buckets = new Map<number, TaskItem[]>();
+    for (let qNum = 1; qNum <= 9; qNum++) {
+      buckets.set(qNum, []);
     }
 
-    if (filterPriority !== 'all' && t.priority !== filterPriority) return false;
-    if (filterType !== 'all' && t.type !== filterType) return false;
-    if (filterTag !== 'all' && (!Array.isArray(t.tags) || !t.tags.includes(filterTag))) return false;
-    if (filterAssignee !== 'all') {
-      const normalized = (t.assignee || '').trim();
-      const dep = (t.dependsOnPerson || '').trim();
-      if (filterAssignee === '__unassigned__') {
-        if (normalized || dep) return false;
-      } else if (normalized !== filterAssignee && dep !== filterAssignee) {
-        return false;
+    const q = searchQuery.trim().toLowerCase();
+    const nowMs = Date.now();
+
+    for (const t of tasks) {
+      if (t.status === 'done') continue;
+
+      if (q) {
+        const matchTitle = (t.title || '').toLowerCase().includes(q);
+        const matchDesc = (t.description || '').toLowerCase().includes(q);
+        const matchAssignee = (t.assignee || '').toLowerCase().includes(q);
+        const matchDep = (t.dependsOnPerson || '').toLowerCase().includes(q);
+        const matchTags = Array.isArray(t.tags) && t.tags.some((tag) => (tag || '').toLowerCase().includes(q));
+        if (!matchTitle && !matchDesc && !matchAssignee && !matchDep && !matchTags) continue;
       }
+
+      if (filterPriority !== 'all' && t.priority !== filterPriority) continue;
+      if (filterType !== 'all' && t.type !== filterType) continue;
+      if (filterTag !== 'all' && (!Array.isArray(t.tags) || !t.tags.includes(filterTag))) continue;
+      if (filterAssignee !== 'all') {
+        const normalized = (t.assignee || '').trim();
+        const dep = (t.dependsOnPerson || '').trim();
+        if (filterAssignee === '__unassigned__') {
+          if (normalized || dep) continue;
+        } else if (normalized !== filterAssignee && dep !== filterAssignee) {
+          continue;
+        }
+      }
+
+      const info = calculateTaskUrgencyInfo(t, allPriorities, nowMs, quadrantConfig);
+      const list = buckets.get(info.quadrantNumber);
+      if (list) list.push(t);
     }
 
-    return true;
-  });
-
-  // Group tasks for 3x3 Grid by Quadrant (1 to 9) using quadrantConfig
-  const getTasksForQuadrant = (quadrantNumber: number) => {
-    const cellTasks = filteredTasks.filter((t) => {
-      const info = getRelativePriorityInfo(t, allPriorities, quadrantConfig);
-      return info.quadrantNumber === quadrantNumber;
-    });
-    return sortTasksByPriorityAndUrgency(cellTasks, allPriorities, Date.now(), quadrantConfig);
-  };
+    const result = new Map<number, { tasks: TaskItem[]; distinctCount: number; totalCount: number }>();
+    for (let qNum = 1; qNum <= 9; qNum++) {
+      const sorted = sortTasksByPriorityAndUrgency(buckets.get(qNum) || [], allPriorities, nowMs, quadrantConfig);
+      const counts = getDistinctTasksCount(sorted);
+      result.set(qNum, { tasks: sorted, ...counts });
+    }
+    return result;
+  }, [tasks, searchQuery, filterPriority, filterType, filterTag, filterAssignee, allPriorities, quadrantConfig]);
 
   const handleDragStart = (e: React.DragEvent, taskId: string) => {
     e.dataTransfer.setData('text/plain', taskId);
@@ -381,8 +397,10 @@ export const EisenhowerMatrixView: React.FC<EisenhowerMatrixViewProps> = ({
       <div>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
           {quadrants.map((q) => {
-            const cellTasks = getTasksForQuadrant(q.quadrantNumber);
-            const { distinctCount, totalCount } = getDistinctTasksCount(cellTasks);
+            const bucket = quadrantBuckets.get(q.quadrantNumber);
+            const cellTasks = bucket?.tasks || [];
+            const distinctCount = bucket?.distinctCount || 0;
+            const totalCount = bucket?.totalCount || 0;
             const IconComp = q.icon;
 
             return (
@@ -447,13 +465,13 @@ export const EisenhowerMatrixView: React.FC<EisenhowerMatrixViewProps> = ({
                       <p className="text-[11px] font-bold text-slate-500">Sin tareas aquí</p>
                     </div>
                   ) : (
-                    cellTasks.map((task, idx) => (
+                    cellTasks.map((task) => (
                       <TaskCard
-                        key={`${task.id}-${idx}`}
+                        key={task.id}
                         task={task}
                         allTags={allTags}
                         allPriorities={allPriorities}
-                        board={allBoards?.find((b) => b.id === task.boardId)}
+                        board={boardById.get(task.boardId)}
                         isMasterView={isMasterView}
                         showStatusArrows={false}
                         onSelect={onSelectTask}

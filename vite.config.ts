@@ -9,7 +9,23 @@ export default defineConfig(() => {
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
+      },
+    },
+    build: {
+      chunkSizeWarningLimit: 700,
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              { name: 'vendor-react', test: /node_modules\/(react|react-dom|scheduler)\// },
+              { name: 'vendor-firebase', test: /node_modules\/(@firebase|firebase)\// },
+              { name: 'vendor-supabase', test: /node_modules\/@supabase\// },
+              { name: 'vendor-icons', test: /node_modules\/lucide-react\// },
+              { name: 'vendor-capacitor', test: /node_modules\/@capacitor\// },
+            ],
+          },
+        },
       },
     },
     server: {

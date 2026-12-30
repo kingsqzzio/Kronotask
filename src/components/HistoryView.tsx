@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { TaskItem, CustomTag, Board } from '../types';
 import { formatRecurrenceLabel } from '../utils/recurrence';
 import {
@@ -46,45 +46,77 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'recurring' | 'single'>('all');
+  const [visibleLimit, setVisibleLimit] = useState<number>(100);
 
-  const filtered = completedTasks.filter((t) => {
-    if (filterMode === 'recurring' && !t.recurrence?.enabled) return false;
-    if (filterMode === 'single' && t.recurrence?.enabled) return false;
+  const boardById = useMemo(() => {
+    const map = new Map<string, Board>();
+    allBoards?.forEach((b) => map.set(b.id, b));
+    return map;
+  }, [allBoards]);
 
-    if (filterAssignee !== 'all') {
-      const normalized = (t.assignee || '').trim();
-      const dep = (t.dependsOnPerson || '').trim();
-      if (filterAssignee === '__unassigned__') {
-        if (normalized || dep) return false;
-      } else if (normalized !== filterAssignee && dep !== filterAssignee) {
-        return false;
+  const filtered = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return completedTasks.filter((t) => {
+      if (filterMode === 'recurring' && !t.recurrence?.enabled) return false;
+      if (filterMode === 'single' && t.recurrence?.enabled) return false;
+
+      if (filterAssignee !== 'all') {
+        const normalized = (t.assignee || '').trim();
+        const dep = (t.dependsOnPerson || '').trim();
+        if (filterAssignee === '__unassigned__') {
+          if (normalized || dep) return false;
+        } else if (normalized !== filterAssignee && dep !== filterAssignee) {
+          return false;
+        }
+      }
+
+      if (!q) return true;
+      return (
+        t.title.toLowerCase().includes(q) ||
+        t.description?.toLowerCase().includes(q) ||
+        t.assignee?.toLowerCase().includes(q) ||
+        t.dependsOnPerson?.toLowerCase().includes(q) ||
+        t.tags.some((tag) => tag.toLowerCase().includes(q))
+      );
+    });
+  }, [completedTasks, filterMode, filterAssignee, searchTerm]);
+
+  useEffect(() => {
+    setVisibleLimit(100);
+  }, [searchTerm, filterMode, filterAssignee]);
+
+  const renderedHistory = useMemo(
+    () => (filtered.length > visibleLimit ? filtered.slice(0, visibleLimit) : filtered),
+    [filtered, visibleLimit]
+  );
+
+  const { onTimeCount, missedCount, onTimePercent, recurringCount } = useMemo(() => {
+    let onTime = 0;
+    let missed = 0;
+    let recurring = 0;
+    const now = Date.now();
+
+    for (const t of completedTasks) {
+      if (t.recurrence?.enabled) recurring++;
+      if (t.completionOutcome === 'missed') {
+        missed++;
+      } else {
+        const end = new Date(t.endDate).getTime();
+        const completed = t.completedAt ? new Date(t.completedAt).getTime() : now;
+        if (completed <= end) onTime++;
       }
     }
 
-    if (!searchTerm.trim()) return true;
-    const q = searchTerm.toLowerCase();
-    return (
-      t.title.toLowerCase().includes(q) ||
-      t.description?.toLowerCase().includes(q) ||
-      t.assignee?.toLowerCase().includes(q) ||
-      t.dependsOnPerson?.toLowerCase().includes(q) ||
-      t.tags.some((tag) => tag.toLowerCase().includes(q))
-    );
-  });
+    const percent =
+      completedTasks.length > 0 ? Math.round((onTime / completedTasks.length) * 100) : 100;
 
-  const onTimeCount = completedTasks.filter((t) => {
-    if (t.completionOutcome === 'missed') return false;
-    const end = new Date(t.endDate).getTime();
-    const completed = t.completedAt ? new Date(t.completedAt).getTime() : Date.now();
-    return completed <= end;
-  }).length;
-
-  const missedCount = completedTasks.filter((t) => t.completionOutcome === 'missed').length;
-
-  const onTimePercent =
-    completedTasks.length > 0 ? Math.round((onTimeCount / completedTasks.length) * 100) : 100;
-
-  const recurringCount = completedTasks.filter((t) => t.recurrence?.enabled).length;
+    return {
+      onTimeCount: onTime,
+      missedCount: missed,
+      onTimePercent: percent,
+      recurringCount: recurring,
+    };
+  }, [completedTasks]);
 
   return (
     <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs space-y-4 p-4 sm:p-6">
@@ -227,19 +259,19 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               : 'No se encontraron tareas coincidentes en el historial.'}
           </div>
         ) : (
-          filtered.map((task, idx) => {
+          renderedHistory.map((task) => {
             const end = new Date(task.endDate).getTime();
             const completed = task.completedAt ? new Date(task.completedAt).getTime() : Date.now();
             const isMissed = task.completionOutcome === 'missed';
             const wasOnTime = !isMissed && completed <= end;
             const diffHours = Math.abs(completed - end) / (1000 * 60 * 60);
 
-            const taskBoard = allBoards?.find((b) => b.id === task.boardId);
+            const taskBoard = boardById.get(task.boardId);
             const isSelected = Boolean(selectedTaskIds?.has(task.id));
 
             return (
               <div
-                key={`${task.id}-${idx}`}
+                key={task.id}
                 onClick={() => {
                   if (selectionMode && onToggleSelectTask) {
                     onToggleSelectTask(task.id);
@@ -375,6 +407,20 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           })
         )}
       </div>
+      {filtered.length > renderedHistory.length && (
+        <div className="pt-2 flex items-center justify-between text-xs border-t border-slate-100">
+          <span className="text-slate-500 font-medium tabular-nums">
+            Mostrando {renderedHistory.length} de {filtered.length} registros
+          </span>
+          <button
+            type="button"
+            onClick={() => setVisibleLimit((prev) => prev + 100)}
+            className="px-3.5 py-1.5 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl font-bold text-slate-700 cursor-pointer transition-colors"
+          >
+            Mostrar {Math.min(100, filtered.length - renderedHistory.length)} más
+          </button>
+        </div>
+      )}
     </div>
   );
 };

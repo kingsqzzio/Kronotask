@@ -9,6 +9,7 @@ import {
   CustomTypeDefinition,
 } from '../types';
 import { getQuadrantForTask, getDistinctTasksCount } from '../utils/prioritySort';
+import { getTaskCalendarDayRange } from '../utils/dateTime';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
@@ -706,16 +707,39 @@ function markNotified(key: string) {
   persistNotifiedCache();
 }
 
+export function cancelDeliveredNotificationsForTasks(taskIds: string[]) {
+  if (!Capacitor.isNativePlatform() || taskIds.length === 0) return;
+  const targetSet = new Set(taskIds);
+  void LocalNotifications.getDeliveredNotifications()
+    .then(({ notifications }) => {
+      const matching = notifications.filter((n) => {
+        const extraTaskId = (n.extra as { taskId?: string } | undefined)?.taskId;
+        return Boolean(extraTaskId && targetSet.has(extraTaskId));
+      });
+      if (matching.length > 0) {
+        return LocalNotifications.removeDeliveredNotifications({ notifications: matching });
+      }
+      return undefined;
+    })
+    .catch(() => {
+      // ignore if native notification tray cannot be queried
+    });
+}
+
 export function clearTaskNotificationCache(taskId: string) {
   const keysToDelete: string[] = [];
   notifiedEventsCache.forEach((key) => {
     if (
       key === `overdue-${taskId}` ||
+      key.startsWith(`overdue-${taskId}-`) ||
       key === `imminent-${taskId}` ||
+      key.startsWith(`imminent-${taskId}-`) ||
       key === `start-exact-${taskId}` ||
+      key.startsWith(`start-exact-${taskId}-`) ||
       key.startsWith(`rem-start-${taskId}-`) ||
       key.startsWith(`rem-end-${taskId}-`) ||
-      key.startsWith(`unstarted-${taskId}-`)
+      key.startsWith(`unstarted-${taskId}-`) ||
+      key.startsWith(`reactivate-${taskId}-`)
     ) {
       keysToDelete.push(key);
     }
@@ -724,6 +748,7 @@ export function clearTaskNotificationCache(taskId: string) {
     keysToDelete.forEach((k) => notifiedEventsCache.delete(k));
     persistNotifiedCache();
   }
+  cancelDeliveredNotificationsForTasks([taskId]);
 }
 
 export function registerNotificationActionListener(handlers: {
@@ -849,9 +874,9 @@ function formatTime(isoString: string): string {
 }
 
 function buildTaskBody(task: TaskItem, extraInfo?: string): string {
-  const sTime = formatTime(task.startDate);
-  const eTime = formatTime(task.endDate);
-  const base = `⏰ Inicio: ${sTime} - Fin: ${eTime}`;
+  const base = task.isAllDay
+    ? '📅 Todo el día'
+    : `⏰ Inicio: ${formatTime(task.startDate)} - Fin: ${formatTime(task.endDate)}`;
   return extraInfo ? `${base}\n${extraInfo}` : base;
 }
 
@@ -1216,28 +1241,32 @@ export function checkTaskRemindersAndSchedules(
       const waitingElapsed = now - waitingStartTime;
 
       if (waitingElapsed >= FOUR_DAYS_MS) {
-        const settings = resolveTaskNotificationSettings(task, customTypes, scheduleConfig);
-        if (settings.enabled) {
-          if (!Capacitor.isNativePlatform()) {
-            soundService.playToneSpec(settings.tone);
+        const reactivateKey = `reactivate-${task.id}-${waitingStartTime}`;
+        if (!notifiedEventsCache.has(reactivateKey)) {
+          markNotified(reactivateKey);
+          const settings = resolveTaskNotificationSettings(task, customTypes, scheduleConfig);
+          if (settings.enabled) {
+            if (!Capacitor.isNativePlatform()) {
+              soundService.playToneSpec(settings.tone);
+            }
+            sendPushNotification(`⚡ Reactivación Automática: ${task.title}`, {
+              body: buildTaskBody(task, `Estuvo pausada durante 4 días. Reactivada como 'Activa'.`),
+              taskId: task.id,
+              tone: settings.tone,
+              typeDef: settings.typeDef,
+              isTaskCustom: settings.source === 'task_custom',
+            });
+            onInAppNotification({
+              id: reactivateKey,
+              title: `Reactivación: ${task.title}`,
+              body: buildTaskBody(task, `Estuvo pausada durante 4 días. Reactivada como 'Activa'.`),
+              type: 'info',
+              timestamp: new Date().toISOString(),
+              taskId: task.id,
+            });
           }
-          sendPushNotification(`⚡ Reactivación Automática: ${task.title}`, {
-            body: buildTaskBody(task, `Estuvo pausada durante 4 días. Reactivada como 'Activa'.`),
-            taskId: task.id,
-            tone: settings.tone,
-            typeDef: settings.typeDef,
-            isTaskCustom: settings.source === 'task_custom',
-          });
-          onInAppNotification({
-            id: `reactivate-${task.id}-${now}`,
-            title: `Reactivación: ${task.title}`,
-            body: buildTaskBody(task, `Estuvo pausada durante 4 días. Reactivada como 'Activa'.`),
-            type: 'info',
-            timestamp: new Date().toISOString(),
-            taskId: task.id,
-          });
+          onAutoReactivateWaitingTask(task.id);
         }
-        onAutoReactivateWaitingTask(task.id);
       }
     }
   });
@@ -1322,6 +1351,37 @@ export function checkTaskRemindersAndSchedules(
     const settings = resolveTaskNotificationSettings(task, customTypes, scheduleConfig);
     if (!settings.enabled) return;
 
+    // All-day tasks store local anchor hours (09:00-21:00), not meeting clock times.
+    // Skip timed start/end/imminent alerts and only trigger overdue on the following local day.
+    if (task.isAllDay) {
+      const dayRange = getTaskCalendarDayRange(task);
+      if (!dayRange) return;
+      const overdueKey = `overdue-${task.id}-${dayRange.endKey}`;
+      if (todayDateStr > dayRange.endKey && !notifiedEventsCache.has(overdueKey)) {
+        markNotified(overdueKey);
+        const body = buildTaskBody(task, `Fecha límite superada.`);
+        if (!isNative) {
+          soundService.playToneSpec(settings.tone);
+        }
+        sendPushNotification(`🚨 Tarea Vencida: ${task.title}`, {
+          body,
+          taskId: task.id,
+          tone: settings.tone,
+          typeDef: settings.typeDef,
+          isTaskCustom: settings.source === 'task_custom',
+        });
+        onInAppNotification({
+          id: `notif-${overdueKey}`,
+          title: `🚨 Tarea Vencida: ${task.title}`,
+          body,
+          type: 'overdue',
+          timestamp: new Date().toISOString(),
+          taskId: task.id,
+        });
+      }
+      return;
+    }
+
     const start = new Date(task.startDate).getTime();
     const end = new Date(task.endDate).getTime();
     if (isNaN(start) && isNaN(end)) return;
@@ -1338,12 +1398,12 @@ export function checkTaskRemindersAndSchedules(
       }
 
       startOffsets.forEach((offsetMinutes) => {
-        const startRemKey = `rem-start-${task.id}-${offsetMinutes}`;
+        const startRemKey = `rem-start-${task.id}-${start}-${offsetMinutes}`;
         if (notifiedEventsCache.has(startRemKey)) return;
 
         const targetMs = start - offsetMinutes * 60 * 1000;
         const msSinceTarget = now - targetMs;
-        if (msSinceTarget >= 0 && msSinceTarget <= 3 * 60 * 1000 && now < start) {
+        if (msSinceTarget >= 0 && msSinceTarget <= 10 * 60 * 1000 && now < start) {
           markNotified(startRemKey);
           const remainingMins = Math.max(1, Math.ceil((start - now) / 60000));
           const body = buildTaskBody(task, `Inicia en ${remainingMins} minuto${remainingMins === 1 ? '' : 's'}.`);
@@ -1368,10 +1428,10 @@ export function checkTaskRemindersAndSchedules(
         }
       });
 
-      // Exact Start Time Alert (fires at >= startDate within 3 min window, never early)
+      // Exact Start Time Alert (fires at >= startDate within 10 min catch-up window, never early)
       const msSinceStart = now - start;
-      const startExactKey = `start-exact-${task.id}`;
-      if (msSinceStart >= 0 && msSinceStart <= 3 * 60 * 1000 && !notifiedEventsCache.has(startExactKey)) {
+      const startExactKey = `start-exact-${task.id}-${start}`;
+      if (msSinceStart >= 0 && msSinceStart <= 10 * 60 * 1000 && !notifiedEventsCache.has(startExactKey)) {
         markNotified(startExactKey);
         const body = buildTaskBody(task, `Llegó la hora de inicio programada.`);
         if (!isNative) {
@@ -1399,12 +1459,12 @@ export function checkTaskRemindersAndSchedules(
     if (!isNaN(end)) {
       if (task.reminders && task.reminders.length > 0) {
         task.reminders.forEach((rem) => {
-          const endRemKey = `rem-end-${task.id}-${rem.offsetMinutes}`;
+          const endRemKey = `rem-end-${task.id}-${end}-${rem.offsetMinutes}`;
           if (notifiedEventsCache.has(endRemKey)) return;
 
           const targetEndMs = end - rem.offsetMinutes * 60 * 1000;
           const msSinceTarget = now - targetEndMs;
-          if (msSinceTarget >= 0 && msSinceTarget <= 3 * 60 * 1000 && now < end) {
+          if (msSinceTarget >= 0 && msSinceTarget <= 10 * 60 * 1000 && now < end) {
             markNotified(endRemKey);
             const body = buildTaskBody(task, `Faltan ${rem.offsetMinutes} minutos para la fecha límite.`);
             if (!isNative) {
@@ -1431,7 +1491,7 @@ export function checkTaskRemindersAndSchedules(
 
       // Imminent warning (< 15 min to deadline)
       const endDiffMinutes = Math.ceil((end - now) / (60 * 1000));
-      const imminentKey = `imminent-${task.id}`;
+      const imminentKey = `imminent-${task.id}-${end}`;
       if (endDiffMinutes <= 15 && endDiffMinutes > 0 && !notifiedEventsCache.has(imminentKey)) {
         markNotified(imminentKey);
         const body = buildTaskBody(task, `Quedan ${endDiffMinutes} minutos para el plazo límite.`);
@@ -1456,7 +1516,7 @@ export function checkTaskRemindersAndSchedules(
       }
 
       // Overdue (Black Tier)
-      const overdueKey = `overdue-${task.id}`;
+      const overdueKey = `overdue-${task.id}-${end}`;
       if (now >= end && !notifiedEventsCache.has(overdueKey)) {
         markNotified(overdueKey);
         const body = buildTaskBody(task, `Fecha límite superada.`);
@@ -1490,6 +1550,14 @@ export function checkTaskRemindersAndSchedules(
  * Includes the periodic Q1 + compact Q2 briefing at the configured time/periodicity,
  * plus optional individual task alerts sorted chronologically with per-task-type channels & tones.
  */
+let isSchedulingOSNotifications = false;
+let pendingOSNotificationArgs: {
+  tasks: TaskItem[];
+  quadrantConfig: QuadrantConfig;
+  scheduleConfig: NotificationScheduleConfig;
+  customTypes: CustomTypeDefinition[];
+} | null = null;
+
 export async function scheduleTaskOSNotifications(
   tasks: TaskItem[],
   quadrantConfig: QuadrantConfig = DEFAULT_QUADRANT_CONFIG,
@@ -1498,6 +1566,37 @@ export async function scheduleTaskOSNotifications(
 ) {
   if (!Capacitor.isNativePlatform()) return;
 
+  pendingOSNotificationArgs = {
+    tasks,
+    quadrantConfig,
+    scheduleConfig,
+    customTypes,
+  };
+  if (isSchedulingOSNotifications) return;
+
+  isSchedulingOSNotifications = true;
+  try {
+    while (pendingOSNotificationArgs) {
+      const next = pendingOSNotificationArgs;
+      pendingOSNotificationArgs = null;
+      await runScheduleTaskOSNotifications(
+        next.tasks,
+        next.quadrantConfig,
+        next.scheduleConfig,
+        next.customTypes
+      );
+    }
+  } finally {
+    isSchedulingOSNotifications = false;
+  }
+}
+
+async function runScheduleTaskOSNotifications(
+  tasks: TaskItem[],
+  quadrantConfig: QuadrantConfig = DEFAULT_QUADRANT_CONFIG,
+  scheduleConfig: NotificationScheduleConfig = DEFAULT_NOTIFICATION_SCHEDULE,
+  customTypes: CustomTypeDefinition[] = []
+) {
   try {
     await setupAndroidNotificationChannel(scheduleConfig, customTypes, tasks);
 
@@ -1565,6 +1664,9 @@ export async function scheduleTaskOSNotifications(
 
       for (const task of tasks) {
         if (task.status === 'done') continue;
+        // All-day tasks store anchor hours (09:00-21:00) rather than meeting times;
+        // they are included in periodic Q1/Q2 briefings and day-based overdue checks.
+        if (task.isAllDay) continue;
         const resolved = await getTaskChannelId(task);
         if (!resolved) continue;
 
