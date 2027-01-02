@@ -11,13 +11,20 @@ import {
 } from './dateTime';
 import { getActiveHolidaysConfig, getNextBusinessDay, isBusinessDay, isHolidayDate } from './holidays';
 
-export function addWorkdays(d: Date, workdaysToAdd: number): Date {
+export function addWorkdays(
+  d: Date,
+  workdaysToAdd: number,
+  options?: { avoidHolidays?: boolean }
+): Date {
   const result = new Date(d);
   const holidaysCfg = getActiveHolidaysConfig();
+  const skipHolidays = Boolean(options?.avoidHolidays && holidaysCfg.enabled);
   let added = 0;
   for (let guard = 0; guard < 1500 && added < workdaysToAdd; guard++) {
     result.setDate(result.getDate() + 1);
-    if (isBusinessDay(result, holidaysCfg)) {
+    const dow = result.getDay();
+    const isWeekday = dow !== 0 && dow !== 6;
+    if (isWeekday && (!skipHolidays || isBusinessDay(result, holidaysCfg))) {
       added++;
     }
   }
@@ -131,7 +138,8 @@ export function addRecurrenceInterval(
   interval: number,
   unit: RecurrenceUnit,
   weekDays?: number[],
-  anchor?: RecurrenceAnchor
+  anchor?: RecurrenceAnchor,
+  options?: { avoidHolidays?: boolean }
 ): Date {
   const safeInterval = Math.max(1, interval || 1);
   const effectiveWeekDays = getEffectiveWeekDays(unit, weekDays);
@@ -146,7 +154,7 @@ export function addRecurrenceInterval(
   if (unit === 'days' || unit === 'workdays') {
     const allowed = new Set(effectiveWeekDays);
     const holidaysCfg = getActiveHolidaysConfig();
-    const skipHolidays = unit === 'workdays' && holidaysCfg.enabled;
+    const skipHolidays = Boolean(options?.avoidHolidays && unit === 'workdays' && holidaysCfg.enabled);
     const result = new Date(d);
     let counted = 0;
     for (let step = 0; step < 800 && counted < safeInterval; step++) {
@@ -202,7 +210,8 @@ export function calculateNextOccurrence(
   currentStart: string,
   currentEnd: string,
   recurrence: RecurrenceRule,
-  anchor?: RecurrenceAnchor
+  anchor?: RecurrenceAnchor,
+  options?: { avoidHolidays?: boolean }
 ): { nextStart: string; nextEnd: string } {
   const start = safeParseDate(currentStart) || new Date();
   const end = safeParseDate(currentEnd) || new Date(start.getTime() + 60 * 60 * 1000);
@@ -213,10 +222,12 @@ export function calculateNextOccurrence(
     recurrence.interval,
     recurrence.unit,
     recurrence.weekDays,
-    effAnchor
+    effAnchor,
+    options
   );
   const holidaysCfg = getActiveHolidaysConfig();
   const shouldShift =
+    Boolean(options?.avoidHolidays) &&
     holidaysCfg.enabled &&
     holidaysCfg.autoShiftEnabled &&
     (recurrence.unit === 'workdays'
@@ -245,7 +256,8 @@ export function calculateAllOccurrences(
   startDateIso: string,
   endDateIso: string,
   recurrence: RecurrenceRule,
-  maxCap: number = 90
+  maxCap: number = 90,
+  options?: { avoidHolidays?: boolean }
 ): OccurrenceDateRange[] {
   if (!recurrence || !recurrence.enabled) {
     return [{ startDate: startDateIso, endDate: endDateIso, index: 1 }];
@@ -290,7 +302,8 @@ export function calculateAllOccurrences(
   }
 
   const holidaysCfg = getActiveHolidaysConfig();
-  const shouldShiftHoliday = holidaysCfg.enabled && holidaysCfg.autoShiftEnabled;
+  const shouldShiftHoliday =
+    Boolean(options?.avoidHolidays) && holidaysCfg.enabled && holidaysCfg.autoShiftEnabled;
 
   // Cursor lógico (no contaminado por desplazamientos de feriados)
   let ruleCursor = new Date(start);
@@ -385,7 +398,13 @@ export function generateRecurringTaskSeries(
   }
 
   const seriesId = options?.seriesId || baseTask.recurrenceSeriesId || `series-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-  const occurrences = calculateAllOccurrences(baseTask.startDate, baseTask.endDate, baseTask.recurrence);
+  const occurrences = calculateAllOccurrences(
+    baseTask.startDate,
+    baseTask.endDate,
+    baseTask.recurrence,
+    90,
+    { avoidHolidays: baseTask.externalSource === 'ics' }
+  );
   const total = occurrences.length;
   const baseTaskIndex = baseTask.recurrenceIndex || 1;
 
@@ -577,14 +596,31 @@ export function extendRecurringSeries(
   }
   const nowIso = new Date().toISOString();
 
+  const isIcsSeries =
+    referenceTask.externalSource === 'ics' ||
+    isCalendarFollowUpSeries(allTasks, referenceTask) ||
+    allTasks.some((t) => t.recurrenceSeriesId === seriesId && t.externalSource === 'ics');
+
   for (let i = 1; i <= safeExtra; i++) {
     const nextIndex = maxExistingIndex + i;
-    let { nextStart, nextEnd } = calculateNextOccurrence(curStart, curEnd, baseRule);
+    let { nextStart, nextEnd } = calculateNextOccurrence(
+      curStart,
+      curEnd,
+      baseRule,
+      undefined,
+      { avoidHolidays: isIcsSeries }
+    );
 
     if (i === 1 && typeof options?.skipPastBeforeMs === 'number') {
       let guard = 0;
       while (new Date(nextStart).getTime() < options.skipPastBeforeMs && guard < 120) {
-        const stepped = calculateNextOccurrence(nextStart, nextEnd, baseRule);
+        const stepped = calculateNextOccurrence(
+          nextStart,
+          nextEnd,
+          baseRule,
+          undefined,
+          { avoidHolidays: isIcsSeries }
+        );
         nextStart = stepped.nextStart;
         nextEnd = stepped.nextEnd;
         guard++;

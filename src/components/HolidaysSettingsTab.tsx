@@ -3,6 +3,7 @@ import { Board, NationalHoliday, NationalHolidaysConfig, TaskItem } from '../typ
 import {
   exportHolidaysToCsv,
   findTasksFallingOnHolidays,
+  isIcsTask,
   normalizeHolidayDateKey,
   parseBulkHolidaysInput,
   sanitizeHolidaysConfig,
@@ -24,7 +25,7 @@ interface HolidaysSettingsTabProps {
   allTasks: TaskItem[];
   boards?: Board[];
   onChange: (next: NationalHolidaysConfig) => void;
-  onRescheduleAffectedTasks: () => number;
+  onRescheduleAffectedTasks: (taskIds: string[]) => number;
   commitPendingBulkRef?: React.MutableRefObject<(() => boolean) | null>;
 }
 
@@ -56,6 +57,18 @@ export const HolidaysSettingsTab: React.FC<HolidaysSettingsTabProps> = ({
     () => findTasksFallingOnHolidays(allTasks, config),
     [allTasks, config]
   );
+
+  const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    setSelectedTaskIds((prev) => {
+      const validIds = new Set(affectedTasks.map((m) => m.task.id));
+      const kept = prev.filter((id) => validIds.has(id));
+      if (kept.length > 0) return kept;
+      // Default selection: pre-select only ICS tasks (non-ICS require explicit choice)
+      return affectedTasks.filter((m) => isIcsTask(m.task)).map((m) => m.task.id);
+    });
+  }, [affectedTasks]);
 
   const sortedHolidays = useMemo(
     () => [...config.holidays].sort((a, b) => a.date.localeCompare(b.date)),
@@ -225,14 +238,25 @@ export const HolidaysSettingsTab: React.FC<HolidaysSettingsTabProps> = ({
   };
 
   const handleRescheduleClick = () => {
-    const moved = onRescheduleAffectedTasks();
+    if (selectedTaskIds.length === 0) {
+      setFeedback({ text: 'Selecciona al menos una tarea para reprogramar.', isError: true });
+      return;
+    }
+    const moved = onRescheduleAffectedTasks(selectedTaskIds);
     if (moved > 0) {
+      setSelectedTaskIds((prev) => prev.filter((id) => !selectedTaskIds.includes(id)));
       setFeedback({
-        text: `Se movieron ${moved} tarea(s) al siguiente día hábil.`,
+        text: `Se movieron ${moved} tarea(s) seleccionada(s) al siguiente día hábil.`,
       });
     } else {
-      setFeedback({ text: 'No había tareas pendientes en feriados para mover.' });
+      setFeedback({ text: 'No había tareas seleccionadas pendientes en feriados para mover.' });
     }
+  };
+
+  const toggleSelectTask = (taskId: string) => {
+    setSelectedTaskIds((prev) =>
+      prev.includes(taskId) ? prev.filter((id) => id !== taskId) : [...prev, taskId]
+    );
   };
 
   const formatDisplayDate = (dateKey: string) => {
@@ -258,7 +282,7 @@ export const HolidaysSettingsTab: React.FC<HolidaysSettingsTabProps> = ({
               <span>Feriados Nacionales</span>
             </h4>
             <p className="text-xs text-slate-600">
-              Carga, edita o importa los días feriados. Las tareas y recurrencias que caigan en un feriado se pasan automáticamente al siguiente día hábil.
+              Carga, edita o importa los días feriados. Solo las tareas importadas de ICS evitan los feriados automáticamente; las demás conservan su fecha con un aviso para que decidas si moverlas.
             </p>
           </div>
           <label className="relative inline-flex items-center cursor-pointer shrink-0">
@@ -274,7 +298,7 @@ export const HolidaysSettingsTab: React.FC<HolidaysSettingsTabProps> = ({
 
         <label className="flex items-center justify-between gap-3 pt-2 border-t border-slate-200 cursor-pointer">
           <span className="text-xs font-semibold text-slate-700">
-            Mover automáticamente al siguiente día hábil si una tarea cae en feriado
+            Mover automáticamente al siguiente día hábil solo tareas de ICS que caigan en feriado
           </span>
           <input
             type="checkbox"
@@ -287,15 +311,20 @@ export const HolidaysSettingsTab: React.FC<HolidaysSettingsTabProps> = ({
 
         <div className="pt-2 border-t border-slate-200 space-y-2">
           <label className="flex items-center justify-between gap-3 cursor-pointer">
-            <span className="text-xs font-semibold text-slate-700">
-              Mostrar feriados como tareas de todo el día (para marcarlas como listas)
-            </span>
+            <div className="space-y-0.5">
+              <span className="text-xs font-semibold text-slate-700 block">
+                Mostrar feriados como tareas de todo el día (para marcarlas como listas)
+              </span>
+              <span className="text-[11px] text-slate-500 block">
+                Los feriados anteriores a la semana actual se marcan como listos automáticamente.
+              </span>
+            </div>
             <input
               type="checkbox"
               checked={config.showAsTasks !== false}
               disabled={!config.enabled}
               onChange={(e) => onChange({ ...config, showAsTasks: e.target.checked })}
-              className="w-4 h-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+              className="w-4 h-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500 shrink-0"
             />
           </label>
           {config.enabled && config.showAsTasks !== false && boards.length > 0 && (
@@ -324,32 +353,104 @@ export const HolidaysSettingsTab: React.FC<HolidaysSettingsTabProps> = ({
         </div>
       </div>
 
-      {/* Affected pending tasks banner */}
+      {/* Affected pending tasks selectable panel */}
       {config.enabled && affectedTasks.length > 0 ? (
-        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 flex flex-wrap items-center justify-between gap-3">
-          <div className="text-xs text-amber-950">
-            <p className="font-bold">
-              {affectedTasks.length}{' '}
-              {affectedTasks.length === 1
-                ? 'tarea pendiente cae en feriado'
-                : 'tareas pendientes caen en feriados'}
-            </p>
-            <p className="text-[11px] text-amber-900/80 mt-0.5 truncate max-w-md">
-              {affectedTasks
-                .slice(0, 2)
-                .map((m) => `${m.task.title} (${m.movedFromKey} → ${m.movedToKey})`)
-                .join(' · ')}
-              {affectedTasks.length > 2 ? ` y ${affectedTasks.length - 2} más` : ''}
-            </p>
+        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs text-amber-950">
+              <p className="font-bold">
+                {affectedTasks.length}{' '}
+                {affectedTasks.length === 1
+                  ? 'tarea pendiente cae en feriado'
+                  : 'tareas pendientes caen en feriados'}
+              </p>
+              <p className="text-[11px] text-amber-900/80">
+                Elige cuáles deseas mover al siguiente día hábil.
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold">
+              <button
+                type="button"
+                onClick={() => setSelectedTaskIds(affectedTasks.map((m) => m.task.id))}
+                className="px-2 py-1 rounded-lg bg-white border border-amber-200 text-amber-900 hover:bg-amber-100 cursor-pointer"
+              >
+                Todas
+              </button>
+              {affectedTasks.some((m) => isIcsTask(m.task)) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedTaskIds(
+                      affectedTasks.filter((m) => isIcsTask(m.task)).map((m) => m.task.id)
+                    )
+                  }
+                  className="px-2 py-1 rounded-lg bg-white border border-amber-200 text-amber-900 hover:bg-amber-100 cursor-pointer"
+                >
+                  Solo ICS
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSelectedTaskIds([])}
+                className="px-2 py-1 rounded-lg bg-white border border-amber-200 text-amber-900 hover:bg-amber-100 cursor-pointer"
+              >
+                Ninguna
+              </button>
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={handleRescheduleClick}
-            className="min-h-[38px] px-3.5 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Reprogramar al siguiente hábil</span>
-          </button>
+
+          <div className="max-h-48 overflow-y-auto divide-y divide-amber-200/70 rounded-lg border border-amber-200 bg-white">
+            {affectedTasks.map((m) => {
+              const checked = selectedTaskIds.includes(m.task.id);
+              const fromIcs = isIcsTask(m.task);
+              return (
+                <label
+                  key={m.task.id}
+                  className="flex items-start gap-2.5 px-3 py-2 text-xs hover:bg-amber-50/60 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => toggleSelectTask(m.task.id)}
+                    className="mt-0.5 w-3.5 h-3.5 rounded border-slate-300 text-amber-700 focus:ring-amber-600 shrink-0"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-semibold text-slate-900 truncate max-w-[260px]">
+                        {m.task.title}
+                      </span>
+                      <span
+                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded border shrink-0 ${
+                          fromIcs
+                            ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                            : 'bg-slate-100 text-slate-600 border-slate-200'
+                        }`}
+                      >
+                        {fromIcs ? 'ICS' : m.task.externalSource || 'Manual'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 tabular-nums mt-0.5">
+                      {m.holiday.name} · {m.movedFromKey} → {m.movedToKey}
+                    </p>
+                  </div>
+                </label>
+              );
+            })}
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="button"
+              disabled={selectedTaskIds.length === 0}
+              onClick={handleRescheduleClick}
+              className="min-h-[38px] px-3.5 py-1.5 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>
+                Reprogramar seleccionadas ({selectedTaskIds.length})
+              </span>
+            </button>
+          </div>
         </div>
       ) : (
         config.enabled &&

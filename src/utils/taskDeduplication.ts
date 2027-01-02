@@ -175,7 +175,9 @@ export function deduplicateTaskList(taskList: TaskItem[]): {
     if (taskById.has(candidate.id)) {
       const existingIdx = taskById.get(candidate.id)!;
       cleanTasks[existingIdx] = mergeDuplicateTasks(cleanTasks[existingIdx], candidate);
-      removedTaskIds.push(candidate.id);
+      if (cleanTasks[existingIdx].id !== candidate.id) {
+        removedTaskIds.push(candidate.id);
+      }
       continue;
     }
 
@@ -248,7 +250,11 @@ export function deduplicateTaskList(taskList: TaskItem[]): {
     taskByTitleBoard.set(titleBoardKey, list);
   }
 
-  return { cleanTasks, removedTaskIds };
+  const cleanIdSet = new Set(cleanTasks.map((t) => t.id));
+  const safeRemovedTaskIds = Array.from(
+    new Set(removedTaskIds.filter((id) => Boolean(id) && !cleanIdSet.has(id)))
+  );
+  return { cleanTasks, removedTaskIds: safeRemovedTaskIds };
 }
 
 /**

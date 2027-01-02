@@ -8,6 +8,7 @@ import {
   UserProfile,
 } from '../types';
 import { deduplicateTaskList } from '../utils/taskDeduplication';
+import { isHolidayTask } from '../utils/holidays';
 import {
   db as firestoreDb,
   deleteCloudBackupSnapshot as deleteFirebaseBackupSnapshot,
@@ -228,7 +229,9 @@ export function subscribeToCloudTasksUnified(
           }
         })();
 
-        if (!alreadyMarked && changedTasks.length === 0) {
+        const hasOnlyHolidayTasks =
+          changedTasks.length > 0 && changedTasks.every((t) => isHolidayTask(t));
+        if (!alreadyMarked && (changedTasks.length === 0 || hasOnlyHolidayTasks)) {
           try {
             const settingsRow = await fetchSupabaseSettingsRow(user);
             const supaMigrated = Boolean(settingsRow?.migratedFromFirebase);

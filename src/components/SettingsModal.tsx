@@ -142,7 +142,7 @@ interface SettingsModalProps {
   onPlanningPeriodChange?: (config: PlanningPeriodConfig) => void;
   nationalHolidays?: NationalHolidaysConfig;
   onNationalHolidaysChange?: (config: NationalHolidaysConfig) => void;
-  onRescheduleHolidayTasks?: () => number;
+  onRescheduleHolidayTasks?: (taskIds?: string[]) => number;
   calendarSyncSettings?: CalendarSyncSettings;
   onCalendarSyncSettingsChange?: (settings: CalendarSyncSettings) => void;
   onRunManualCalendarSync?: (overrideSettings?: CalendarSyncSettings) => Promise<void>;
@@ -2209,7 +2209,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 allTasks={allTasks}
                 boards={boards}
                 onChange={(next) => onNationalHolidaysChange?.(next)}
-                onRescheduleAffectedTasks={() => onRescheduleHolidayTasks?.() || 0}
+                onRescheduleAffectedTasks={(taskIds) => onRescheduleHolidayTasks?.(taskIds) || 0}
                 commitPendingBulkRef={holidaysPendingCommitRef}
               />
             )}

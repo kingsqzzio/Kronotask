@@ -64,6 +64,7 @@ import {
 import {
   buildHolidayTaskSyncPlan,
   isHolidayTask,
+  isIcsTask,
   sanitizeHolidaysConfig,
   setActiveHolidaysConfig,
   shiftTaskDatesOutOfHoliday,
@@ -300,7 +301,17 @@ export default function App() {
     }
   };
 
-  const syncHolidayTasksFromConfig = (cfg: NationalHolidaysConfig) => {
+  const syncHolidayTasksFromConfig = (
+    cfg: NationalHolidaysConfig,
+    options?: { skipIfHydrating?: boolean }
+  ) => {
+    const isWaitingForCloud =
+      Boolean(currentUserRef.current && realtimeSyncEnabledRef.current) &&
+      !cloudHydrationSettledRef.current;
+    if (options?.skipIfHydrating && isWaitingForCloud) {
+      return;
+    }
+
     const availBoards = boardsRef.current || [];
     const defaultBoardId =
       availBoards.find((b) => b.id === currentBoardId)?.id ||
@@ -326,7 +337,7 @@ export default function App() {
 
     if (plan.upsertedTasks.length > 0 || plan.deletedTaskIds.length > 0) {
       updateTasks(plan.nextTasks);
-      if (currentUserRef.current && realtimeSyncEnabledRef.current) {
+      if (currentUserRef.current && realtimeSyncEnabledRef.current && !isWaitingForCloud) {
         syncTaskMutationsBatch(currentUserRef.current, plan.upsertedTasks, plan.deletedTaskIds);
       }
     }
@@ -335,7 +346,7 @@ export default function App() {
   useEffect(() => {
     if (boards.length === 0) return;
     if (!nationalHolidays.holidays.length && !tasksRef.current.some(isHolidayTask)) return;
-    syncHolidayTasksFromConfig(nationalHolidays);
+    syncHolidayTasksFromConfig(nationalHolidays, { skipIfHydrating: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nationalHolidays, boards.length]);
 
@@ -352,14 +363,19 @@ export default function App() {
     }
   };
 
-  const handleRescheduleHolidayTasks = (): number => {
+  const handleRescheduleHolidayTasks = (selectedTaskIds?: string[]): number => {
     const cfg = nationalHolidaysRef.current;
     if (!cfg.enabled || cfg.holidays.length === 0) return 0;
+
+    const filterSet =
+      Array.isArray(selectedTaskIds) ? new Set(selectedTaskIds) : null;
+    if (filterSet && filterSet.size === 0) return 0;
 
     const currentTasks = tasksRef.current;
     const modifiedTasks: TaskItem[] = [];
     const nextTasks = currentTasks.map((t) => {
       if (t.status === 'done' || isHolidayTask(t)) return t;
+      if (filterSet && !filterSet.has(t.id)) return t;
       const shiftRes = shiftTaskDatesOutOfHoliday(t.startDate, t.endDate, cfg, {
         isAllDay: t.isAllDay,
         timezone: t.timezone,
@@ -1103,15 +1119,28 @@ export default function App() {
             onTasksChange: (changedTasks, removedIds, isAuthoritativeSnapshot) => {
               if (cancelled) return;
               if (isAuthoritativeSnapshot) {
-                const clean = deduplicateTasks(
-                  changedTasks.length > 0 ? changedTasks : tasksRef.current
-                );
+                const incomingOnlyHolidays =
+                  changedTasks.length > 0 && changedTasks.every((t) => isHolidayTask(t));
+                const localHasRealTasks = tasksRef.current.some((t) => !isHolidayTask(t));
+                const sourceTasks =
+                  changedTasks.length === 0
+                    ? tasksRef.current
+                    : activeMode === 'supabase' && incomingOnlyHolidays && localHasRealTasks
+                    ? [...tasksRef.current, ...changedTasks]
+                    : changedTasks;
+                const clean = deduplicateTasks(sourceTasks);
                 if (changedTasks.length > 0 || activeMode === 'supabase') {
                   tasksRef.current = clean;
                   saveTasks(clean, { skipDeduplicate: true });
                   setTasks(clean);
                 }
                 cloudHydrationSettledRef.current = true;
+                if (
+                  nationalHolidaysRef.current.holidays.length > 0 ||
+                  tasksRef.current.some(isHolidayTask)
+                ) {
+                  syncHolidayTasksFromConfig(nationalHolidaysRef.current);
+                }
                 triggerPendingCalendarSyncRef.current?.();
                 return;
               }
@@ -3064,15 +3093,22 @@ export default function App() {
     return cleanup;
   }, []);
 
-  // One-time startup sweep: prune and purge any historical duplicate tasks from local and cloud storage
+  // One-time startup sweep: prune any historical duplicate tasks locally (cloud purge only after hydration)
   useEffect(() => {
     const { cleanTasks, removedTaskIds } = deduplicateTaskList(tasksRef.current);
-    if (removedTaskIds.length > 0) {
+    const cleanIdSet = new Set(cleanTasks.map((t) => t.id));
+    const safeRemovedIds = removedTaskIds.filter((id) => Boolean(id) && !cleanIdSet.has(id));
+    if (safeRemovedIds.length > 0 || cleanTasks.length !== tasksRef.current.length) {
       tasksRef.current = cleanTasks;
       setTasks(cleanTasks);
       saveTasks(cleanTasks, { skipDeduplicate: true });
-      if (currentUserRef.current && realtimeSyncEnabledRef.current) {
-        syncTaskMutationsBatch(currentUserRef.current, [], removedTaskIds);
+      if (
+        safeRemovedIds.length > 0 &&
+        cloudHydrationSettledRef.current &&
+        currentUserRef.current &&
+        realtimeSyncEnabledRef.current
+      ) {
+        syncTaskMutationsBatch(currentUserRef.current, [], safeRemovedIds);
       }
     }
   }, []);
@@ -3152,8 +3188,15 @@ export default function App() {
 
   const deduplicateTasks = (taskList: TaskItem[]): TaskItem[] => {
     const { cleanTasks, removedTaskIds } = deduplicateTaskList(taskList);
-    if (removedTaskIds.length > 0 && currentUserRef.current && realtimeSyncEnabledRef.current) {
-      syncTaskMutationsBatch(currentUserRef.current, [], removedTaskIds);
+    const cleanIdSet = new Set(cleanTasks.map((t) => t.id));
+    const safeRemovedIds = removedTaskIds.filter((id) => Boolean(id) && !cleanIdSet.has(id));
+    if (
+      safeRemovedIds.length > 0 &&
+      cloudHydrationSettledRef.current &&
+      currentUserRef.current &&
+      realtimeSyncEnabledRef.current
+    ) {
+      syncTaskMutationsBatch(currentUserRef.current, [], safeRemovedIds);
     }
     return cleanTasks;
   };
@@ -3591,25 +3634,61 @@ export default function App() {
       datesAreNewOrChanged &&
       taskToSave.status !== 'done' &&
       !isHolidayTask(taskToSave) &&
-      nationalHolidaysRef.current.enabled &&
-      nationalHolidaysRef.current.autoShiftEnabled
+      nationalHolidaysRef.current.enabled
     ) {
-      const shiftRes = shiftTaskDatesOutOfHoliday(
-        taskToSave.startDate,
-        taskToSave.endDate,
-        nationalHolidaysRef.current,
-        {
-          isAllDay: taskToSave.isAllDay,
-          timezone: taskToSave.timezone,
-          respectToggle: true,
+      if (isIcsTask(taskToSave) && nationalHolidaysRef.current.autoShiftEnabled) {
+        const shiftRes = shiftTaskDatesOutOfHoliday(
+          taskToSave.startDate,
+          taskToSave.endDate,
+          nationalHolidaysRef.current,
+          {
+            isAllDay: taskToSave.isAllDay,
+            timezone: taskToSave.timezone,
+            respectToggle: true,
+          }
+        );
+        if (shiftRes.shifted && shiftRes.holiday) {
+          taskToSave = {
+            ...taskToSave,
+            startDate: shiftRes.startDate,
+            endDate: shiftRes.endDate,
+          };
+          setInAppNotifications((prev) => [
+            {
+              id: `notif-hol-moved-${taskToSave.id}-${Date.now()}`,
+              title: 'Tarea ICS movida por feriado',
+              body: `"${taskToSave.title}" caía en ${shiftRes.holiday!.name} (${shiftRes.movedFromKey}) y se movió al siguiente día hábil (${shiftRes.movedToKey}).`,
+              type: 'info',
+              timestamp: new Date().toISOString(),
+              taskId: taskToSave.id,
+            },
+            ...prev,
+          ]);
         }
-      );
-      if (shiftRes.shifted && shiftRes.holiday) {
-        taskToSave = {
-          ...taskToSave,
-          startDate: shiftRes.startDate,
-          endDate: shiftRes.endDate,
-        };
+      } else if (!isIcsTask(taskToSave)) {
+        const checkRes = shiftTaskDatesOutOfHoliday(
+          taskToSave.startDate,
+          taskToSave.endDate,
+          nationalHolidaysRef.current,
+          {
+            isAllDay: taskToSave.isAllDay,
+            timezone: taskToSave.timezone,
+            respectToggle: false,
+          }
+        );
+        if (checkRes.shifted && checkRes.holiday) {
+          setInAppNotifications((prev) => [
+            {
+              id: `notif-hol-warn-${taskToSave.id}-${Date.now()}`,
+              title: `Aviso: cae en feriado (${checkRes.holiday!.name})`,
+              body: `"${taskToSave.title}" se mantuvo el ${checkRes.movedFromKey}. Si deseas moverla al siguiente día hábil (${checkRes.movedToKey}), puedes hacerlo desde la tarea o en Configuración → Feriados Nacionales.`,
+              type: 'warning',
+              timestamp: new Date().toISOString(),
+              taskId: taskToSave.id,
+            },
+            ...prev,
+          ]);
+        }
       }
     }
     const notifChanged = Boolean(

@@ -21,6 +21,7 @@ import {
 } from '../utils/icsParser';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { clearTaskNotificationCache } from './notifications';
+import { getActiveHolidaysConfig, shiftTaskDatesOutOfHoliday } from '../utils/holidays';
 import {
   deduplicateExternalEvents,
   deduplicateTaskList,
@@ -951,10 +952,21 @@ export function upsertCalendarEventsIntoTasks(
         Boolean(current.recurrence?.enabled || current.recurrenceSeriesId) &&
         shouldHaveFollowUpTag;
       const incomingStartMs = new Date(ev.startDate).getTime();
-      const effectiveEndDate =
+      const rawEffectiveEndDate =
         isPeriodicFollowUpAnchor && !isNaN(incomingStartMs)
           ? new Date(incomingStartMs + 2 * 60 * 60 * 1000).toISOString()
           : ev.endDate;
+      const holidaysCfg = getActiveHolidaysConfig();
+      const holidayShift =
+        ev.source === 'ics' && nextStatus !== 'done' && holidaysCfg.enabled && holidaysCfg.autoShiftEnabled
+          ? shiftTaskDatesOutOfHoliday(ev.startDate, rawEffectiveEndDate, holidaysCfg, {
+              isAllDay: ev.isAllDay,
+              timezone: ev.timezone ?? current.timezone,
+              respectToggle: true,
+            })
+          : null;
+      const effectiveStartDate = holidayShift?.shifted ? holidayShift.startDate : ev.startDate;
+      const effectiveEndDate = holidayShift?.shifted ? holidayShift.endDate : rawEffectiveEndDate;
 
       const statusChanged = current.status !== nextStatus;
       const tagsChanged =
@@ -969,7 +981,7 @@ export function upsertCalendarEventsIntoTasks(
       const hasChanges =
         current.title !== ev.title ||
         current.description !== ev.description ||
-        current.startDate !== ev.startDate ||
+        current.startDate !== effectiveStartDate ||
         current.endDate !== effectiveEndDate ||
         Boolean(current.isAllDay) !== Boolean(ev.isAllDay) ||
         (current.timezone || '') !== (ev.timezone || '') ||
@@ -981,7 +993,7 @@ export function upsertCalendarEventsIntoTasks(
         assigneeChanged;
 
       if (hasChanges) {
-        const datesChanged = current.startDate !== ev.startDate || current.endDate !== effectiveEndDate;
+        const datesChanged = current.startDate !== effectiveStartDate || current.endDate !== effectiveEndDate;
         const transitionedToDone = current.status !== 'done' && nextStatus === 'done';
         const updatedTask: TaskItem = {
           ...current,
@@ -993,7 +1005,7 @@ export function upsertCalendarEventsIntoTasks(
           completionOutcome: nextCompletionOutcome,
           tags: nextTags,
           assignee: nextAssignee,
-          startDate: ev.startDate,
+          startDate: effectiveStartDate,
           endDate: effectiveEndDate,
           isAllDay: ev.isAllDay,
           timezone: ev.timezone ?? current.timezone,
@@ -1217,14 +1229,23 @@ export function upsertCalendarEventsIntoTasks(
       ) {
         initialTags.push('Seguimiento');
       }
+      const holidaysCfg = getActiveHolidaysConfig();
+      const newHolidayShift =
+        ev.source === 'ics' && initialStatus !== 'done' && holidaysCfg.enabled && holidaysCfg.autoShiftEnabled
+          ? shiftTaskDatesOutOfHoliday(ev.startDate, ev.endDate, holidaysCfg, {
+              isAllDay: ev.isAllDay,
+              timezone: ev.timezone,
+              respectToggle: true,
+            })
+          : null;
       const newTask: TaskItem = {
         id: `task-cal-${ev.source}-${Date.now()}-${createdCount}-${safeSlug}`,
         boardId: ev.targetBoardId || fallbackBoardId,
         title: ev.title,
         description: ev.description,
         status: initialStatus,
-        startDate: ev.startDate,
-        endDate: ev.endDate,
+        startDate: newHolidayShift?.shifted ? newHolidayShift.startDate : ev.startDate,
+        endDate: newHolidayShift?.shifted ? newHolidayShift.endDate : ev.endDate,
         isAllDay: ev.isAllDay,
         timezone: ev.timezone,
         completedAt:
@@ -1288,7 +1309,10 @@ export function upsertCalendarEventsIntoTasks(
 
   // Final deduplication pass to ensure absolute uniqueness
   const { cleanTasks: finalTasks, removedTaskIds: finalRemovedIds } = deduplicateTaskList(nextTasks);
-  const removedTaskIds = Array.from(new Set([...baseRemovedIds, ...extraRemovedIds, ...finalRemovedIds]));
+  const finalIdSet = new Set(finalTasks.map((t) => t.id));
+  const removedTaskIds = Array.from(
+    new Set([...baseRemovedIds, ...extraRemovedIds, ...finalRemovedIds])
+  ).filter((id) => Boolean(id) && !finalIdSet.has(id));
 
   return {
     nextTasks: finalTasks,

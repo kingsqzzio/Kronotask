@@ -199,6 +199,20 @@ export function isHolidayTask(
   return Boolean(task?.isHolidayTask || task?.id?.startsWith('holiday-task-'));
 }
 
+export function isIcsTask(
+  task?: Pick<TaskItem, 'externalSource'> | null
+): boolean {
+  return task?.externalSource === 'ics';
+}
+
+export function getCurrentWeekStartDateKey(refDate: Date = new Date()): string {
+  const localDay = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate());
+  const dow = localDay.getDay(); // 0=Sun..6=Sat
+  const diffToMonday = dow === 0 ? -6 : 1 - dow;
+  localDay.setDate(localDay.getDate() + diffToMonday);
+  return toLocalDateKey(localDay);
+}
+
 export function getHolidayForDate(
   dateOrKey: Date | string,
   config?: NationalHolidaysConfig | null
@@ -407,6 +421,7 @@ export function buildHolidayTaskSyncPlan(
     validBoardIds?: string[];
     timezone?: string;
     nowIso?: string;
+    referenceDate?: Date;
   }
 ): HolidayTaskSyncPlan {
   const effective = sanitizeHolidaysConfig(config);
@@ -441,8 +456,10 @@ export function buildHolidayTaskSyncPlan(
   }
 
   const tz = options.timezone || getLocalIanaTimeZone();
-  const nowIso = options.nowIso || new Date().toISOString();
-  const currentYear = new Date().getFullYear();
+  const refDate = options.referenceDate || new Date();
+  const nowIso = options.nowIso || refDate.toISOString();
+  const currentYear = refDate.getFullYear();
+  const currentWeekStartKey = getCurrentWeekStartDateKey(refDate);
   const validBoards = options.validBoardIds ? new Set(options.validBoardIds) : null;
   const targetBoardId =
     effective.holidayTaskBoardId &&
@@ -478,7 +495,8 @@ export function buildHolidayTaskSyncPlan(
     const startIso = startLocal.toISOString();
     const endIso = endLocal.toISOString();
     const title = `Feriado: ${info.name}`;
-    const description = `Feriado nacional (${info.name}). Las tareas pendientes que caen en esta fecha se pueden pasar al siguiente día hábil.`;
+    const description = `Feriado nacional (${info.name}). Las tareas importadas de ICS se mueven al siguiente día hábil; las demás muestran aviso.`;
+    const isBeforeCurrentWeek = dateKey < currentWeekStartKey;
 
     const prev = existingById.get(taskId);
     if (prev) {
@@ -487,6 +505,7 @@ export function buildHolidayTaskSyncPlan(
         (!validBoards || validBoards.has(effective.holidayTaskBoardId))
           ? effective.holidayTaskBoardId
           : prev.boardId;
+      const shouldAutoComplete = isBeforeCurrentWeek && prev.status !== 'done';
       const needsUpdate =
         prev.title !== title ||
         prev.description !== description ||
@@ -494,7 +513,8 @@ export function buildHolidayTaskSyncPlan(
         prev.endDate !== endIso ||
         prev.isAllDay !== true ||
         prev.isHolidayTask !== true ||
-        prev.boardId !== desiredBoard;
+        prev.boardId !== desiredBoard ||
+        shouldAutoComplete;
       if (needsUpdate) {
         const updated: TaskItem = {
           ...prev,
@@ -506,6 +526,11 @@ export function buildHolidayTaskSyncPlan(
           isAllDay: true,
           timezone: prev.timezone || tz,
           isHolidayTask: true,
+          status: shouldAutoComplete ? 'done' : prev.status,
+          completedAt: shouldAutoComplete ? prev.completedAt || endIso : prev.completedAt,
+          completionOutcome: shouldAutoComplete
+            ? prev.completionOutcome || 'completed'
+            : prev.completionOutcome,
           updatedAt: nowIso,
         };
         upsertedTasks.push(updated);
@@ -518,11 +543,13 @@ export function buildHolidayTaskSyncPlan(
         boardId: targetBoardId,
         title,
         description,
-        status: 'todo',
+        status: isBeforeCurrentWeek ? 'done' : 'todo',
         startDate: startIso,
         endDate: endIso,
         isAllDay: true,
         timezone: tz,
+        completedAt: isBeforeCurrentWeek ? endIso : null,
+        completionOutcome: isBeforeCurrentWeek ? 'completed' : null,
         priority: options.defaultPriorityId,
         type: options.defaultTypeId,
         tags: [],
